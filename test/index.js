@@ -3,3 +3,4 @@
 import './protocol.test.js';
 import './store.test.js';
 import './hub.test.js';
+import './cli.test.js';
