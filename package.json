@@ -1,0 +1,16 @@
+{
+  "name": "msgbox",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local hub and CLI for the Grok/Claude/ZCode bridge (ticket 01: hub core).",
+  "bin": {
+    "msgbox": "bin/msgbox.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

@@ -1,0 +1,129 @@
+// protocol.test.js — 常量、校验、错误码与发送语义分类（01.7 协议基础）。
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  ERRORS,
+  ERROR_STATUS,
+  STATUS,
+  RETRY,
+  DEFAULTS,
+  COLD_START_REASONS,
+  statusForError,
+  isTerminalStatus,
+  isValidAction,
+  isValidSessionRef,
+  isValidHostHeader,
+  isColdStartReason,
+  classifyReceipt,
+  okBody,
+  errorBody,
+  newRequestId,
+} from '../src/protocol.js';
+
+test('错误码全为小写 kebab-case，且都有 HTTP 状态映射', () => {
+  const kebab = /^[a-z]+(?:-[a-z]+)*$/;
+  for (const code of Object.values(ERRORS)) {
+    assert.match(code, kebab, `错误码 ${code} 不是 kebab-case`);
+    assert.equal(typeof statusForError(code), 'number');
+    assert.ok(ERROR_STATUS[code]);
+  }
+  assert.equal(statusForError('nonsense'), 500);
+  assert.deepEqual(errorBody(ERRORS.UNAUTHORIZED), {
+    ok: false,
+    error: 'unauthorized',
+  });
+  assert.deepEqual(okBody({ taskId: 'x' }), { ok: true, taskId: 'x' });
+});
+
+test('状态与动作集合', () => {
+  assert.equal(isTerminalStatus(STATUS.DONE), true);
+  assert.equal(isTerminalStatus(STATUS.FAILED), true);
+  assert.equal(isTerminalStatus(STATUS.EXPIRED), true);
+  assert.equal(isTerminalStatus(STATUS.QUEUED), false);
+  assert.equal(isTerminalStatus(STATUS.CLAIMED), false);
+  assert.equal(isValidAction('create'), true);
+  assert.equal(isValidAction('bogus'), false);
+  assert.equal(isValidAction(undefined), false);
+});
+
+test('会话引用校验 <host>:<sessionId>', () => {
+  assert.equal(isValidSessionRef('zcode:sess_1'), true);
+  assert.equal(isValidSessionRef('claude:local-ae28'), true);
+  assert.equal(isValidSessionRef('no-colon'), false);
+  assert.equal(isValidSessionRef(':nosession'), false);
+  assert.equal(isValidSessionRef('nohost:'), false);
+  assert.equal(isValidSessionRef(123), false);
+});
+
+test('Host 头仅接受实际端口的 127.0.0.1:<port> / localhost:<port>', () => {
+  assert.equal(isValidHostHeader('127.0.0.1:47831', 47831), true);
+  assert.equal(isValidHostHeader('LOCALHOST:47831', 47831), true);
+  assert.equal(isValidHostHeader('127.0.0.1:9999', 47831), false);
+  assert.equal(isValidHostHeader('localhost:47831 ', 47831), false);
+  assert.equal(isValidHostHeader('evil.example:47831', 47831), false);
+  assert.equal(isValidHostHeader('127.0.0.1', 47831), false);
+});
+
+test('冷启动原因表默认通配，可配置精确表', () => {
+  assert.deepEqual(COLD_START_REASONS, ['*']);
+  assert.equal(isColdStartReason('whatever'), true);
+  assert.equal(isColdStartReason(undefined), true);
+  const precise = ['cold_start', 'not_ready'];
+  assert.equal(isColdStartReason('cold_start', precise), true);
+  assert.equal(isColdStartReason('other', precise), false);
+  assert.equal(isColdStartReason(undefined, precise), false);
+});
+
+test('send 回执分类：明确 rejected 才换新 ID，unknown 原 ID 对账', () => {
+  assert.equal(
+    classifyReceipt('send', { status: 'rejected', reason: 'cold' }, { coldStartReasons: ['cold'] }),
+    RETRY.NEW_REQUEST_ID,
+  );
+  assert.equal(
+    classifyReceipt('send', { status: 'rejected', reason: 'perm' }, { coldStartReasons: ['cold'] }),
+    RETRY.NONE,
+  );
+  assert.equal(classifyReceipt('send', { status: 'unknown' }), RETRY.SAME_REQUEST_ID);
+  assert.equal(classifyReceipt('send', { status: 'accepted', accepted: 'start_now' }), RETRY.NONE);
+  assert.equal(classifyReceipt('send', {}), RETRY.NONE);
+});
+
+test('create 回执分类：仅明确 creation=rejected 才换新 ID；已创建或部分成功保守不重试', () => {
+  assert.equal(
+    classifyReceipt(
+      'create',
+      { creation: 'rejected', reason: 'cold' },
+      { coldStartReasons: ['cold'] },
+    ),
+    RETRY.NEW_REQUEST_ID,
+  );
+  // 已创建但首条投递/送达被拒：会话已存在，不可重复整建。
+  assert.equal(
+    classifyReceipt('create', { creation: 'created', firstInput: { status: 'rejected' } }),
+    RETRY.NONE,
+  );
+  assert.equal(
+    classifyReceipt('create', { creation: 'created', delivery: { status: 'rejected' } }),
+    RETRY.NONE,
+  );
+  // 字段不足：保守不重试。
+  assert.equal(classifyReceipt('create', { status: 'rejected' }), RETRY.NONE);
+  assert.equal(classifyReceipt('create', {}), RETRY.NONE);
+});
+
+test('其他动作一律不触发换新 ID 重试', () => {
+  for (const action of ['list', 'projects', 'read', 'wait']) {
+    assert.equal(classifyReceipt(action, { status: 'rejected', reason: 'x' }), RETRY.NONE);
+  }
+});
+
+test('默认常量与 newRequestId', () => {
+  assert.equal(DEFAULTS.CLAIM_TIMEOUT_MS, 60_000);
+  assert.equal(DEFAULTS.TASK_LIFETIME_MS, 24 * 60 * 60 * 1000);
+  assert.equal(DEFAULTS.COLD_START_RETRY_DELAY_MS, 5_000);
+  assert.equal(DEFAULTS.MAX_RETRIES, 3);
+  assert.equal(DEFAULTS.MAX_BODY_BYTES, 1024 * 1024);
+  const a = newRequestId();
+  const b = newRequestId();
+  assert.notEqual(a, b);
+});
