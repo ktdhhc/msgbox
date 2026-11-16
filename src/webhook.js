@@ -90,7 +90,11 @@ export function resolveWebhookConfig({
 
 function suggestedActionFor(type, sessionRef, eventId) {
   if (type === EVENTS.AGENT_ASK) {
-    return Number.isInteger(eventId) ? `msgbox events --since ${eventId}` : 'msgbox events';
+    // B3（复审）：events 查询为排他游标（只返回 id > since），建议游标取
+    // eventId-1，让 Grok 执行建议命令时能取回该问题事件本身。
+    return Number.isInteger(eventId) && eventId > 0
+      ? `msgbox events --since ${eventId - 1}`
+      : 'msgbox events';
   }
   return sessionRef ? `msgbox read ${sessionRef}` : 'msgbox hosts';
 }

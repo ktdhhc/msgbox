@@ -157,7 +157,7 @@ test('02.4 POST 带 Bearer 头，正文恰为 {type,session,summary,suggestedAct
   } finally { await env.stop(); }
 });
 
-test('02.4 agent.ask 的正文 summary 受控、suggestedAction 指向 events --since', async () => {
+test('02.4 agent.ask 的正文 summary 受控、suggestedAction 可执行并取回问题事件', async () => {
   const env = await makeWebhookEnv();
   try {
     const eventId = env.store.appendEvent({
@@ -169,9 +169,23 @@ test('02.4 agent.ask 的正文 summary 受控、suggestedAction 指向 events --
     const body = env.fake.requests[0].body;
     assert.equal(body.type, 'agent.ask');
     assert.equal(body.summary, 'host agent asks a question');
-    assert.equal(body.suggestedAction, `msgbox events --since ${eventId}`);
+    // B3（复审）：events 查询为排他游标（id > since），建议游标取 eventId-1。
+    const m = /^msgbox events --since (\d+)$/.exec(body.suggestedAction);
+    assert.ok(m, `suggestedAction is an executable events query: ${body.suggestedAction}`);
+    assert.equal(Number(m[1]), eventId - 1);
     // webhook 正文不含问题原文（细节由 Grok 用 events 自取）。
     assert.equal(JSON.stringify(body).includes('SECRET-QUESTION-MARKER-q41'), false);
+
+    // 执行建议命令对应的查询（CLI events / GET /api/events 同为 store.listEvents）：
+    // 必须能取回该问题事件本身。
+    const fetched = env.store.listEvents({ since: Number(m[1]) });
+    const ask = fetched.find((e) => e.type === 'agent.ask');
+    assert.ok(ask, 'suggested cursor returns the ask event itself');
+    assert.equal(ask.id, eventId);
+    assert.equal(ask.data.message, 'SECRET-QUESTION-MARKER-q41');
+
+    // 对照：旧实现建议 eventId 本身会漏掉问题事件（严格 id > since）。
+    assert.deepEqual(env.store.listEvents({ since: eventId }).map((e) => e.type), []);
   } finally { await env.stop(); }
 });
 
