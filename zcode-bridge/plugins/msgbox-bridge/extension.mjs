@@ -1,0 +1,741 @@
+// msgbox-bridge v0.2.0 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+//
+// 与 0.1.0 测试桥的区别（票据 03）：
+//  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
+//  - hub 不可达时从 1 秒起退避重连（最长 30 秒），重连时重读 hub.json
+//    （适应 hub 重启后的端口/令牌变化）。
+//  - 动作映射：list→listSessions、projects→listProjects、read→readSession、
+//    create→createSession、send→sendToSession、wait→waitSessions（单次 ≤60s）。
+//  - 写动作（create/send）显式使用 hub 下发的 requestId（防 ctx 自动补新 id）；
+//    hub 重派同一任务时原样沿用当前 attempt 的 requestId，桥不自行生成/重试。
+//  - 订阅 ctx.sessions.onDidChangeList：首个 snapshot 只建基线；delta 的
+//    running→idle 报 session.idle、转入 needs_attention 报 session.needs_attention，
+//    状态不变不重复报；removed 清基线。基线只存状态、不存正文、不持久化。
+//  - 日志只含动作、受控错误码与耗时；绝不记录 prompt/会话正文/令牌/
+//    宿主自由文本 reason/异常原文。
+//
+// 会话引用口径：对 hub 一律 `zcode:<sessionId>`；传给 ctx.sessions 前剥掉该
+// 前缀；回执里补回前缀。旧式无前缀 sessionId 原样不改写；不递归替换任意
+// 字符串里的 `zcode:`。project 裸 id 经 listProjects 精确匹配唯一项目后透传
+// 原结构引用；找不到/不唯一返回受控错误；不传 project 用宿主默认。
+
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const BRIDGE_ID = 'zcode-bridge';
+const HOST_NAME = 'zcode';
+const PLUGIN_VERSION = '0.2.0';
+const CAPABILITIES = ['sessions.read', 'sessions.write'];
+
+// 事件类型：与 hub src/protocol.js 的 EVENTS 常量保持一致（hub 只接受表内类型）。
+const EVENT_TYPES = Object.freeze({
+  SESSION_IDLE: 'session.idle',
+  SESSION_NEEDS_ATTENTION: 'session.needs_attention',
+});
+
+// 受控错误码（桥自产部分；ctx 抛错时仅采用 kebab-case 的 error.code）。
+const CODE = Object.freeze({
+  INVALID_INPUT: 'invalid-input',
+  UNKNOWN_ACTION: 'unknown-action',
+  INTERNAL: 'internal',
+  HUB_CONFIG_MISSING: 'hub-config-missing',
+  HUB_CONFIG_BAD_JSON: 'hub-config-bad-json',
+  HUB_CONFIG_INVALID: 'hub-config-invalid',
+  HUB_UNREACHABLE: 'hub-unreachable',
+  HUB_BAD_RESPONSE: 'hub-bad-response',
+  REQUEST_TIMEOUT: 'request-timeout',
+  REQUEST_ABORTED: 'request-aborted',
+  HUB_ERROR: 'hub-error',
+  PROJECT_NOT_FOUND: 'project-not-found',
+  PROJECT_AMBIGUOUS: 'project-ambiguous',
+});
+
+// 时间与并发默认值。测试经 createBridge 的 timings 注入缩短。
+const TIMINGS = Object.freeze({
+  pullWaitMs: 15_000, // 长轮询窗口；空转时即为 15 秒心跳节奏
+  heartbeatMs: 15_000, // 任务执行期间额外 hello 心跳的间隔
+  backoffInitialMs: 1_000,
+  backoffMaxMs: 30_000,
+  helloTimeoutMs: 10_000,
+  requestTimeoutMarginMs: 10_000, // pull 请求超时 = pullWaitMs + 此值
+  waitMaxMs: 60_000, // waitSessions 单次上限（宿主硬上限 300s，桥限 60s）
+  maxInFlight: 4, // 与宿主 per-plugin wait 并发上限一致
+  stopGraceMs: 1_000, // deactivate 等待在途执行收尾的最长时间（waitSessions 跨 RPC 不可取消）
+});
+
+const CONTROLLED_CODE_RE = /^[a-z][a-z0-9-]{0,63}$/;
+
+// 每个请求独立短连接（keepAlive=false）：避免持续复用的 keep-alive 连接
+// 让 hub 的 server.close() 永远等不到空闲，重启时能干净关闭。
+const httpAgent = new http.Agent({ keepAlive: false });
+
+class ControlledError extends Error {
+  constructor(code) {
+    super(code); // message 即受控码，绝无自由文本
+    this.name = 'ControlledError';
+    this.code = code;
+  }
+}
+
+function controlled(code) {
+  return new ControlledError(code);
+}
+
+function asControlled(value, fallback = CODE.INTERNAL) {
+  const code = typeof value === 'string' && CONTROLLED_CODE_RE.test(value) ? value : fallback;
+  return controlled(code);
+}
+
+// ---- 输入严格化（票据：结构引用/operation 保留必要路由信息，不递归替换） ----
+
+function reqString(value) {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw controlled(CODE.INVALID_INPUT);
+  }
+  return value;
+}
+
+function optString(value) {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function optLimit(value) {
+  if (value === undefined || value === null) return undefined;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > 200) throw controlled(CODE.INVALID_INPUT);
+  return n;
+}
+
+/** `zcode:<id>` → `<id>`；无前缀（旧式裸 id）原样返回。 */
+function toSessionId(ref) {
+  if (typeof ref === 'string' && ref.startsWith('zcode:')) return ref.slice('zcode:'.length);
+  return ref;
+}
+
+/** 回执补回宿主前缀（幂等：已带前缀不重复加）。 */
+function toHostSessionRef(sessionId) {
+  return typeof sessionId === 'string' && sessionId.startsWith('zcode:')
+    ? sessionId
+    : `zcode:${sessionId}`;
+}
+
+function projectRefOf(raw) {
+  if (raw && typeof raw === 'object') {
+    if (raw.kind !== 'app' || typeof raw.projectId !== 'string' || raw.projectId.length === 0) {
+      throw controlled(CODE.INVALID_INPUT);
+    }
+    const ref = { kind: 'app', projectId: raw.projectId };
+    if (typeof raw.sourceServerId === 'string' && raw.sourceServerId.length > 0) {
+      ref.sourceServerId = raw.sourceServerId;
+    }
+    return ref;
+  }
+  if (typeof raw !== 'string' || raw.length === 0) throw controlled(CODE.INVALID_INPUT);
+  return null; // 裸 id，需经 listProjects 解析
+}
+
+function defaultConfigPath() {
+  const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  return path.join(base, 'msgbox', 'hub.json');
+}
+
+function readHubConfig(configPath) {
+  let raw;
+  try {
+    raw = fs.readFileSync(configPath, 'utf8');
+  } catch {
+    throw controlled(CODE.HUB_CONFIG_MISSING);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw controlled(CODE.HUB_CONFIG_BAD_JSON);
+  }
+  const port = parsed?.port;
+  const token = parsed?.token;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw controlled(CODE.HUB_CONFIG_INVALID);
+  }
+  if (typeof token !== 'string' || token.length === 0) {
+    throw controlled(CODE.HUB_CONFIG_INVALID);
+  }
+  return { port, token };
+}
+
+// ---- HTTP 客户端（仅出站请求；本桥不监听任何端口） -------------------------
+
+function sanitizeHubError(value) {
+  return typeof value === 'string' && CONTROLLED_CODE_RE.test(value) ? value : CODE.HUB_ERROR;
+}
+
+function postJson(cfg, route, body, timeoutMs, registry, abortReason) {
+  return new Promise((resolve, reject) => {
+    const ac = new AbortController();
+    const entry = { ac };
+    if (registry) registry.add(entry);
+    const timer = setTimeout(
+      () => ac.abort(controlled(abortReason ?? CODE.REQUEST_TIMEOUT)),
+      Math.max(1, timeoutMs),
+    );
+    const settle = (fn, arg) => {
+      clearTimeout(timer);
+      if (registry) registry.delete(entry);
+      fn(arg);
+    };
+    const payload = Buffer.from(JSON.stringify(body ?? {}), 'utf8');
+    let req;
+    try {
+      req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: cfg.port,
+          method: 'POST',
+          path: route,
+          agent: httpAgent,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': payload.length,
+            Host: `127.0.0.1:${cfg.port}`,
+            Authorization: `Bearer ${cfg.token}`,
+          },
+          signal: ac.signal,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('error', () => settle(reject, controlled(CODE.HUB_UNREACHABLE)));
+          res.on('end', () => {
+            let parsed;
+            try {
+              parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            } catch {
+              settle(reject, controlled(CODE.HUB_BAD_RESPONSE));
+              return;
+            }
+            const failed = res.statusCode < 200 || res.statusCode >= 300 || parsed?.ok === false;
+            if (failed) {
+              settle(reject, asControlled(parsed?.error, CODE.HUB_ERROR));
+              return;
+            }
+            settle(resolve, parsed);
+          });
+        },
+      );
+    } catch {
+      settle(reject, controlled(CODE.HUB_UNREACHABLE));
+      return;
+    }
+    req.on('error', (err) => {
+      const reason = ac.signal.reason;
+      settle(reject, reason instanceof ControlledError ? reason : controlled(CODE.HUB_UNREACHABLE));
+      void err; // 异常原文不外泄（含 message/地址），仅归为受控码
+    });
+    req.end(payload);
+  });
+}
+
+// ---- 桥主体 ---------------------------------------------------------------
+
+export function createBridge(ctx, options = {}) {
+  const timings = { ...TIMINGS, ...(options.timings ?? {}) };
+  const configPath = options.configPath ?? defaultConfigPath();
+
+  const core = {
+    ctx,
+    timings,
+    configPath,
+    baseline: new Map(), // sessionId → status（仅状态；不存正文、不持久化）
+    started: false,
+    stopped: false,
+    connected: false,
+    loopSettled: false,
+    loopPromise: null,
+    heartbeat: null,
+    subscription: null,
+    cfg: null, // 当前连接使用的 {port, token}
+    inFlight: 0,
+    aborts: new Set(), // 在途请求的 AbortController 登记项
+    sleepers: new Set(),
+  };
+
+  const logInfo = (msg) => {
+    try {
+      ctx.log.info(msg);
+    } catch {
+      /* 日志失败不影响业务 */
+    }
+  };
+  const logWarn = (msg) => {
+    try {
+      ctx.log.warn(msg);
+    } catch {
+      /* 日志失败不影响业务 */
+    }
+  };
+
+  function interruptibleSleep(ms) {
+    return new Promise((resolve) => {
+      const t = setTimeout(resolve, ms);
+      const wake = () => {
+        clearTimeout(t);
+        core.sleepers.delete(wake);
+        resolve();
+      };
+      core.sleepers.add(wake);
+    });
+  }
+
+  function abortAll(reason) {
+    for (const entry of [...core.aborts]) {
+      try {
+        entry.ac.abort(controlled(reason));
+      } catch {
+        /* 忽略 */
+      }
+    }
+    core.aborts.clear();
+    for (const wake of [...core.sleepers]) wake();
+  }
+
+  function post(route, body, timeoutMs) {
+    return postJson(core.cfg, route, body, timeoutMs, core.aborts);
+  }
+
+  // ---- 会话动作调用包装：ctx 异常只保留受控码 ------------------------------
+  async function callSession(method, input) {
+    try {
+      return await ctx.sessions[method](input);
+    } catch (err) {
+      throw asControlled(err?.code);
+    }
+  }
+
+  // ---- project 解析（主管裁定：裸 id 精确唯一匹配后透传原引用） -------------
+  async function resolveProject(raw) {
+    const direct = projectRefOf(raw);
+    if (direct) return direct;
+    const res = await callSession('listProjects', {});
+    const projects = Array.isArray(res?.projects) ? res.projects : [];
+    const matches = projects.filter(
+      (p) => p && p.project && p.project.projectId === raw && p.project.kind === 'app',
+    );
+    if (matches.length === 1) return matches[0].project; // 原引用透传
+    throw controlled(matches.length === 0 ? CODE.PROJECT_NOT_FOUND : CODE.PROJECT_AMBIGUOUS);
+  }
+
+  // ---- 六种动作的入参/结果转换 ---------------------------------------------
+
+  function withHostSessionRef(result) {
+    if (!result || typeof result !== 'object') return result;
+    const ref = result.session;
+    const id =
+      ref && typeof ref === 'object' && typeof ref.sessionId === 'string'
+        ? ref.sessionId
+        : typeof ref === 'string'
+          ? ref
+          : null;
+    if (id) return { ...result, session: toHostSessionRef(id) };
+    return result;
+  }
+
+  // hub 的 classifyReceipt 按 result.status 判定 send 语义（§5）；
+  // 真实回执的 admission 原样保留，status 为其镜像（忠实映射，不改变事实）。
+  function withSendStatus(result) {
+    if (
+      result &&
+      typeof result === 'object' &&
+      typeof result.admission === 'string' &&
+      result.status === undefined
+    ) {
+      return { ...result, status: result.admission };
+    }
+    return result;
+  }
+
+  async function runProjects(input) {
+    const out = {};
+    const query = optString(input.query);
+    if (query !== undefined) out.query = query;
+    return callSession('listProjects', out);
+  }
+
+  async function runList(input) {
+    const out = {};
+    const query = optString(input.query);
+    if (query !== undefined) out.query = query;
+    const limit = optLimit(input.limit);
+    if (limit !== undefined) out.limit = limit;
+    if (input.project !== undefined && input.project !== null) {
+      out.project = await resolveProject(input.project);
+    }
+    return callSession('listSessions', out);
+  }
+
+  async function runRead(input) {
+    const out = {
+      sessionId: toSessionId(reqString(input.session)),
+      view: input.view,
+    };
+    if (out.view !== 'summary' && out.view !== 'messages') {
+      throw controlled(CODE.INVALID_INPUT);
+    }
+    const limit = optLimit(input.limit);
+    if (limit !== undefined) out.limit = limit;
+    return callSession('readSession', out);
+  }
+
+  async function runCreate(task, input) {
+    const out = {
+      prompt: reqString(input.prompt),
+      requestId: reqString(task.requestId), // 写动作显式用 hub 下发的 requestId
+    };
+    const model = optString(input.model);
+    if (model !== undefined) out.model = model;
+    if (input.project !== undefined && input.project !== null) {
+      out.project = await resolveProject(input.project);
+    }
+    const res = await callSession('createSession', out);
+    // hub 契约（SESSION_REF_FIELD='session'）：create 回执回传带前缀字符串引用。
+    return withHostSessionRef(res);
+  }
+
+  async function runSend(task, input) {
+    const out = {
+      sessionId: toSessionId(reqString(input.session)),
+      prompt: reqString(input.prompt),
+      requestId: reqString(task.requestId),
+    };
+    const res = await callSession('sendToSession', out);
+    return withSendStatus(withHostSessionRef(res));
+  }
+
+  function waitOperationOf(op) {
+    if (!op || typeof op !== 'object') throw controlled(CODE.INVALID_INPUT);
+    const commandId = optString(op.commandId);
+    if (!commandId) throw controlled(CODE.INVALID_INPUT);
+    let rawId = null;
+    if (typeof op.sessionId === 'string' && op.sessionId) rawId = op.sessionId;
+    else if (typeof op.session === 'string' && op.session) rawId = op.session;
+    else if (op.session && typeof op.session === 'object' && typeof op.session.sessionId === 'string') {
+      rawId = op.session.sessionId;
+    }
+    if (!rawId) throw controlled(CODE.INVALID_INPUT);
+    return { sessionId: toSessionId(rawId), commandId };
+  }
+
+  async function runWait(input) {
+    if (!Array.isArray(input.operations) || input.operations.length === 0) {
+      throw controlled(CODE.INVALID_INPUT);
+    }
+    const mode = input.mode === undefined ? 'all' : input.mode;
+    if (mode !== 'all' && mode !== 'any') throw controlled(CODE.INVALID_INPUT);
+    const rawTimeout = Number(input.timeoutMs);
+    const timeoutMs = Number.isFinite(rawTimeout)
+      ? Math.max(0, Math.min(Math.trunc(rawTimeout), timings.waitMaxMs))
+      : timings.waitMaxMs;
+    const out = {
+      operations: input.operations.map(waitOperationOf), // 完整 JSON 回放 → 还原宿主引用
+      mode,
+      timeoutMs,
+    };
+    return callSession('waitSessions', out);
+  }
+
+  async function runAction(task) {
+    const input = task?.input && typeof task.input === 'object' ? task.input : {};
+    switch (task?.action) {
+      case 'projects':
+        return runProjects(input);
+      case 'list':
+        return runList(input);
+      case 'read':
+        return runRead(input);
+      case 'create':
+        return runCreate(task, input);
+      case 'send':
+        return runSend(task, input);
+      case 'wait':
+        return runWait(input);
+      default:
+        throw controlled(CODE.UNKNOWN_ACTION);
+    }
+  }
+
+  // ---- 执行与回报 -----------------------------------------------------------
+  // result 总回传当前领取的 requestId（主管裁定）；失败回报 {ok:false,error:{code}}，
+  // 桥不自行生成新 id 重试——重派与冷启动重试归 hub。
+  async function executeTask(cfg, task) {
+    const startedAt = Date.now();
+    const taskId = typeof task?.taskId === 'string' ? task.taskId : '';
+    let ok = true;
+    let result = null;
+    let errorCode = null;
+    try {
+      result = await runAction(task);
+    } catch (err) {
+      ok = false;
+      errorCode = err instanceof ControlledError ? err.code : CODE.INTERNAL;
+    }
+    logInfo(
+      ok
+        ? `${task?.action} ok in ${Date.now() - startedAt}ms`
+        : `${task?.action} failed code=${errorCode}`,
+    );
+    const body = ok
+      ? { bridgeId: BRIDGE_ID, taskId, ok, result, requestId: task.requestId }
+      : { bridgeId: BRIDGE_ID, taskId, ok, error: { code: errorCode ?? CODE.INTERNAL } };
+    try {
+      await postJson(cfg, '/bridge/result', body, timings.helloTimeoutMs, core.aborts);
+    } catch (err) {
+      // 回报失败不重试：任务保持 claimed，hub 按领取超时以原 requestId 重派。
+      logWarn(`result-report-failed code=${err?.code ?? CODE.INTERNAL}`);
+    }
+  }
+
+  async function executeTasks(cfg, tasks) {
+    const queue = [...tasks];
+    const workerCount = Math.min(timings.maxInFlight, queue.length);
+    const worker = async () => {
+      while (queue.length > 0 && !core.stopped) {
+        const task = queue.shift();
+        core.inFlight += 1;
+        try {
+          await executeTask(cfg, task);
+        } finally {
+          core.inFlight -= 1;
+        }
+      }
+    };
+    const workers = [];
+    for (let i = 0; i < workerCount; i += 1) workers.push(worker());
+    await Promise.all(workers);
+  }
+
+  // ---- 连接循环 -------------------------------------------------------------
+  async function helloOnce(cfg) {
+    await postJson(
+      cfg,
+      '/bridge/hello',
+      { host: HOST_NAME, bridgeId: BRIDGE_ID, version: PLUGIN_VERSION, capabilities: CAPABILITIES },
+      timings.helloTimeoutMs,
+      core.aborts,
+    );
+  }
+
+  async function pullCycle(cfg) {
+    while (!core.stopped) {
+      const body = await post(
+        '/bridge/pull',
+        { bridgeId: BRIDGE_ID, waitMs: timings.pullWaitMs },
+        timings.pullWaitMs + timings.requestTimeoutMarginMs,
+      );
+      if (core.stopped) return;
+      const tasks = Array.isArray(body?.tasks) ? body.tasks : [];
+      if (tasks.length > 0) await executeTasks(cfg, tasks);
+    }
+  }
+
+  async function runLoop() {
+    let backoffMs = timings.backoffInitialMs;
+    while (!core.stopped) {
+      let cfg;
+      try {
+        cfg = readHubConfig(configPath);
+      } catch (err) {
+        logWarn(`hub-config code=${err?.code ?? CODE.INTERNAL}`);
+        await interruptibleSleep(backoffMs);
+        backoffMs = Math.min(backoffMs * 2, timings.backoffMaxMs);
+        continue;
+      }
+      try {
+        await helloOnce(cfg);
+        core.cfg = cfg;
+        core.connected = true;
+        logInfo('hub-hello');
+        backoffMs = timings.backoffInitialMs;
+        await pullCycle(cfg);
+      } catch (err) {
+        if (!core.stopped) logWarn(`hub-disconnected code=${err?.code ?? CODE.INTERNAL}`);
+      } finally {
+        core.connected = false;
+        core.cfg = null;
+      }
+      if (core.stopped) break;
+      await interruptibleSleep(backoffMs);
+      backoffMs = Math.min(backoffMs * 2, timings.backoffMaxMs);
+    }
+    core.loopSettled = true;
+    logInfo('bridge-stopped');
+  }
+
+  // ---- 事件订阅（首个 snapshot 只建基线；delta 增量上报） --------------------
+  function rowSessionId(row) {
+    const ref = row?.session;
+    if (ref && typeof ref === 'object' && typeof ref.sessionId === 'string') return ref.sessionId;
+    if (typeof ref === 'string' && ref) return toSessionId(ref);
+    return null;
+  }
+
+  function transitionEvent(prev, next) {
+    if (prev === undefined || prev === next) return null;
+    if (prev === 'running' && next === 'idle') return EVENT_TYPES.SESSION_IDLE;
+    if (next === 'needs_attention') return EVENT_TYPES.SESSION_NEEDS_ATTENTION;
+    return null;
+  }
+
+  function reportEvent(type, sessionId) {
+    if (!Object.values(EVENT_TYPES).includes(type)) return;
+    if (!core.connected || !core.cfg) {
+      logWarn('event-dropped-offline');
+      return;
+    }
+    const event = { type, session: toHostSessionRef(sessionId), at: Date.now() };
+    postJson(
+      core.cfg,
+      '/bridge/event',
+      { bridgeId: BRIDGE_ID, events: [event] },
+      timings.helloTimeoutMs,
+      core.aborts,
+    ).catch((err) => logWarn(`event-send-failed code=${err?.code ?? CODE.INTERNAL}`));
+  }
+
+  function handleListEvent(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    if (ev.kind === 'snapshot') {
+      core.baseline = new Map();
+      const rows = Array.isArray(ev.sessions) ? ev.sessions : [];
+      for (const row of rows) {
+        const id = rowSessionId(row);
+        if (id) core.baseline.set(id, typeof row.status === 'string' ? row.status : 'unknown');
+      }
+      return; // 首个 snapshot 仅建基线，不报事件
+    }
+    if (ev.kind === 'delta') {
+      const upserted = Array.isArray(ev.upserted) ? ev.upserted : [];
+      for (const row of upserted) {
+        const id = rowSessionId(row);
+        if (!id) continue;
+        const prev = core.baseline.get(id);
+        const next = typeof row.status === 'string' ? row.status : 'unknown';
+        core.baseline.set(id, next);
+        const type = transitionEvent(prev, next);
+        if (type) {
+          logInfo(`event ${type}`);
+          reportEvent(type, id);
+        }
+      }
+      const removed = Array.isArray(ev.removed) ? ev.removed : [];
+      for (const ref of removed) {
+        const id =
+          ref && typeof ref === 'object' && typeof ref.sessionId === 'string'
+            ? ref.sessionId
+            : typeof ref === 'string' && ref
+              ? toSessionId(ref)
+              : null;
+        if (id) core.baseline.delete(id); // removed 清基线
+      }
+    }
+  }
+
+  function attachSubscription() {
+    try {
+      core.subscription = ctx.sessions.onDidChangeList(
+        (ev) => {
+          try {
+            handleListEvent(ev);
+          } catch {
+            logWarn('list-event-handling-failed');
+          }
+        },
+        () => logWarn('list-subscription-ended'), // 错误对象不入日志（可能含宿主文本）
+      );
+    } catch {
+      logWarn('list-subscribe-failed');
+    }
+  }
+
+  // ---- 生命周期 -------------------------------------------------------------
+  function start() {
+    if (core.started || core.stopped) return; // 不重复启动轮询循环
+    core.started = true;
+    attachSubscription();
+    core.heartbeat = setInterval(() => {
+      if (core.stopped || !core.connected || !core.cfg) return;
+      if (core.inFlight <= 0) return; // 空闲时 pull 本身即心跳
+      helloOnce(core.cfg)
+        .then(() => logInfo('hub-heartbeat'))
+        .catch((err) => {
+          core.connected = false;
+          logWarn(`heartbeat-failed code=${err?.code ?? CODE.INTERNAL}`);
+        });
+    }, timings.heartbeatMs);
+    if (typeof core.heartbeat.unref === 'function') core.heartbeat.unref();
+    core.loopPromise = runLoop();
+  }
+
+  async function stop() {
+    if (!core.started || core.stopped) return;
+    core.stopped = true;
+    if (core.subscription) {
+      try {
+        core.subscription.dispose();
+      } catch {
+        /* 忽略 */
+      }
+      core.subscription = null;
+    }
+    if (core.heartbeat) {
+      clearInterval(core.heartbeat);
+      core.heartbeat = null;
+    }
+    abortAll(CODE.REQUEST_ABORTED);
+    core.connected = false;
+    core.cfg = null;
+    if (core.loopPromise) {
+      // 轮询循环此刻会退出；但在途执行（如 60s waitSessions）跨 RPC 不可取消，
+      // 只等待有限宽限，超时后由其在后台收尾（结果仍会回报 hub）。
+      await Promise.race([
+        core.loopPromise.catch(() => {}),
+        interruptibleSleep(timings.stopGraceMs),
+      ]);
+      for (const wake of [...core.sleepers]) wake(); // 清掉宽限计时器
+    }
+    logInfo('bridge-deactivated');
+  }
+
+  return {
+    start,
+    stop,
+    // 测试观察面：不含任何敏感值。
+    state() {
+      return {
+        started: core.started,
+        stopped: core.stopped,
+        connected: core.connected,
+        inFlight: core.inFlight,
+        loopSettled: core.loopSettled,
+        baselineSize: core.baseline.size,
+      };
+    },
+  };
+}
+
+// ---- 插件入口：activate 不等待 hub（注册后台循环与订阅即返回） --------------
+
+let activeBridge = null;
+
+export async function activate(ctx) {
+  if (activeBridge) return;
+  const bridge = createBridge(ctx);
+  activeBridge = bridge;
+  bridge.start(); // 同步启动后台循环；activate 立即返回，不阻塞等待 hub
+}
+
+export async function deactivate() {
+  const bridge = activeBridge;
+  activeBridge = null;
+  if (bridge) await bridge.stop(); // 停轮询/定时器并释放订阅
+}

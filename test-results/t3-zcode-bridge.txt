@@ -1,0 +1,104 @@
+=== 票3 ZCode 正式桥 — 测试原始输出 ===
+日期: 2026-11-17 00:28:30  Node: v24.19.0  分支: t3-zcode-bridge  基线: 票3施工提交（37991e2 插件 / aaf61ff 测试 + 在途≤4用例）
+
+--- 命令 1: cd zcode-bridge && node --test "test/*.test.js" (桥自身测试, 03.1~03.7) ---
+✔ 03.1 清单与本地市场：name/version/grants/protocols/engines/activationEvents 准确，无 fullAccess (1.3244ms)
+✔ 03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→result；心跳/在线可见 (67.6612ms)
+✔ 03.2 hub 不存在：activate 立即返回不阻塞，后台退避重读配置；hub 出现后连上；start 不重复启动循环 (292.603ms)
+✔ 03.3 list→listSessions：--project 裸 id 经 listProjects 唯一匹配后透传原引用 (50.5643ms)
+✔ 03.3 list 不传 project 用宿主默认；project 未找到/不唯一受控报错 (103.8073ms)
+✔ 03.3 projects→listProjects 透传 query 与结果 (46.8891ms)
+✔ 03.3 read→readSession：剥 zcode: 前缀；旧式无前缀 sessionId 不改写；view/limit 透传 (61.2062ms)
+✔ 03.3 create→createSession：写动作显式用 hub requestId；project 解析；回执补 zcode: 前缀 (61.3212ms)
+✔ 03.3 wait→waitSessions：operation 完整 JSON 回放并还原宿主引用；timeoutMs 钳制 ≤60s；mode 默认 all (62.4025ms)
+✔ 03.3 wait 超长等待真实透传：timeoutMs 在桥上限内不被截断 (45.2892ms)
+✔ 03.3 在途执行并发 ≤4：六个 wait 任务最多同时执行 4 个 (232.5694ms)
+✔ 03.4 send accepted/queued 如实回传 (46.8576ms)
+✔ 03.4 send 明确 rejected（注入具体冷启动码）→ hub 以新 requestId 重试，桥两次都用 hub 值 (153.5669ms)
+✔ 03.4 send rejected 重试耗尽：reason 原样带回 hub，桥不自造 ID、不额外重试 (401.443ms)
+✔ 03.4 send unknown → hub 以原 requestId 重派（对账），桥重派后仍用同值 (401.5082ms)
+✔ 03.4 create creation=rejected（明确未创建）→ hub 新 requestId 重试；created 后正常 (153.9339ms)
+✔ 03.4 create 已创建但首条 rejected：原样返回不重试，sessionRef 仍写入 (45.8926ms)
+✔ 03.4 ctx 抛错：桥如实回 ok:false，受控错误码；不重试不粉饰 (61.9406ms)
+✔ 03.6 hub 重启（端口与令牌变化）后桥重读配置、重新 hello 并恢复领取 (524.0809ms)
+✔ 03.6 deactivate 停轮询/定时器并释放订阅；之后不再领取任务 (739.515ms)
+✔ 03.6 长等待执行期间心跳持续推进（不被 wait 阻塞） (1267.7424ms)
+✔ 03.6 长等待在途时 deactivate 在宽限内返回；在途结果仍回报 hub (216.6732ms)
+✔ 03.7 桥日志零命中：prompt 正文/令牌/自由文本 reason/异常原文；仍有动作与受控码 (185.2127ms)
+✔ 03.5 首个 snapshot（含 idle/needs_attention）仅建基线，不报任何事件 (243.2443ms)
+✔ 03.5 delta 转换：running→idle 报 session.idle；转 needs_attention 报；不变不重复报 (260.3402ms)
+✔ 03.5 removed 清基线：重新出现先建基线，之后的 running→idle 再次上报 (371.6748ms)
+✔ 03.5 离线期间事件丢弃（受控日志），重连后恢复上报 (477.9572ms)
+✔ 03.5 订阅错误经 onError 记受控日志；事件类型只取自常量表 (46.2056ms)
+ℹ tests 28
+ℹ suites 0
+ℹ pass 28
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 5340.5746
+桥测试退出码: 0
+
+--- 命令 2: node --test "test/*.test.js" (工作树根目录, 回归票01 hub 协议/持久化/CLI) ---
+✔ 无参数 / --help 输出合法 usage JSON (0.7653ms)
+✔ 未实现命令输出 not-implemented 且退出码非 0 (0.4465ms)
+✔ 未知命令输出 unknown-command 且退出码非 0 (0.566ms)
+✔ 01.2 无令牌 401，错误令牌 401，错误 Host 403，正确 200 (35.826ms)
+✔ 01.2 非法 JSON 返回 JSON 错误；超过 1 MiB 请求体被拒绝 (14.6893ms)
+✔ 01.1 hub.json 固定 {port, token}，token 32 字节随机，port 0 写入实际端口 (10.1516ms)
+✔ 01.1 正常重启沿用原 token（不随意更换） (12.9413ms)
+✔ 01.7 假桥走通 hello→领取→成功结果→事件；事件 ID 递增；心跳与在线可查询 (18.9394ms)
+✔ 01.7 终态重复结果不重复终结；不同 host 不互领任务 (16.6681ms)
+✔ 01.7 result 可选 requestId：缺省按当前 attempt；带值不匹配被忽略 (17.2632ms)
+✔ 01.3 领取后不回结果，超时再 pull 拿到同一 taskId/requestId；回结果后查终态 (18.2751ms)
+✔ 01.4 send 明确 rejected 命中原因表→延迟后新 requestId 重试，最多 3 次 (26.6328ms)
+✔ 01.4 不匹配原因不重试；unknown 不换新 ID；create 部分成功不重试 (18.0377ms)
+✔ 01.4 create 明确 creation=rejected 命中原因表 → 换新 requestId 重试 (15.1152ms)
+✔ 01.5 目标桥离线任务保留 queued；hello 后领取；到寿命 expired 不再领 (15.1123ms)
+✔ 01.6 重启后 queued 可领取，claimed 按领取超时以原 requestId 恢复，终态不退回 queued (21.3856ms)
+✔ B2 部分成功回执（creation=created + firstInput rejected）完整可见，不触发整次 create 重试 (12.2123ms)
+✔ B3 create 成功回执的 session 字段写入 sessionRef 与 awaitingIdle（HTTP 端到端） (11.8511ms)
+✔ B4 超期任务回执被拒为 task-expired（410），不标 done (11.4669ms)
+✔ B4 静默离线推进时钟后查询即显示 offline（无后台调度） (11.5369ms)
+✔ B5 哨兵字符串经 events/bridgeId 上报后不进入日志 (12.892ms)
+✔ 空 pull 长轮询非零等待：等待中被提交的任务可被唤醒领取 (57.3919ms)
+✔ 两桥并发 pull 同一任务不双领（事务领取） (14.0879ms)
+✔ B2(复审) 默认通配原因表下第四次拒绝后 result 完整可见 (19.7172ms)
+✔ B1(复审) 预置 Everyone:(R) 的 hub.json 启动后 DACL 仅当前用户 (56.0453ms)
+✔ 错误码全为小写 kebab-case，且都有 HTTP 状态映射 (1.1332ms)
+✔ 状态与动作集合 (0.0989ms)
+✔ 会话引用校验 <host>:<sessionId> (0.0876ms)
+✔ Host 头仅接受实际端口的 127.0.0.1:<port> / localhost:<port> (0.072ms)
+✔ 冷启动原因表默认通配，可配置精确表 (0.1001ms)
+✔ send 回执分类：明确 rejected 才换新 ID，unknown 原 ID 对账 (0.7051ms)
+✔ create 回执分类：仅明确 creation=rejected 才换新 ID；已创建或部分成功保守不重试 (0.0826ms)
+✔ 其他动作一律不触发换新 ID 重试 (0.0697ms)
+✔ 事件类型白名单与会话引用字段契约 (0.1052ms)
+✔ 引用白名单：bridgeId/host/session 仅接受受控字符 (0.2073ms)
+✔ 默认常量与 newRequestId (0.2539ms)
+✔ 建表并落盘持久化：重启后任务仍在 (12.1375ms)
+✔ 领取超时以原 requestId 恢复派发（H3），claimed 不退回其它状态 (10.6427ms)
+✔ 冷启动重试换新 requestId，retries+1，不重置创建时间与 24h 期限 (10.6265ms)
+✔ 终态幂等：首个结果生效，重复结果不重复终结，attempt 不匹配被忽略 (9.8358ms)
+✔ 带值不匹配的 requestId 被忽略，不改变非终态任务 (10.0925ms)
+✔ 总寿命到期标记 expired，之后不再领取 (9.8098ms)
+✔ 不同 host 不互领任务；session 过滤生效 (10.8467ms)
+✔ events 持久化递增 ID；bridges 心跳与在线状态 (10.6985ms)
+✔ B2 失败/部分成功回执完整保留（不因 ok=false 被丢弃） (12.2878ms)
+✔ B3 create 成功从 session 字段写 sessionRef 与 awaitingIdle (10.8993ms)
+✔ B3 send 成功沿用提交时的 sessionRef（不依赖回执字段） (10.4484ms)
+✔ B4 查询边界刷新时间状态：静默离线与超期即时可见 (10.3821ms)
+✔ B4 超期任务回执被拒为 expired（事务内再次校验 expiresAt） (10.6011ms)
+✔ close 幂等：重复关闭不抛错 (8.3786ms)
+✔ B3(复审) read/list 等非 create/send 带 sessionRef 成功也不置 awaitingIdle (14.1484ms)
+✔ B2(复审) 重试耗尽终结时保存最终结构化回执 (9.747ms)
+ℹ tests 52
+ℹ suites 0
+ℹ pass 52
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 576.4944
+票01回归退出码: 0

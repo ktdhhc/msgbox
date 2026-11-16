@@ -1,0 +1,13 @@
+{
+  "name": "msgbox-bridge",
+  "version": "0.2.0",
+  "description": "Official msgbox bridge: connects to the local msgbox hub, pulls scheduling tasks and executes them against ZCode sessions (projects, list, read, create, send, wait); reports session state events. No local listening port.",
+  "author": { "name": "local" },
+  "extension": {
+    "engines": { "zcode": "^1.4.0" },
+    "main": "extension.mjs",
+    "activationEvents": ["onAvailable"],
+    "grants": ["sessions.read", "sessions.write"],
+    "protocols": { "sessions": 1 }
+  }
+}
