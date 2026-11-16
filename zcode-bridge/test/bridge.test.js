@@ -428,6 +428,42 @@ test('03.3 wait 超长等待真实透传：timeoutMs 在桥上限内不被截断
   }
 });
 
+test('03.3 在途执行并发 ≤4：六个 wait 任务最多同时执行 4 个', async () => {
+  const env = await setup();
+  let active = 0;
+  let maxActive = 0;
+  try {
+    await env.waitOnline();
+    env.fake.setBehavior('waitSessions', async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await sleep(80);
+      active -= 1;
+      return { status: 'completed', operations: [] };
+    });
+    const tasks = [];
+    for (let i = 0; i < 6; i += 1) {
+      tasks.push(
+        env.hub.hub.submitTask({
+          host: 'zcode',
+          action: 'wait',
+          input: { operations: [{ sessionId: `sess_c${i}`, commandId: `c${i}` }], timeoutMs: 60000 },
+        }),
+      );
+    }
+    await waitFor(
+      () => tasks.every((t) => env.hub.hub.getTask(t.taskId).status === 'done'),
+      'six waits done',
+      10000,
+    );
+    assert.equal(env.fake.calls.length, 6);
+    assert.ok(maxActive <= 4, `in-flight never exceeds 4 (observed ${maxActive})`);
+    assert.ok(maxActive >= 2, `executor actually parallelizes (observed ${maxActive})`);
+  } finally {
+    await env.teardown();
+  }
+});
+
 // ---- 03.4 回执矩阵：如实回报，不粉饰、不自造 ID 重试 -----------------------------
 
 test('03.4 send accepted/queued 如实回传', async () => {
