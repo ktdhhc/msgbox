@@ -82,6 +82,19 @@ export const EVENTS = Object.freeze({
   BRIDGE_ONLINE: 'bridge.online',
   BRIDGE_OFFLINE: 'bridge.offline',
 });
+const EVENT_TYPE_SET = new Set(Object.values(EVENTS));
+
+/** 事件 type 只允许上表常量；未知类型一律跳过，绝不原样记录。 */
+export function isValidEventType(type) {
+  return typeof type === 'string' && EVENT_TYPE_SET.has(type);
+}
+
+// ---- 回执字段契约 ---------------------------------------------------------
+// 契约定死：桥在 create 成功回执里用 `session` 字段回传会话引用
+// （带宿主前缀的字符串，如 `zcode:sess_1`）。票03 正式桥按此字段回传，
+// 不得改用其它名字。hub 终结 create 任务时读取该字段写 sessionRef 与
+// awaitingIdle；send 仍沿用提交时的 sessionRef。
+export const SESSION_REF_FIELD = 'session';
 
 // ---- 宿主回执 / 创建阶段 --------------------------------------------------
 export const RECEIPT = Object.freeze({
@@ -188,6 +201,18 @@ export function isValidSessionRef(ref) {
   if (typeof ref !== 'string') return false;
   const i = ref.indexOf(':');
   return i > 0 && i < ref.length - 1;
+}
+
+/** 引用类外部值（bridgeId / host）白名单：≤64 且仅 [A-Za-z0-9._-]。 */
+const REF_VALUE_RE = /^[A-Za-z0-9._-]{1,64}$/;
+export function isValidRefValue(value) {
+  return typeof value === 'string' && REF_VALUE_RE.test(value);
+}
+
+/** 会话引用白名单：≤128 且仅 [A-Za-z0-9._:-]（含 <host>:<id> 的分隔冒号）。 */
+const SESSION_REF_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+export function isSafeSessionRef(value) {
+  return isValidSessionRef(value) && SESSION_REF_RE.test(value);
 }
 
 /** Host 头仅接受实际端口的 127.0.0.1:<port> 或 localhost:<port>。 */

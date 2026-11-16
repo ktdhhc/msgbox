@@ -27,6 +27,9 @@ import {
   errorBody,
   okBody,
   isValidHostHeader,
+  isValidEventType,
+  isValidRefValue,
+  isSafeSessionRef,
   classifyReceipt,
 } from './protocol.js';
 
@@ -58,15 +61,23 @@ function resolveStartPort(optionPort, hubJson) {
   return DEFAULTS.PORT;
 }
 
-/** Windows: 去继承并只授权当前用户；失败抛错（由 start 清理未保护文件）。 */
-function protectTokenFile(filePath) {
-  if (process.platform !== 'win32') return;
+/**
+ * B1：为 hub.json 建立「仅当前用户」的 DACL。
+ * 顺序（关键）：先创建空文件 → 去继承(/inheritance:r) → 仅授权当前用户
+ * (/grant:r <user>:(F)) → 最后才写入 {port,token}。
+ * 新文件没有其它主体的显式授权，/inheritance:r 去掉继承来的 ACE 后，
+ * 整个 DACL 只剩当前用户；由此避免「先写令牌再改 ACL」的暴露窗口，
+ * 也避免 /grant:r 无法清除其他主体既有显式授权的问题。失败抛受控错误。
+ */
+function createProtectedTokenFile(filePath) {
+  if (process.platform !== 'win32') {
+    fs.writeFileSync(filePath, '', { mode: 0o600 });
+    return;
+  }
   const user = process.env.USERNAME || process.env.USER || 'Users';
-  execFileSync(
-    'icacls',
-    [filePath, '/inheritance:r', '/grant:r', `${user}:(F)`],
-    { stdio: 'pipe' },
-  );
+  fs.writeFileSync(filePath, '', { mode: 0o600 });
+  execFileSync('icacls', [filePath, '/inheritance:r'], { stdio: 'pipe' });
+  execFileSync('icacls', [filePath, '/grant:r', `${user}:(F)`], { stdio: 'pipe' });
 }
 
 function makeLogger({ sink, fileLog, dataDir, now }) {
@@ -81,7 +92,13 @@ function makeLogger({ sink, fileLog, dataDir, now }) {
       stream = null;
     }
   }
-  return (code, meta = {}) => {
+  if (stream) {
+    // stream error 受控处理：不把异常原文写进任何日志。
+    stream.on('error', () => {
+      stream.destroy();
+    });
+  }
+  const log = (code, meta = {}) => {
     const safe = { code };
     for (const key of LOG_FIELDS) {
       if (meta[key] !== undefined) safe[key] = meta[key];
@@ -94,7 +111,7 @@ function makeLogger({ sink, fileLog, dataDir, now }) {
         /* 日志 sink 异常不影响业务 */
       }
     }
-    if (stream && !stream.destroyed) {
+    if (stream && !stream.destroyed && !stream.writableEnded) {
       try {
         stream.write(JSON.stringify(safe) + '\n');
       } catch {
@@ -102,6 +119,16 @@ function makeLogger({ sink, fileLog, dataDir, now }) {
       }
     }
   };
+  log.close = () => {
+    if (stream && !stream.destroyed && !stream.writableEnded) {
+      try {
+        stream.end();
+      } catch {
+        /* 忽略关闭失败 */
+      }
+    }
+  };
+  return log;
 }
 
 function sendJson(res, status, obj) {
@@ -208,12 +235,13 @@ export function createHub(options = {}) {
 
   async function persistHubJsonAndProtect() {
     fs.mkdirSync(dataDir, { recursive: true });
-    fs.writeFileSync(hubPath, JSON.stringify({ port: actualPort, token }), { mode: 0o600 });
     if (config.secureToken) {
       try {
-        protectTokenFile(hubPath);
+        // B1：先建立仅当前用户可访问的空文件，再写入令牌。
+        // 一旦 ACL 设置失败，文件此刻还是空的（不含令牌），可以安全删除。
+        createProtectedTokenFile(hubPath);
       } catch (err) {
-        // ACL 失败：删除未保护文件、停服、抛受控错误（不含 icacls 原文）。
+        // ACL 失败：删除（空的）未保护文件、停服、抛受控错误（不含 icacls 原文）。
         try {
           fs.unlinkSync(hubPath);
         } catch {
@@ -223,7 +251,12 @@ export function createHub(options = {}) {
         e.code = 'token-acl-failed';
         throw e;
       }
+    } else {
+      // 测试注入 secureToken:false：跳过 ACL，仅写空文件保持流程一致。
+      fs.writeFileSync(hubPath, '', { mode: 0o600 });
     }
+    // DACL 已就位（或测试跳过），现在写入令牌。
+    fs.writeFileSync(hubPath, JSON.stringify({ port: actualPort, token }));
   }
 
   function fail(res, code, extra = {}) {
@@ -232,22 +265,24 @@ export function createHub(options = {}) {
   }
 
   async function handleBridgeRequest(req, res, pathname, body) {
-    const bridgeId = typeof body.bridgeId === 'string' ? body.bridgeId : null;
+    // B5：bridgeId/host 作为日志引用，必须是受控白名单值，绝不记录任意正文。
+    const bridgeId = isValidRefValue(body.bridgeId) ? body.bridgeId : null;
+    const host = isValidRefValue(body.host) ? body.host : null;
 
     if (pathname === '/bridge/hello') {
-      if (!bridgeId || typeof body.host !== 'string' || !body.host) {
+      if (!bridgeId || !host) {
         return fail(res, ERRORS.INVALID_INPUT, { action: 'hello' });
       }
       store.upsertBridge({
         bridgeId,
-        host: body.host,
+        host,
         version: typeof body.version === 'string' ? body.version : null,
         capabilities: Array.isArray(body.capabilities) ? body.capabilities : null,
         sessions: Array.isArray(body.sessions) ? body.sessions : null,
         now: config.now(),
       });
       store.markBridgesOffline({ now: config.now(), timeoutMs: config.onlineTimeoutMs });
-      log('bridge.hello', { action: 'hello', bridgeId, host: body.host });
+      log('bridge.hello', { action: 'hello', bridgeId, host });
       return sendJson(res, 200, okBody());
     }
 
@@ -299,11 +334,17 @@ export function createHub(options = {}) {
     }
 
     if (pathname === '/bridge/result') {
-      if (!bridgeId || typeof body.taskId !== 'string') {
+      // taskId 作引用/回显用途，须为受控格式，绝不回显任意正文。
+      if (!bridgeId || !isValidRefValue(body.taskId)) {
         return fail(res, ERRORS.INVALID_INPUT, { action: 'result' });
       }
-      const task = store.getTask(body.taskId);
+      // B4：查询边界刷新时间状态，超期任务在此即可识别。
+      const task = store.getTask(body.taskId, { now: config.now() });
       if (!task) return fail(res, ERRORS.TASK_NOT_FOUND, { action: 'result', taskId: body.taskId });
+      if (task.status === STATUS.EXPIRED) {
+        log('bridge.result.task-expired', { action: 'result', taskId: task.taskId });
+        return fail(res, ERRORS.TASK_EXPIRED, { taskId: task.taskId });
+      }
       if (STATUS_DONE_SET.has(task.status)) {
         // 终态重复结果：幂等忽略，记受控日志。
         log('bridge.result.duplicate', { action: 'result', taskId: task.taskId, status: task.status });
@@ -342,10 +383,16 @@ export function createHub(options = {}) {
       const completed = store.completeTask({
         taskId: task.taskId,
         ok,
-        result: ok ? result : null,
+        // B2：无论 ok 与否都保留桥回传的结构化回执（失败/部分成功可查）。
+        result,
         errorCode,
         now: config.now(),
       });
+      if (completed.status === 'expired') {
+        // B4：超期任务不接受结果，返回受控错误码。
+        log('bridge.result.task-expired', { action: 'result', taskId: task.taskId });
+        return fail(res, ERRORS.TASK_EXPIRED, { taskId: task.taskId });
+      }
       log('bridge.result.completed', {
         action: 'result',
         taskId: task.taskId,
@@ -369,21 +416,27 @@ export function createHub(options = {}) {
         now: config.now(),
       });
       let count = 0;
+      const acceptedTypes = [];
       for (const ev of body.events) {
-        if (!ev || typeof ev.type !== 'string') continue;
+        // B5：type 必须命中常量表；未知类型跳过，绝不原样记录或入库。
+        if (!ev || !isValidEventType(ev.type)) continue;
+        // session 仅作引用用途，校验为受控格式；非法则丢弃引用，不记原值。
+        const sessionRef = isSafeSessionRef(ev.session) ? ev.session : null;
         store.appendEvent({
           type: ev.type,
-          sessionRef: typeof ev.session === 'string' ? ev.session : null,
+          sessionRef,
           at: Number.isFinite(ev.at) ? ev.at : config.now(),
           data: ev.data && typeof ev.data === 'object' ? ev.data : null,
         });
+        acceptedTypes.push(ev.type);
         count += 1;
       }
       log('bridge.event', {
         action: 'event',
         bridgeId,
         eventCount: count,
-        eventType: count > 0 ? body.events[0].type : undefined,
+        // 仅记录常量表内的受控类型，不含宿主自由文本。
+        eventType: acceptedTypes.length > 0 ? acceptedTypes[0] : undefined,
       });
       return sendJson(res, 200, okBody({ accepted: count }));
     }
@@ -465,6 +518,7 @@ export function createHub(options = {}) {
       } catch (err) {
         await new Promise((r) => server.close(r));
         store.close();
+        log.close();
         server = null;
         throw err;
       }
@@ -479,6 +533,7 @@ export function createHub(options = {}) {
       }
       store.close();
       log('hub.stopped', { status: 'ok' });
+      log.close();
     },
 
     // ---- 内部/票02 模块接口 ------------------------------------------------
@@ -499,11 +554,11 @@ export function createHub(options = {}) {
         now: config.now(),
       });
     },
-    getTask: (taskId) => store.getTask(taskId),
-    listTasks: (opts) => store.listTasks(opts),
+    getTask: (taskId) => store.getTask(taskId, { now: config.now() }),
+    listTasks: (opts) => store.listTasks({ ...opts, now: config.now() }),
     listEvents: (opts) => store.listEvents(opts),
-    getBridge: (bridgeId) => store.getBridge(bridgeId),
-    listBridges: () => store.listBridges(),
+    getBridge: (bridgeId) => store.getBridge(bridgeId, { now: config.now() }),
+    listBridges: () => store.listBridges({ now: config.now() }),
     appendEvent: (ev) => store.appendEvent({ ...ev, at: ev.at ?? config.now() }),
   };
 

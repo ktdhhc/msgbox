@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { DEFAULTS, STATUS, isTerminalStatus } from './protocol.js';
+import { DEFAULTS, STATUS, isTerminalStatus, SESSION_REF_FIELD } from './protocol.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tasks (
@@ -130,16 +130,14 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA);
+    this.closed = false;
   }
 
   close() {
-    // node:sqlite 在已关闭的库上再次 close 会抛 ERR_INVALID_STATE；
-    // 重启测试里会先 stop 再 stop，这里做幂等。
-    try {
-      this.db.close();
-    } catch {
-      /* 已关闭 */
-    }
+    // 仅忽略「已关闭」这一幂等情形；其余异常照常抛出。
+    if (this.closed) return;
+    this.db.close();
+    this.closed = true;
   }
 
   // ---- 内部事务助手 -------------------------------------------------------
@@ -157,6 +155,30 @@ export class Store {
       }
       throw err;
     }
+  }
+
+  /**
+   * 统一时间状态维护（B4）：把到总寿命的非终态任务标记为 expired，
+   * 把心跳超时的桥标记为 offline。在查询、领取、结果处理边界调用，
+   * 不建后台调度框架。now 由调用方注入（注入时钟便于短时测试）。
+   */
+  refreshTimeState({ now = Date.now(), timeoutMs } = {}) {
+    return this._transaction(() => this._refreshTimeStateUnchecked({ now, timeoutMs }));
+  }
+
+  /** 不带事务的版本，供已在事务内的 claimTasks / completeTask 复用。 */
+  _refreshTimeStateUnchecked({ now = Date.now(), timeoutMs } = {}) {
+    const t = timeoutMs ?? this.config.onlineTimeoutMs;
+    const expired = this.db
+      .prepare(
+        `UPDATE tasks SET status = ?, finishedAt = ?
+         WHERE status IN (?, ?) AND expiresAt <= ? AND finishedAt IS NULL`,
+      )
+      .run(STATUS.EXPIRED, now, STATUS.QUEUED, STATUS.CLAIMED, now).changes;
+    const offline = this.db
+      .prepare('UPDATE bridges SET online = 0 WHERE online = 1 AND lastSeen < ?')
+      .run(now - t).changes;
+    return { expired, offline };
   }
 
   // ---- tasks --------------------------------------------------------------
@@ -194,11 +216,13 @@ export class Store {
     return toTask(row);
   }
 
-  getTask(taskId) {
+  getTask(taskId, { now } = {}) {
+    if (now !== undefined) this.refreshTimeState({ now });
     return toTask(this.db.prepare('SELECT * FROM tasks WHERE taskId = ?').get(taskId));
   }
 
-  listTasks({ status, host, limit = 200 } = {}) {
+  listTasks({ status, host, limit = 200, now } = {}) {
+    if (now !== undefined) this.refreshTimeState({ now });
     let sql = 'SELECT * FROM tasks WHERE 1=1';
     const args = [];
     if (status) {
@@ -220,13 +244,9 @@ export class Store {
    */
   claimTasks({ bridgeId, host, sessions, now = Date.now() }) {
     return this._transaction(() => {
-      // 1) 总寿命到期 → expired（含 claimed，避免超时重派把超期任务复活）。
-      this.db
-        .prepare(
-          `UPDATE tasks SET status = ?, finishedAt = ?
-           WHERE status IN (?, ?) AND expiresAt <= ? AND finishedAt IS NULL`,
-        )
-        .run(STATUS.EXPIRED, now, STATUS.QUEUED, STATUS.CLAIMED, now);
+      // 1) 统一时间状态维护：总寿命到期 → expired（含 claimed，
+      //    避免超时重派把超期任务复活）；心跳超时桥 → offline。
+      this._refreshTimeStateUnchecked({ now });
 
       // 2) 领取超时 → 原 requestId 恢复派发（仅非终态、未过期）。
       this.db
@@ -293,28 +313,45 @@ export class Store {
     now = Date.now(),
   }) {
     return this._transaction(() => {
+      // B4：事务内先做时间状态维护；已超期则不接受结果，返回 expired。
+      this._refreshTimeStateUnchecked({ now });
       const row = this.db.prepare('SELECT * FROM tasks WHERE taskId = ?').get(taskId);
       if (!row) return { status: 'not-found' };
-      if (isTerminalStatus(row.status)) return { status: 'already-terminal', task: toTask(row) };
+      // 超期须先于通用终态判断（expired 也属终态）；已终态的超期任务才算 expired。
+      if (row.status === STATUS.EXPIRED || (row.expiresAt <= now && !isTerminalStatus(row.status))) {
+        return { status: 'expired', task: toTask(row) };
+      }
+      if (isTerminalStatus(row.status)) {
+        return { status: 'already-terminal', task: toTask(row) };
+      }
       if (requestId != null && requestId !== row.requestId) {
         return { status: 'ignored-attempt-mismatch', task: toTask(row) };
       }
 
-      const setAwaitingIdle =
-        ok && (row.action === 'create' || row.action === 'send') && row.sessionRef ? 1 : 0;
+      // B3：create 成功回执里带 `session`，据此写 sessionRef；send 沿用提交时引用。
+      let sessionRef = row.sessionRef;
+      if (row.action === 'create' && ok) {
+        const reported = result && typeof result === 'object' ? result[SESSION_REF_FIELD] : null;
+        if (typeof reported === 'string' && reported) sessionRef = reported;
+      }
+      // B2：保留桥回传的结构化 result，不用外层 ok 决定丢弃；
+      //     awaitingIdle 仅在终态且确有会话引用时置位。
+      const setAwaitingIdle = ok && sessionRef ? 1 : 0;
       this.db
         .prepare(
           `UPDATE tasks
               SET status = ?, ok = ?, result = ?, errorCode = ?, finishedAt = ?,
-                  awaitingIdle = ?, claimedBy = NULL
+                  sessionRef = ?, awaitingIdle = ?, claimedBy = NULL
             WHERE taskId = ? AND status NOT IN (?, ?, ?)`,
         )
         .run(
           ok ? STATUS.DONE : STATUS.FAILED,
           ok ? 1 : 0,
+          // result 一律按结构化回执保存（失败/部分成功同样可见）。
           result == null ? null : JSON.stringify(result),
           errorCode,
           now,
+          sessionRef,
           setAwaitingIdle,
           taskId,
           STATUS.DONE,
@@ -404,7 +441,8 @@ export class Store {
     return this.getBridge(bridgeId);
   }
 
-  getBridge(bridgeId) {
+  getBridge(bridgeId, { now } = {}) {
+    if (now !== undefined) this.refreshTimeState({ now });
     const row = this.db.prepare('SELECT * FROM bridges WHERE bridgeId = ?').get(bridgeId);
     if (!row) return null;
     return {
@@ -418,7 +456,8 @@ export class Store {
     };
   }
 
-  listBridges() {
+  listBridges({ now } = {}) {
+    if (now !== undefined) this.refreshTimeState({ now });
     return this.db
       .prepare('SELECT * FROM bridges ORDER BY lastSeen DESC')
       .all()
