@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { DEFAULTS, STATUS, isTerminalStatus, SESSION_REF_FIELD } from './protocol.js';
+import { DEFAULTS, STATUS, ACTIONS, isTerminalStatus, SESSION_REF_FIELD } from './protocol.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tasks (
@@ -335,8 +335,10 @@ export class Store {
         if (typeof reported === 'string' && reported) sessionRef = reported;
       }
       // B2：保留桥回传的结构化 result，不用外层 ok 决定丢弃；
-      //     awaitingIdle 仅在终态且确有会话引用时置位。
-      const setAwaitingIdle = ok && sessionRef ? 1 : 0;
+      // B3（复审）：awaitingIdle 仅限 create/send 成功且确有会话引用；
+      //   read/list/wait/projects 即便带 sessionRef 也绝不置位。
+      const isWakeAction = row.action === ACTIONS.CREATE || row.action === ACTIONS.SEND;
+      const setAwaitingIdle = ok && isWakeAction && sessionRef ? 1 : 0;
       this.db
         .prepare(
           `UPDATE tasks
@@ -367,7 +369,7 @@ export class Store {
    * 冷启动重试：换新 requestId、retries+1、延迟再派发。
    * 不重置 createdAt/expiresAt；达到上限则标记 failed 终态。
    */
-  retryTaskWithNewRequestId({ taskId, now = Date.now(), delayMs } = {}) {
+  retryTaskWithNewRequestId({ taskId, result = null, now = Date.now(), delayMs } = {}) {
     const delay = delayMs ?? this.config.coldStartRetryDelayMs;
     return this._transaction(() => {
       const row = this.db.prepare('SELECT * FROM tasks WHERE taskId = ?').get(taskId);
@@ -375,16 +377,18 @@ export class Store {
       if (isTerminalStatus(row.status)) return { status: 'already-terminal', task: toTask(row) };
 
       if (row.retries >= this.config.maxRetries) {
+        // B2（复审）：耗尽终结时保存桥最终结构化回执，不再丢成 result:null。
         this.db
           .prepare(
             `UPDATE tasks SET status = ?, ok = 0, errorCode = ?, finishedAt = ?,
-                    claimedBy = NULL
+                    result = ?, claimedBy = NULL
              WHERE taskId = ? AND status NOT IN (?, ?, ?)`,
           )
           .run(
             STATUS.FAILED,
             'retry-exhausted',
             now,
+            result == null ? null : JSON.stringify(result),
             taskId,
             STATUS.DONE,
             STATUS.FAILED,

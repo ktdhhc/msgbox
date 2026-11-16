@@ -62,22 +62,41 @@ function resolveStartPort(optionPort, hubJson) {
 }
 
 /**
- * B1：为 hub.json 建立「仅当前用户」的 DACL。
- * 顺序（关键）：先创建空文件 → 去继承(/inheritance:r) → 仅授权当前用户
- * (/grant:r <user>:(F)) → 最后才写入 {port,token}。
- * 新文件没有其它主体的显式授权，/inheritance:r 去掉继承来的 ACE 后，
- * 整个 DACL 只剩当前用户；由此避免「先写令牌再改 ACL」的暴露窗口，
- * 也避免 /grant:r 无法清除其他主体既有显式授权的问题。失败抛受控错误。
+ * B1（复审）：真正「替换」hub.json 的 DACL，而不是截断已有文件。
+ * 截断（writeFileSync ''）不改变文件身份与既有显式 ACE，对预置了
+ * `Everyone:(R)` 等权限的旧文件无效。
+ *
+ * 做法：排他创建(wx)一个全新临时空文件 → 去继承(/inheritance:r) →
+ *   仅授权当前用户(/grant:r <user>:(F)) → 写入令牌 → 原子 rename 覆盖旧路径。
+ * 全新文件不带旧文件的显式 ACE，去继承后 DACL 只剩当前用户；rename 覆盖后
+ * 目标路径指向这个受保护文件。任一步失败都中止并清理临时文件（令牌未落盘）。
  */
-function createProtectedTokenFile(filePath) {
-  if (process.platform !== 'win32') {
-    fs.writeFileSync(filePath, '', { mode: 0o600 });
+function writeSecureTokenFile(filePath, content, secure) {
+  if (!secure || process.platform !== 'win32') {
+    fs.writeFileSync(filePath, content, { mode: 0o600 });
     return;
   }
   const user = process.env.USERNAME || process.env.USER || 'Users';
-  fs.writeFileSync(filePath, '', { mode: 0o600 });
-  execFileSync('icacls', [filePath, '/inheritance:r'], { stdio: 'pipe' });
-  execFileSync('icacls', [filePath, '/grant:r', `${user}:(F)`], { stdio: 'pipe' });
+  const dir = path.dirname(filePath);
+  const tmp = path.join(dir, `.hub-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`);
+  try {
+    // 排他创建：若同名已存在则失败，确保是全新文件、无旧显式 ACE。
+    const fd = fs.openSync(tmp, 'wx', 0o600);
+    fs.closeSync(fd);
+    execFileSync('icacls', [tmp, '/inheritance:r'], { stdio: 'pipe' });
+    execFileSync('icacls', [tmp, '/grant:r', `${user}:(F)`], { stdio: 'pipe' });
+    // DACL 已就位，才写入令牌。
+    fs.writeFileSync(tmp, content);
+    // 原子替换旧路径（Windows rename = MoveFileEx，覆盖已存在文件）。
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* 忽略 */
+    }
+    throw err;
+  }
 }
 
 function makeLogger({ sink, fileLog, dataDir, now }) {
@@ -235,28 +254,17 @@ export function createHub(options = {}) {
 
   async function persistHubJsonAndProtect() {
     fs.mkdirSync(dataDir, { recursive: true });
-    if (config.secureToken) {
-      try {
-        // B1：先建立仅当前用户可访问的空文件，再写入令牌。
-        // 一旦 ACL 设置失败，文件此刻还是空的（不含令牌），可以安全删除。
-        createProtectedTokenFile(hubPath);
-      } catch (err) {
-        // ACL 失败：删除（空的）未保护文件、停服、抛受控错误（不含 icacls 原文）。
-        try {
-          fs.unlinkSync(hubPath);
-        } catch {
-          /* 忽略 */
-        }
-        const e = new Error('token-acl-failed');
-        e.code = 'token-acl-failed';
-        throw e;
-      }
-    } else {
-      // 测试注入 secureToken:false：跳过 ACL，仅写空文件保持流程一致。
-      fs.writeFileSync(hubPath, '', { mode: 0o600 });
+    const content = JSON.stringify({ port: actualPort, token });
+    try {
+      // B1（复审）：排他新建 + 受保护 DACL + 写令牌 + 原子替换；
+      // 失败时临时文件被清理，令牌不落盘，也未改动旧文件。
+      writeSecureTokenFile(hubPath, content, config.secureToken);
+    } catch (err) {
+      // 保留既有的「ACL 失败即中止启动」语义（受控错误，不含 icacls 原文）。
+      const e = new Error('token-acl-failed');
+      e.code = 'token-acl-failed';
+      throw e;
     }
-    // DACL 已就位（或测试跳过），现在写入令牌。
-    fs.writeFileSync(hubPath, JSON.stringify({ port: actualPort, token }));
   }
 
   function fail(res, code, extra = {}) {
@@ -361,7 +369,12 @@ export function createHub(options = {}) {
         coldStartReasons: config.coldStartReasons,
       });
       if (decision === RETRY.NEW_REQUEST_ID) {
-        const retried = store.retryTaskWithNewRequestId({ taskId: task.taskId, now: config.now() });
+        // B2（复审）：把最终结构化回执传入重试方法，耗尽终结时一并保存。
+        const retried = store.retryTaskWithNewRequestId({
+          taskId: task.taskId,
+          result,
+          now: config.now(),
+        });
         log('bridge.result.cold-retry', {
           action: 'result',
           taskId: task.taskId,
