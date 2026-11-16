@@ -698,7 +698,115 @@ test('03.4 ctx 抛错：桥如实回 ok:false，受控错误码；不重试不�
     });
     await waitFor(() => env.hub.hub.getTask(t2.taskId).status === 'failed', 'internal failed');
     assert.ok(logMsgs(env.fake).includes('send failed code=internal'));
+
+    // 顺手修（复审建议）：kebab-case 但不在已知枚举内的宿主码同样归 internal，
+    // 宿主自由文本不进日志。
+    env.fake.setBehavior('sendToSession', () => {
+      const e = new Error('ERRMSG-SENTINEL-weird-code');
+      e.code = 'weird-free-text-code';
+      throw e;
+    });
+    const t3 = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_e3', prompt: 'e3' },
+      sessionRef: 'zcode:sess_e3',
+    });
+    await waitFor(() => env.hub.hub.getTask(t3.taskId).status === 'failed', 'unknown code failed');
+    assert.ok(logMsgs(env.fake).includes('send failed code=internal'));
+    const all = logMsgs(env.fake).join('\n');
+    assert.ok(!all.includes('weird-free-text-code'), 'unknown host code never logged');
   } finally {
+    await env.teardown();
+  }
+});
+
+// ---- B2 迟到失败不终结新 attempt ----------------------------------------------
+// 复审复现场景：旧执行 A 挂起 → 领取超时以原 requestId 重派 → 重派回 rejected
+// 换新 requestId → A 迟到抛错。修复前失败回报缺 requestId，hub 对缺省按当前
+// attempt 接受，新 attempt 被误置 failed；修复后成功/失败回报统一附领取时的
+// requestId，hub 现有 attempt 校验（不改 hub）忽略迟到结果。
+// 用两座桥实例模拟 ZCode 重启前后的旧/新连接。
+test('B2 旧执行迟到失败带原 requestId：hub 忽略，重派后的新 attempt 正常完成', async () => {
+  const env = await setup(
+    { config: { claimTimeoutMs: 400, coldStartReasons: ['cold-boot'] } },
+    { ...TEST_TIMINGS, stopGraceMs: 150 },
+  );
+  let releaseA = null;
+  let bridge2 = null;
+  let fake2 = null;
+  try {
+    await env.waitOnline();
+    // 旧桥的执行 A：挂起，测试稍后让它迟到抛错。
+    env.fake.setBehavior('sendToSession', () => new Promise((_, reject) => {
+      releaseA = () => reject(new Error('late failure'));
+    }));
+    const submitted = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_late', prompt: 'late' },
+      sessionRef: 'zcode:sess_late',
+    });
+    const firstRequestId = submitted.requestId;
+
+    await waitFor(() => env.fake.calls.length === 1, 'A claimed and hanging');
+    await env.bridge.stop(); // 停旧桥；A 的执行在后台继续，结果仍会回报 hub
+
+    // 新桥实例（模拟重启后的新连接）：重派回 rejected（冷启动）→ hub 换新 requestId。
+    fake2 = createFakeCtx();
+    fake2.setBehavior('sendToSession', (input) => {
+      if (fake2.calls.length === 1) {
+        return {
+          requestId: input.requestId,
+          session: { kind: 'app', sessionId: input.sessionId, workspacePath: 'C:\\w' },
+          admission: 'rejected',
+          delivery: 'none',
+          reason: 'cold-boot',
+        };
+      }
+      return {
+        requestId: input.requestId,
+        session: { kind: 'app', sessionId: input.sessionId, workspacePath: 'C:\\w' },
+        admission: 'accepted',
+        delivery: 'start_now',
+      };
+    });
+    bridge2 = createBridge(fake2, {
+      configPath: path.join(env.hub.dir, 'hub.json'),
+      timings: TEST_TIMINGS,
+    });
+    bridge2.start();
+
+    await waitFor(() => {
+      const t = env.hub.hub.getTask(submitted.taskId);
+      return t.retries === 1 && t.requestId !== firstRequestId;
+    }, 'cold retry with new requestId', 8000);
+
+    // 旧执行 A 迟到抛错：桥回报失败（现带领取时的原 requestId）→ hub 忽略。
+    releaseA();
+    await waitFor(
+      () => logMsgs(env.fake).includes('send failed code=internal'),
+      'late failure reported by old bridge',
+      5000,
+    );
+    const afterLate = env.hub.hub.getTask(submitted.taskId);
+    assert.notEqual(afterLate.status, 'failed', 'late failure must not terminate the new attempt');
+
+    // 新 attempt 正常完成。
+    await waitFor(() => env.hub.hub.getTask(submitted.taskId).status === 'done', 'new attempt done', 8000);
+    const done = env.hub.hub.getTask(submitted.taskId);
+    assert.equal(done.ok, true);
+    assert.equal(done.errorCode, null);
+    assert.equal(done.result.status, 'accepted');
+    assert.equal(done.retries, 1);
+    assert.notEqual(done.requestId, firstRequestId, 'final attempt kept the new requestId');
+    assert.equal(env.fake.calls.length, 1, 'old bridge executed only A');
+    assert.equal(fake2.calls.length, 2, 'new bridge executed re-dispatch then success');
+    assert.equal(fake2.calls[0].input.requestId, firstRequestId, 're-dispatch kept the same requestId');
+    assert.equal(fake2.calls[1].input.requestId, done.requestId, 'cold retry used the new requestId');
+  } finally {
+    releaseA?.();
+    if (bridge2) await bridge2.stop();
     await env.teardown();
   }
 });

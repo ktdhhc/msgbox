@@ -67,6 +67,20 @@ const TIMINGS = Object.freeze({
 
 const CONTROLLED_CODE_RE = /^[a-z][a-z0-9-]{0,63}$/;
 
+// ctx.sessions.* 异常的已知错误码（顺手修，复审建议）：能力模型观测值
+// 'not-granted'，其余为能力调用的常规词汇；未知码一律归 internal，
+// 宿主自由文本不进日志与回执。宿主新码出现时在此扩充。
+const HOST_SESSION_ERROR_CODES = Object.freeze(new Set([
+  'not-granted',
+  'invalid-input',
+  'not-found',
+  'busy',
+  'unavailable',
+  'timeout',
+  'cancelled',
+  'unsupported',
+]));
+
 // 每个请求独立短连接（keepAlive=false）：避免持续复用的 keep-alive 连接
 // 让 hub 的 server.close() 永远等不到空闲，重启时能干净关闭。
 const httpAgent = new http.Agent({ keepAlive: false });
@@ -85,6 +99,14 @@ function controlled(code) {
 
 function asControlled(value, fallback = CODE.INTERNAL) {
   const code = typeof value === 'string' && CONTROLLED_CODE_RE.test(value) ? value : fallback;
+  return controlled(code);
+}
+
+/** ctx.sessions.* 抛错只保留已知枚举码；未知/自由文本归 internal。 */
+function asSessionError(value) {
+  const code = typeof value === 'string' && HOST_SESSION_ERROR_CODES.has(value)
+    ? value
+    : CODE.INTERNAL;
   return controlled(code);
 }
 
@@ -304,12 +326,12 @@ export function createBridge(ctx, options = {}) {
     return postJson(core.cfg, route, body, timeoutMs, core.aborts);
   }
 
-  // ---- 会话动作调用包装：ctx 异常只保留受控码 ------------------------------
+  // ---- 会话动作调用包装：ctx 异常只保留已知枚举码 --------------------------
   async function callSession(method, input) {
     try {
       return await ctx.sessions[method](input);
     } catch (err) {
-      throw asControlled(err?.code);
+      throw asSessionError(err?.code);
     }
   }
 
@@ -465,8 +487,9 @@ export function createBridge(ctx, options = {}) {
   }
 
   // ---- 执行与回报 -----------------------------------------------------------
-  // result 总回传当前领取的 requestId（主管裁定）；失败回报 {ok:false,error:{code}}，
-  // 桥不自行生成新 id 重试——重派与冷启动重试归 hub。
+  // result 基础对象统一附当前领取的 requestId（B2 复审裁定：成功与失败一致），
+  // hub 据此用 attempt 校验忽略迟到结果——旧执行的迟到失败不终结重派后的
+  // 新 attempt。桥不自行生成新 id 重试——重派与冷启动重试归 hub。
   async function executeTask(cfg, task) {
     const startedAt = Date.now();
     const taskId = typeof task?.taskId === 'string' ? task.taskId : '';
@@ -484,9 +507,10 @@ export function createBridge(ctx, options = {}) {
         ? `${task?.action} ok in ${Date.now() - startedAt}ms`
         : `${task?.action} failed code=${errorCode}`,
     );
+    const base = { bridgeId: BRIDGE_ID, taskId, ok, requestId: task.requestId };
     const body = ok
-      ? { bridgeId: BRIDGE_ID, taskId, ok, result, requestId: task.requestId }
-      : { bridgeId: BRIDGE_ID, taskId, ok, error: { code: errorCode ?? CODE.INTERNAL } };
+      ? { ...base, result }
+      : { ...base, error: { code: errorCode ?? CODE.INTERNAL } };
     try {
       await postJson(cfg, '/bridge/result', body, timings.helloTimeoutMs, core.aborts);
     } catch (err) {
