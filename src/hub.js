@@ -17,20 +17,27 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { Store } from './store.js';
+import { createWebhook } from './webhook.js';
 import {
   DEFAULTS,
   ERRORS,
   STATUS,
   RETRY,
   ACTIONS,
+  EVENTS,
   statusForError,
   errorBody,
   okBody,
+  clientErrorBody,
   isValidHostHeader,
   isValidEventType,
   isValidRefValue,
   isSafeSessionRef,
+  isValidAction,
+  isTerminalStatus,
   classifyReceipt,
+  validateCallInput,
+  sessionRefForAction,
 } from './protocol.js';
 
 const LOG_FIELDS = new Set([
@@ -228,10 +235,20 @@ export function createHub(options = {}) {
     longPollMaxMs: options.longPollMaxMs ?? DEFAULTS.LONG_POLL_MAX_MS,
     maxBodyBytes: options.maxBodyBytes ?? DEFAULTS.MAX_BODY_BYTES,
     coldStartReasons: options.coldStartReasons ?? ['*'],
+    // /api/call 等待（票02 02.1）：默认 30 秒、上限 60 秒，测试可注入缩短。
+    callWaitDefaultMs: options.callWaitDefaultMs ?? DEFAULTS.CALL_WAIT_DEFAULT_MS,
+    callWaitMaxMs: options.callWaitMaxMs ?? DEFAULTS.CALL_WAIT_MAX_MS,
     now: options.now ?? (() => Date.now()),
     secureToken: options.secureToken !== false,
     fileLog: options.fileLog !== false,
+    webhookPumpIntervalMs: options.webhookPumpIntervalMs ?? 2_000,
   };
+
+  // webhook 选项（票02）：仅当 options.webhook 为对象时启用（serve 生产路径
+  // 显式传入 {}）。缺省关闭——测试不读真实环境/注册表；webhook 测试注入
+  // 假读取器与本地假服务。
+  const webhookOptions =
+    options.webhook && typeof options.webhook === 'object' ? options.webhook : null;
 
   let existing = null;
   if (fs.existsSync(hubPath)) {
@@ -249,7 +266,24 @@ export function createHub(options = {}) {
 
   const store = new Store({ dataDir, config });
   const log = makeLogger({ sink: options.logger, fileLog: config.fileLog, dataDir, now: config.now });
+  const webhook = webhookOptions
+    ? createWebhook({
+        store,
+        log,
+        url: webhookOptions.url ?? null,
+        key: webhookOptions.key ?? null,
+        reader: webhookOptions.reader ?? null,
+        env: webhookOptions.env ?? process.env,
+        now: config.now,
+        debounceMs: webhookOptions.debounceMs,
+        backoffMs: webhookOptions.backoffMs,
+        giveUpMs: webhookOptions.giveUpMs,
+        sendTimeoutMs: webhookOptions.sendTimeoutMs,
+        fetchImpl: webhookOptions.fetchImpl,
+      })
+    : null;
   let server = null;
+  let pumpTimer = null;
   let actualPort = requestedPort;
 
   async function persistHubJsonAndProtect() {
@@ -270,6 +304,13 @@ export function createHub(options = {}) {
   function fail(res, code, extra = {}) {
     log(code, { httpStatus: statusForError(code), ...extra });
     sendJson(res, statusForError(code), { ...errorBody(code), ...extra });
+  }
+
+  // 票02 客户端契约：/api/* 错误体为 { ok:false, error:{ code, message } }，
+  // message 受控；extra 里的引用字段（taskId/session/eventId）置于顶层。
+  function apiFail(res, code, extra = {}) {
+    log(code, { httpStatus: statusForError(code), ...extra });
+    sendJson(res, statusForError(code), { ...clientErrorBody(code), ...extra });
   }
 
   async function handleBridgeRequest(req, res, pathname, body) {
@@ -435,14 +476,21 @@ export function createHub(options = {}) {
         if (!ev || !isValidEventType(ev.type)) continue;
         // session 仅作引用用途，校验为受控格式；非法则丢弃引用，不记原值。
         const sessionRef = isSafeSessionRef(ev.session) ? ev.session : null;
-        store.appendEvent({
+        const at = Number.isFinite(ev.at) ? ev.at : config.now();
+        const eventId = store.appendEvent({
           type: ev.type,
           sessionRef,
-          at: Number.isFinite(ev.at) ? ev.at : config.now(),
+          at,
           data: ev.data && typeof ev.data === 'object' ? ev.data : null,
         });
         acceptedTypes.push(ev.type);
         count += 1;
+        // 票02：叫醒决策不阻塞桥响应；onEvent 内部自捕获异常。
+        if (webhook) {
+          void webhook
+            .onEvent({ type: ev.type, sessionRef, eventId, at })
+            .catch(() => {});
+        }
       }
       log('bridge.event', {
         action: 'event',
@@ -457,44 +505,225 @@ export function createHub(options = {}) {
     return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
   }
 
+  // ---- 客户端 /api/*（票02 02.1～02.4；交接单 CLI 命令表）------------------
+  const ASK_MESSAGE_MAX = 64 * 1024;
+
+  async function handleApiRequest(req, res, pathname, query, method, body) {
+    if (pathname === '/api/call') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-call' });
+      const hostName = isValidRefValue(body.host) ? body.host : null;
+      if (!hostName) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-call' });
+      if (!isValidAction(body.action)) {
+        return apiFail(res, ERRORS.UNKNOWN_ACTION, { action: 'api-call', host: hostName });
+      }
+      const invalid = validateCallInput(body.action, body.input);
+      if (invalid) return apiFail(res, invalid, { action: 'api-call', host: hostName });
+
+      // 离线宿主的调用照常入队，bridge.online 后补发（主规格 §5）；
+      // bridge-not-found 不适用于提交路径。
+      const rawWait = Number.isFinite(body.waitMs) ? body.waitMs : config.callWaitDefaultMs;
+      const waitMs = Math.max(0, Math.min(rawWait, config.callWaitMaxMs));
+      const sessionRef = sessionRefForAction(body.action, body.input);
+      const task = store.submitTask({
+        host: hostName,
+        action: body.action,
+        input: body.input,
+        sessionRef,
+        now: config.now(),
+      });
+      const operation = {
+        taskId: task.taskId,
+        requestId: task.requestId,
+        action: task.action,
+        input: task.input,
+      };
+      log('api.call.submitted', { action: 'call', host: hostName, taskId: task.taskId });
+
+      // 与 pull 相同：deadline 用真实时钟，任务状态经注入时钟查询。
+      const deadline = Date.now() + waitMs;
+      let current = task;
+      while (!isTerminalStatus(current.status)) {
+        if (Date.now() >= deadline) {
+          log('api.call.pending', { action: 'call', taskId: task.taskId });
+          return sendJson(res, 200, { ok: true, status: 'pending', taskId: task.taskId, operation });
+        }
+        await sleep(Math.min(config.pollIntervalMs, Math.max(1, deadline - Date.now())));
+        current = store.getTask(task.taskId, { now: config.now() });
+      }
+      log('api.call.completed', { action: 'call', taskId: task.taskId, status: current.status });
+      return sendJson(res, 200, {
+        ok: true,
+        taskId: task.taskId,
+        operation,
+        status: current.status,
+        result: current.result ?? null,
+        errorCode: current.errorCode ?? null,
+      });
+    }
+
+    if (pathname.startsWith('/api/task/')) {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-task' });
+      let id = pathname.slice('/api/task/'.length);
+      try {
+        id = decodeURIComponent(id);
+      } catch {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-task' });
+      }
+      if (!isValidRefValue(id)) return apiFail(res, ERRORS.TASK_NOT_FOUND, { action: 'api-task' });
+      const task = store.getTask(id, { now: config.now() });
+      if (!task) return apiFail(res, ERRORS.TASK_NOT_FOUND, { action: 'api-task' });
+      return sendJson(res, 200, { ok: true, task });
+    }
+
+    if (pathname === '/api/hosts') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-hosts' });
+      const hosts = store.listBridges().map((b) => ({
+        host: b.host,
+        bridgeId: b.bridgeId,
+        version: b.version,
+        online: b.online,
+        lastSeen: b.lastSeen,
+        capabilities: b.capabilities,
+        sessions: b.sessions,
+      }));
+      return sendJson(res, 200, { ok: true, hosts });
+    }
+
+    if (pathname === '/api/events') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-events' });
+      let since = 0;
+      const rawSince = query.get('since');
+      if (rawSince !== null && rawSince !== '') {
+        if (!/^\d+$/.test(rawSince)) {
+          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-events' });
+        }
+        since = Number(rawSince);
+      }
+      let limit = 200;
+      const rawLimit = query.get('limit');
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 1000) {
+          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-events' });
+        }
+        limit = Number(rawLimit);
+      }
+      const events = store.listEvents({ since, limit });
+      const lastId = events.length > 0 ? events[events.length - 1].id : since;
+      return sendJson(res, 200, { ok: true, events, lastId });
+    }
+
+    if (pathname === '/api/ask') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-ask' });
+      const message = typeof body.message === 'string' ? body.message : '';
+      if (message.length === 0 || message.length > ASK_MESSAGE_MAX) {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-ask' });
+      }
+      let sessionRef = null;
+      if (body.session !== undefined && body.session !== null) {
+        if (!isSafeSessionRef(body.session)) {
+          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-ask' });
+        }
+        sessionRef = body.session;
+      }
+      const eventId = store.appendEvent({
+        type: EVENTS.AGENT_ASK,
+        sessionRef,
+        at: config.now(),
+        data: { message },
+      });
+      log('api.ask', { action: 'ask', eventCount: 1 });
+      // 叫醒 Grok 不阻塞 ask 响应；未配置时 onEvent 只记受控日志。
+      if (webhook) {
+        void webhook
+          .onEvent({ type: EVENTS.AGENT_ASK, sessionRef, eventId, at: config.now() })
+          .catch(() => {});
+      }
+      return sendJson(res, 200, { ok: true, eventId });
+    }
+
+    if (pathname === '/api/watch' || pathname === '/api/unwatch') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
+      if (!isSafeSessionRef(body.session)) {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
+      }
+      const watching = pathname === '/api/watch';
+      if (watching) store.watchSession({ sessionRef: body.session, now: config.now() });
+      else store.unwatchSession({ sessionRef: body.session });
+      log(watching ? 'api.watch' : 'api.unwatch', { action: 'watch' });
+      return sendJson(res, 200, { ok: true, session: body.session, watched: watching });
+    }
+
+    return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-route' });
+  }
+
   const STATUS_DONE_SET = new Set([STATUS.DONE, STATUS.FAILED, STATUS.EXPIRED]);
 
   const handler = async (req, res) => {
     const started = Date.now();
+    let isApiRoute = false;
     try {
-      let pathname;
+      let urlObj;
       try {
-        pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+        urlObj = new URL(req.url, 'http://127.0.0.1');
       } catch {
         return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
       }
-
-      if (!isValidHostHeader(req.headers.host, actualPort)) {
-        return fail(res, ERRORS.BAD_HOST, { action: 'route' });
-      }
-      const provided = bearerToken(req.headers.authorization);
-      if (!tokenEquals(provided, token)) {
-        return fail(res, ERRORS.UNAUTHORIZED, { action: 'route' });
-      }
+      const pathname = urlObj.pathname;
 
       const isBridgeRoute =
         pathname === '/bridge/hello' ||
         pathname === '/bridge/pull' ||
         pathname === '/bridge/result' ||
         pathname === '/bridge/event';
-      if (!isBridgeRoute) return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
-      if (req.method !== 'POST') return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
+      isApiRoute =
+        pathname === '/api/call' ||
+        pathname === '/api/hosts' ||
+        pathname === '/api/events' ||
+        pathname === '/api/ask' ||
+        pathname === '/api/watch' ||
+        pathname === '/api/unwatch' ||
+        pathname.startsWith('/api/task/');
+      // /api/* 用客户端契约错误体 {ok:false,error:{code,message}}；
+      // /bridge/* 维持票01 的 {ok:false,error:<code>}。
+      const routeFail = isApiRoute ? apiFail : fail;
+
+      if (!isValidHostHeader(req.headers.host, actualPort)) {
+        return routeFail(res, ERRORS.BAD_HOST, { action: 'route' });
+      }
+      const provided = bearerToken(req.headers.authorization);
+      if (!tokenEquals(provided, token)) {
+        return routeFail(res, ERRORS.UNAUTHORIZED, { action: 'route' });
+      }
+
+      if (!isBridgeRoute && !isApiRoute) {
+        return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
+      }
+      // 桥端点全部 POST；/api/* 的方法校验在 handleApiRequest 内按路由做。
+      if (isBridgeRoute && req.method !== 'POST') {
+        return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
+      }
 
       const buf = await readBody(req, config.maxBodyBytes);
       const body = parseJsonBody(buf);
-      if (!body || typeof body !== 'object' || Array.isArray(body)) {
-        return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
+      if (isBridgeRoute) {
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
+        }
+        await handleBridgeRequest(req, res, pathname, body);
+        return;
       }
-      await handleBridgeRequest(req, res, pathname, body);
+      if (req.method === 'POST' && (!body || typeof body !== 'object' || Array.isArray(body))) {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-route' });
+      }
+      await handleApiRequest(req, res, pathname, urlObj.searchParams, req.method, body);
     } catch (code) {
       const errCode = typeof code === 'string' && statusForError(code) ? code : ERRORS.INTERNAL;
       // 绝不记录异常 message 原文。
-      fail(res, errCode, { action: 'route', durationMs: Date.now() - started });
+      if (isApiRoute) {
+        apiFail(res, errCode, { action: 'api-route', durationMs: Date.now() - started });
+      } else {
+        fail(res, errCode, { action: 'route', durationMs: Date.now() - started });
+      }
     } finally {
       if (res.writableEnded === false && res.destroyed === false) {
         try {
@@ -509,6 +738,7 @@ export function createHub(options = {}) {
   const hub = {
     config,
     store,
+    webhook,
     get port() {
       return actualPort;
     },
@@ -536,10 +766,21 @@ export function createHub(options = {}) {
         throw err;
       }
       log('hub.started', { host: '127.0.0.1', status: 'ok' });
+      // 票02：webhook 补发泵；unref 不阻止进程退出，hub 停止时清理。
+      if (webhook) {
+        pumpTimer = setInterval(() => {
+          void webhook.pump();
+        }, config.webhookPumpIntervalMs);
+        if (typeof pumpTimer.unref === 'function') pumpTimer.unref();
+      }
       return { port: actualPort, token };
     },
 
     async stop() {
+      if (pumpTimer) {
+        clearInterval(pumpTimer);
+        pumpTimer = null;
+      }
       if (server) {
         await new Promise((resolve) => server.close(() => resolve()));
         server = null;

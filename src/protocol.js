@@ -21,7 +21,8 @@ export const ERRORS = Object.freeze({
   INTERNAL: 'internal',
 });
 
-// 错误码 → HTTP 状态码。桥端点返回 JSON 体 { ok:false, error:<code> }。
+// 错误码 → HTTP 状态码。桥端点返回 JSON 体 { ok:false, error:<code> }；
+// 客户端 /api/* 与 CLI 返回 { ok:false, error:{ code, message } }（票02 契约）。
 export const ERROR_STATUS = Object.freeze({
   [ERRORS.UNAUTHORIZED]: 401,
   [ERRORS.BAD_HOST]: 403,
@@ -35,8 +36,44 @@ export const ERROR_STATUS = Object.freeze({
   [ERRORS.INTERNAL]: 500,
 });
 
+// 票02 追加的错误码（同一受控表，仍为小写 kebab-case）。
+export const CLIENT_ERRORS = Object.freeze({
+  HUB_UNREACHABLE: 'hub-unreachable',
+  WAIT_TIMEOUT: 'wait-timeout',
+  PROMPT_FILE_UNREADABLE: 'prompt-file-unreadable',
+  UNKNOWN_COMMAND: 'unknown-command',
+});
+
+export const ALL_ERRORS = Object.freeze({ ...ERRORS, ...CLIENT_ERRORS });
+
+// 受控错误文案（票02 契约：message 受控、不回显秘密或正文）。
+export const ERROR_MESSAGES = Object.freeze({
+  [ERRORS.UNAUTHORIZED]: 'missing or invalid bearer token',
+  [ERRORS.BAD_HOST]: 'Host header is not allowed',
+  [ERRORS.BAD_JSON]: 'request body is not valid JSON',
+  [ERRORS.BODY_TOO_LARGE]: 'request body exceeds size limit',
+  [ERRORS.INVALID_INPUT]: 'invalid request parameters',
+  [ERRORS.UNKNOWN_ACTION]: 'unknown action',
+  [ERRORS.TASK_NOT_FOUND]: 'task not found',
+  [ERRORS.BRIDGE_NOT_FOUND]: 'no bridge registered for this host',
+  [ERRORS.TASK_EXPIRED]: 'task expired',
+  [ERRORS.INTERNAL]: 'internal error',
+  [CLIENT_ERRORS.HUB_UNREACHABLE]: 'hub is not reachable (is msgbox serve running?)',
+  [CLIENT_ERRORS.WAIT_TIMEOUT]: 'wait timed out before a terminal status',
+  [CLIENT_ERRORS.PROMPT_FILE_UNREADABLE]: 'prompt file could not be read',
+  [CLIENT_ERRORS.UNKNOWN_COMMAND]: 'unknown command',
+});
+
 export function statusForError(code) {
   return ERROR_STATUS[code] ?? ERROR_STATUS[ERRORS.INTERNAL];
+}
+
+/** 客户端契约错误体：{ ok:false, error:{ code, message } }，message 受控。
+ *  code 直接用受控错误码字符串（kebab-case 值）；未知码归 internal。 */
+export function clientErrorBody(code) {
+  const known = typeof code === 'string' && typeof ERROR_MESSAGES[code] === 'string';
+  const c = known ? code : ERRORS.INTERNAL;
+  return { ok: false, error: { code: c, message: ERROR_MESSAGES[c] } };
 }
 
 // ---- 任务状态 -------------------------------------------------------------
@@ -88,6 +125,27 @@ const EVENT_TYPE_SET = new Set(Object.values(EVENTS));
 export function isValidEventType(type) {
   return typeof type === 'string' && EVENT_TYPE_SET.has(type);
 }
+
+// ---- 叫醒类型（票02 02.4，主管裁定的叫醒口径）------------------------------
+// session.idle 有门槛（queued/claimed ∨ awaitingIdle ∨ watch 任一）；
+// needs_attention 与 agent.ask 一律叫醒；bridge.* 不叫醒（补发与 hosts 可见即可）。
+export const WAKE_TYPES = Object.freeze({
+  SESSION_IDLE: EVENTS.SESSION_IDLE,
+  SESSION_NEEDS_ATTENTION: EVENTS.SESSION_NEEDS_ATTENTION,
+  AGENT_ASK: EVENTS.AGENT_ASK,
+});
+const WAKE_TYPE_SET = new Set(Object.values(WAKE_TYPES));
+
+export function isWakeType(type) {
+  return WAKE_TYPE_SET.has(type);
+}
+
+// webhook 正文 summary/suggestedAction 只用受控常量＋受控引用，绝不携带正文。
+export const WAKE_SUMMARY = Object.freeze({
+  [EVENTS.SESSION_IDLE]: 'session is idle',
+  [EVENTS.SESSION_NEEDS_ATTENTION]: 'session needs attention',
+  [EVENTS.AGENT_ASK]: 'host agent asks a question',
+});
 
 // ---- 回执字段契约 ---------------------------------------------------------
 // 契约定死：桥在 create 成功回执里用 `session` 字段回传会话引用
@@ -192,6 +250,14 @@ export const DEFAULTS = Object.freeze({
   LONG_POLL_MAX_MS: 60_000,
   MAX_BODY_BYTES: 1024 * 1024, // 1 MiB
   WARMUP_DEBOUNCE_MS: 60_000,
+  // /api/call 等待（票02 02.1）：默认 30 秒、上限 60 秒，测试可注入缩短。
+  CALL_WAIT_DEFAULT_MS: 30_000,
+  CALL_WAIT_MAX_MS: 60_000,
+  // webhook 重试退避：base * 2^(attempts-1)，封顶 5 分钟；24h 从首次入队算起。
+  WEBHOOK_BACKOFF_BASE_MS: 1_000,
+  WEBHOOK_BACKOFF_MAX_MS: 5 * 60_000,
+  WEBHOOK_GIVE_UP_MS: 24 * 60 * 60 * 1000,
+  WEBHOOK_SEND_TIMEOUT_MS: 10_000,
 });
 
 // ---- 校验助手 -------------------------------------------------------------
@@ -235,4 +301,111 @@ export function errorBody(code) {
 export function newRequestId() {
   // 仅用于任务幂等，非安全令牌；UUID 足够避免碰撞。
   return randomUUID();
+}
+
+// ---- /api/call 输入校验（票02 02.1/02.3；主规格 §4.2）----------------------
+
+const MAX_TEXT_FIELD = 64 * 1024; // 单文本字段上限（prompt/query/project/model）
+
+function isNonEmptyString(v, max = MAX_TEXT_FIELD) {
+  return typeof v === 'string' && v.length > 0 && v.length <= max;
+}
+
+function isOptionalString(v, max = MAX_TEXT_FIELD) {
+  return v === undefined || v === null || isNonEmptyString(v, max);
+}
+
+function isOptionalLimit(v) {
+  return v === undefined || v === null || (Number.isInteger(v) && v >= 1 && v <= 1000);
+}
+
+/**
+ * 校验 /api/call 的 input。返回 null 表示合法；否则返回受控错误码。
+ * prompt 不接受空串（防止误触发宿主动作）；字段类型错误一律 invalid-input。
+ */
+export function validateCallInput(action, input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return ERRORS.INVALID_INPUT;
+  }
+  switch (action) {
+    case ACTIONS.CREATE: {
+      if (!isNonEmptyString(input.prompt)) return ERRORS.INVALID_INPUT;
+      if (!isOptionalString(input.project)) return ERRORS.INVALID_INPUT;
+      if (!isOptionalString(input.model)) return ERRORS.INVALID_INPUT;
+      return null;
+    }
+    case ACTIONS.SEND: {
+      if (!isSafeSessionRef(input.session)) return ERRORS.INVALID_INPUT;
+      if (!isNonEmptyString(input.prompt)) return ERRORS.INVALID_INPUT;
+      return null;
+    }
+    case ACTIONS.READ: {
+      if (!isSafeSessionRef(input.session)) return ERRORS.INVALID_INPUT;
+      if (!isOptionalString(input.view)) return ERRORS.INVALID_INPUT;
+      if (input.view != null && input.view !== 'summary' && input.view !== 'messages') {
+        return ERRORS.INVALID_INPUT;
+      }
+      if (!isOptionalLimit(input.limit)) return ERRORS.INVALID_INPUT;
+      return null;
+    }
+    case ACTIONS.LIST: {
+      if (!isOptionalString(input.query)) return ERRORS.INVALID_INPUT;
+      if (!isOptionalString(input.project)) return ERRORS.INVALID_INPUT;
+      if (!isOptionalLimit(input.limit)) return ERRORS.INVALID_INPUT;
+      return null;
+    }
+    case ACTIONS.PROJECTS: {
+      if (!isOptionalString(input.query)) return ERRORS.INVALID_INPUT;
+      return null;
+    }
+    case ACTIONS.WAIT: {
+      if (!Array.isArray(input.operations) || input.operations.length === 0) {
+        return ERRORS.INVALID_INPUT;
+      }
+      for (const op of input.operations) {
+        if (!op || typeof op !== 'object' || Array.isArray(op)) return ERRORS.INVALID_INPUT;
+        if (!isValidRefValue(op.taskId)) return ERRORS.INVALID_INPUT;
+        if (!isValidAction(op.action)) return ERRORS.INVALID_INPUT;
+        if (!op.input || typeof op.input !== 'object' || Array.isArray(op.input)) {
+          return ERRORS.INVALID_INPUT;
+        }
+      }
+      if (input.timeoutMs !== undefined && input.timeoutMs !== null
+        && (!Number.isFinite(input.timeoutMs) || input.timeoutMs < 0)) {
+        return ERRORS.INVALID_INPUT;
+      }
+      if (input.mode !== undefined && input.mode !== null
+        && input.mode !== 'all' && input.mode !== 'any') {
+        return ERRORS.INVALID_INPUT;
+      }
+      return null;
+    }
+    default:
+      return ERRORS.UNKNOWN_ACTION;
+  }
+}
+
+/**
+ * 从 call input 提取派发过滤用的会话引用：
+ *  - send/read：input.session；
+ *  - wait：首个含合法 session 的 operation（桥按会话过滤领取）；
+ *  - list/projects/create：null（host 级动作，任意桥可领）。
+ */
+export function sessionRefForAction(action, input) {
+  if (action === ACTIONS.SEND || action === ACTIONS.READ) {
+    return isSafeSessionRef(input?.session) ? input.session : null;
+  }
+  if (action === ACTIONS.WAIT && Array.isArray(input?.operations)) {
+    for (const op of input.operations) {
+      const s = op && typeof op === 'object' ? op.input?.session : null;
+      if (isSafeSessionRef(s)) return s;
+    }
+  }
+  return null;
+}
+
+/** 指数退避：base * 2^(attempts-1)，封顶 max。attempts 从 1 计。 */
+export function exponentialBackoffMs(attempts, baseMs = DEFAULTS.WEBHOOK_BACKOFF_BASE_MS, maxMs = DEFAULTS.WEBHOOK_BACKOFF_MAX_MS) {
+  const n = Math.max(1, Math.floor(attempts));
+  return Math.min(baseMs * 2 ** (n - 1), maxMs);
 }

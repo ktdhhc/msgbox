@@ -25,6 +25,8 @@ function makePost(getCtx) {
       const payload = opts.raw !== undefined ? opts.raw : JSON.stringify(body ?? {});
       const headers = {
         'Content-Type': 'application/json',
+        // 显式 Content-Length：GET 带体时避免 chunked 编码被服务器解析器拒绝。
+        'Content-Length': Buffer.byteLength(payload),
         Host: opts.host ?? `127.0.0.1:${ctx.port}`,
       };
       if (opts.token !== null) {
@@ -86,6 +88,14 @@ export async function startHub(overrides = {}) {
     ...overrides.config,
   };
   if (overrides.token) config.token = overrides.token;
+  // 票02：webhook 管线开关与注入（假 URL/假读取器），缺省关闭。
+  if (overrides.webhook !== undefined) config.webhook = overrides.webhook;
+  if (overrides.callWaitDefaultMs !== undefined) {
+    config.callWaitDefaultMs = overrides.callWaitDefaultMs;
+  }
+  if (overrides.callWaitMaxMs !== undefined) {
+    config.callWaitMaxMs = overrides.callWaitMaxMs;
+  }
 
   const ctx = { dir, clock };
   ctx.hub = createHub(config);
@@ -120,6 +130,7 @@ export async function restartHub(ctx, overrides = {}) {
     ...overrides.config,
   };
   if (overrides.token) config.token = overrides.token;
+  if (overrides.webhook !== undefined) config.webhook = overrides.webhook;
   ctx.hub = createHub(config);
   await ctx.hub.start();
   ctx.token = ctx.hub.token;

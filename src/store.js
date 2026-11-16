@@ -64,9 +64,24 @@ CREATE TABLE IF NOT EXISTS webhook_queue (
   dueAt         INTEGER NOT NULL,
   nextSendAt    INTEGER NOT NULL,
   attempts      INTEGER NOT NULL DEFAULT 0,
-  status        TEXT NOT NULL
+  status        TEXT NOT NULL,
+  sentAt        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_queue_status ON webhook_queue(status, nextSendAt);
+
+CREATE TABLE IF NOT EXISTS watched_sessions (
+  sessionRef TEXT PRIMARY KEY,
+  createdAt  INTEGER NOT NULL
 );
 `;
+
+// 票01 旧库升级：webhook_queue 若无 sentAt 列则补上（CREATE IF NOT EXISTS 不会加列）。
+function migrateWebhookQueue(db) {
+  const cols = db.prepare('PRAGMA table_info(webhook_queue)').all().map((c) => c.name);
+  if (!cols.includes('sentAt')) {
+    db.exec('ALTER TABLE webhook_queue ADD COLUMN sentAt INTEGER');
+  }
+}
 
 function parseJson(text, fallback) {
   if (text == null) return fallback;
@@ -130,6 +145,7 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA);
+    migrateWebhookQueue(this.db);
     this.closed = false;
   }
 
@@ -270,8 +286,11 @@ export class Store {
         'SELECT * FROM tasks WHERE status = ? AND host = ? AND nextDispatchAt <= ? AND expiresAt > ?';
       const args = [STATUS.QUEUED, host, now, now];
       if (Array.isArray(sessions) && sessions.length > 0) {
+        // 票02：会话过滤只约束「会话级」任务；host 级动作（list/projects/
+        // create 及无会话引用的 wait）sessionRef 为 NULL，任何桥都可领，
+        // 否则声明了 sessions 的桥永远收不到这些任务。
         const placeholders = sessions.map(() => '?').join(',');
-        sql += ` AND sessionRef IN (${placeholders})`;
+        sql += ` AND (sessionRef IS NULL OR sessionRef IN (${placeholders}))`;
         args.push(...sessions);
       }
       sql += ' ORDER BY createdAt ASC';
@@ -504,7 +523,7 @@ export class Store {
       }));
   }
 
-  // ---- webhook_queue（票02 实现发送；此处仅建表与最小入队）----------------
+  // ---- webhook_queue（票02：入队、补发、退避、到期放弃）-------------------
   enqueueWebhook({
     sourceEventId = null,
     dedupeKey = null,
@@ -512,12 +531,13 @@ export class Store {
     now = Date.now(),
     dueAt = now,
     nextSendAt = now,
+    attempts = 0,
   }) {
     const info = this.db
       .prepare(
         `INSERT INTO webhook_queue
            (sourceEventId, dedupeKey, payload, createdAt, dueAt, nextSendAt, attempts, status)
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         sourceEventId,
@@ -526,9 +546,151 @@ export class Store {
         now,
         dueAt,
         nextSendAt,
+        Math.max(0, Math.floor(attempts)),
         'queued',
       );
     return Number(info.lastInsertRowid);
+  }
+
+  /**
+   * 同一防抖键已排队未发出的项（票02 设计决定 6：重复事件不生平行项，
+   * 失败重试同一队列项）。found 即合并目标。
+   */
+  findQueuedWebhookByKey(dedupeKey) {
+    if (typeof dedupeKey !== 'string' || dedupeKey.length === 0) return null;
+    const row = this.db
+      .prepare(
+        `SELECT * FROM webhook_queue WHERE dedupeKey = ? AND status = ? ORDER BY id ASC LIMIT 1`,
+      )
+      .get(dedupeKey, 'queued');
+    return row ? this._toWebhookItem(row) : null;
+  }
+
+  _toWebhookItem(row) {
+    return {
+      id: row.id,
+      sourceEventId: row.sourceEventId ?? null,
+      dedupeKey: row.dedupeKey ?? null,
+      payload: parseJson(row.payload, null),
+      createdAt: row.createdAt,
+      dueAt: row.dueAt,
+      nextSendAt: row.nextSendAt,
+      attempts: row.attempts,
+      status: row.status,
+      sentAt: row.sentAt ?? null,
+    };
+  }
+
+  listDueWebhooks({ now = Date.now(), limit = 20 } = {}) {
+    return this.db
+      .prepare(
+        `SELECT * FROM webhook_queue
+          WHERE status = ? AND nextSendAt <= ? AND dueAt > ?
+          ORDER BY nextSendAt ASC LIMIT ?`,
+      )
+      .all('queued', now, now, limit)
+      .map((row) => this._toWebhookItem(row));
+  }
+
+  /** 到达 24h 截止（自首次入队算起）的未发出项标记 abandoned；返回被放弃项。 */
+  expireDueWebhooks({ now = Date.now(), limit = 100 } = {}) {
+    return this._transaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM webhook_queue WHERE status = ? AND dueAt <= ? ORDER BY id ASC LIMIT ?`,
+        )
+        .all('queued', now, limit);
+      const update = this.db.prepare(
+        `UPDATE webhook_queue SET status = ? WHERE id = ? AND status = ?`,
+      );
+      const abandoned = [];
+      for (const row of rows) {
+        if (update.run('abandoned', row.id, 'queued').changes === 1) {
+          abandoned.push(this._toWebhookItem(row));
+        }
+      }
+      return abandoned;
+    });
+  }
+
+  markWebhookSent(id, { now = Date.now() } = {}) {
+    this.db
+      .prepare(`UPDATE webhook_queue SET status = ?, sentAt = ? WHERE id = ? AND status = ?`)
+      .run('sent', now, id, 'queued');
+  }
+
+  /** 发送失败：次数 +1、按调用方给的退避推迟；不重置 createdAt/dueAt。 */
+  markWebhookFailed(id, { now = Date.now(), nextSendAt } = {}) {
+    this.db
+      .prepare(
+        `UPDATE webhook_queue
+            SET attempts = attempts + 1, nextSendAt = ?
+          WHERE id = ? AND status = ?`,
+      )
+      .run(nextSendAt ?? now, id, 'queued');
+  }
+
+  // ---- watched_sessions（票02 02.4 关注列表）------------------------------
+  watchSession({ sessionRef, now = Date.now() }) {
+    this.db
+      .prepare(
+        `INSERT INTO watched_sessions (sessionRef, createdAt) VALUES (?, ?)
+         ON CONFLICT(sessionRef) DO NOTHING`,
+      )
+      .run(sessionRef, now);
+    return { sessionRef, watched: true };
+  }
+
+  unwatchSession({ sessionRef }) {
+    const info = this.db
+      .prepare('DELETE FROM watched_sessions WHERE sessionRef = ?')
+      .run(sessionRef);
+    return { sessionRef, watched: false, removed: info.changes > 0 };
+  }
+
+  isSessionWatched(sessionRef) {
+    const row = this.db
+      .prepare('SELECT 1 FROM watched_sessions WHERE sessionRef = ?')
+      .get(sessionRef);
+    return Boolean(row);
+  }
+
+  listWatchedSessions() {
+    return this.db
+      .prepare('SELECT sessionRef, createdAt FROM watched_sessions ORDER BY createdAt ASC')
+      .all()
+      .map((row) => ({ sessionRef: row.sessionRef, createdAt: row.createdAt }));
+  }
+
+  // ---- 叫醒门槛与 awaitingIdle 收尾（票02 02.4，主管裁定）------------------
+  /**
+   * 清除该会话全部 awaitingIdle（一次 idle/needs_attention 事件收尾多个
+   * 排队任务）。返回清除的行数。
+   */
+  clearAwaitingIdle(sessionRef) {
+    return this.db
+      .prepare('UPDATE tasks SET awaitingIdle = 0 WHERE sessionRef = ? AND awaitingIdle = 1')
+      .run(sessionRef).changes;
+  }
+
+  /**
+   * idle 叫醒门槛：该会话有 queued/claimed 任务 ∨ 有 awaitingIdle ∨ 在关注
+   * 列表，三者任一成立即应叫醒；全部不成立则不叫醒。
+   */
+  sessionWakeInterest(sessionRef) {
+    const active = this.db
+      .prepare(
+        `SELECT 1 FROM tasks WHERE sessionRef = ? AND status IN (?, ?) LIMIT 1`,
+      )
+      .get(sessionRef, STATUS.QUEUED, STATUS.CLAIMED);
+    const awaiting = this.db
+      .prepare('SELECT 1 FROM tasks WHERE sessionRef = ? AND awaitingIdle = 1 LIMIT 1')
+      .get(sessionRef);
+    return {
+      hasActiveTask: Boolean(active),
+      hasAwaitingIdle: Boolean(awaiting),
+      watched: this.isSessionWatched(sessionRef),
+    };
   }
 }
 

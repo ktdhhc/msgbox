@@ -1,0 +1,294 @@
+// webhook.js — 事件叫醒 Grok：配置读取、唤醒门槛、防抖、发送与持久化重试。
+//
+// 安全约束（票02 02.6/02.7 与共同约束）：
+//  - 配置仅运行时读取：进程环境优先，缺失回退 HKCU\Environment（reg query）；
+//    URL/key 绝不打印、绝不写日志、绝不入发送队列（队列只存 POST 正文）。
+//  - 日志只有动作、受控事件类型、次数、HTTP 状态码；异常原文一律不落日志。
+//  - 未配置时只记受控日志，不报错、不发 POST，事件照常入库。
+//
+// 行为（票02 02.4/02.5，主管裁定的叫醒口径）：
+//  - 唤醒类型：session.idle（门槛：queued/claimed ∨ awaitingIdle ∨ watch 任一）、
+//    session.needs_attention 与 agent.ask 一律叫醒；bridge.* 不叫醒。
+//  - idle/needs_attention 均清除该会话全部 awaitingIdle（一次事件收尾多个任务）。
+//  - 防抖键 = 会话引用 + 事件类型，窗口默认 60 秒；合并发送不删事件历史。
+//  - 发送失败入 SQLite 队列，指数退避重试同一队列项，重复事件不生平行项；
+//    24 小时自首次入队算起，到期放弃并记受控日志；重启后由 pump() 补发。
+
+import { execFileSync } from 'node:child_process';
+import {
+  DEFAULTS,
+  EVENTS,
+  WAKE_SUMMARY,
+  isWakeType,
+  exponentialBackoffMs,
+} from './protocol.js';
+
+export const WEBHOOK_ENV_NAMES = Object.freeze({
+  url: 'GROK_WEBHOOK_URL',
+  key: 'GROK_WEBHOOK_KEY',
+});
+
+/**
+ * 从 HKCU\Environment 读取一个用户环境变量值。仅在 win32 上执行 reg query；
+ * 任何失败（值不存在、reg 不可用、超时）都返回 null，绝不抛出、绝不记录输出。
+ * 返回的值只进入发送逻辑，调用方不得打印或记录。
+ */
+export function createRegistryReader({ execFile = execFileSync } = {}) {
+  return function readRegistryValue(name) {
+    if (process.platform !== 'win32') return null;
+    if (!/^[A-Za-z0-9_]+$/.test(name)) return null; // 变量名白名单，防注入
+    let out = '';
+    try {
+      out = String(
+        execFile('reg', ['query', 'HKCU\\Environment', '/v', name], {
+          stdio: ['ignore', 'pipe', 'ignore'],
+          encoding: 'utf8',
+          timeout: 5000,
+          windowsHide: true,
+        }),
+      );
+    } catch {
+      return null;
+    }
+    // 输出形如：`    NAME    REG_SZ    value`。值可含空格，取类型标记后的整段。
+    for (const line of out.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith(name)) continue;
+      const m = /^Reg_(?:SZ|EXPAND_SZ)\s+([\s\S]*)$/i.exec(
+        trimmed.slice(name.length).trimStart(),
+      );
+      const value = m ? m[1].trim() : '';
+      return value.length > 0 ? value : null;
+    }
+    return null;
+  };
+}
+
+function pickValue(env, name, readRegistry) {
+  const fromEnv = env && typeof env[name] === 'string' && env[name].length > 0 ? env[name] : null;
+  if (fromEnv) return fromEnv;
+  try {
+    return readRegistry(name) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 配置解析（票02 02.6）：每项进程环境优先、缺失回退注册表。
+ * 两项齐备返回 { url, key }；任一缺失返回 null（不报错）。
+ * 只做读取与比较，不打印任何值。
+ */
+export function resolveWebhookConfig({
+  env = process.env,
+  readRegistry = createRegistryReader(),
+} = {}) {
+  const url = pickValue(env, WEBHOOK_ENV_NAMES.url, readRegistry);
+  const key = pickValue(env, WEBHOOK_ENV_NAMES.key, readRegistry);
+  return url && key ? { url, key } : null;
+}
+
+function suggestedActionFor(type, sessionRef, eventId) {
+  if (type === EVENTS.AGENT_ASK) {
+    return Number.isInteger(eventId) ? `msgbox events --since ${eventId}` : 'msgbox events';
+  }
+  return sessionRef ? `msgbox read ${sessionRef}` : 'msgbox hosts';
+}
+
+/**
+ * 创建 webhook 管线。url/key 直接注入时（测试）不读环境与注册表。
+ * now() 与 store 共用 hub 的注入时钟；backoffMs(attempts) 可注入以便短时测试。
+ */
+export function createWebhook({
+  store,
+  log,
+  url = null,
+  key = null,
+  reader = null,
+  env = process.env,
+  now = Date.now,
+  debounceMs = DEFAULTS.WARMUP_DEBOUNCE_MS,
+  backoffMs = (attempts) => exponentialBackoffMs(attempts),
+  giveUpMs = DEFAULTS.WEBHOOK_GIVE_UP_MS,
+  sendTimeoutMs = DEFAULTS.WEBHOOK_SEND_TIMEOUT_MS,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  if (!store || typeof log !== 'function') {
+    throw new TypeError('store and log are required');
+  }
+
+  let cachedConfig;
+  const lastAttemptAt = new Map(); // 防抖键 -> 上次发送/入队时刻（内存态，重启即清）
+
+  function resolveConfig() {
+    if (cachedConfig !== undefined) return cachedConfig;
+    if (typeof url === 'string' && url.length > 0 && typeof key === 'string' && key.length > 0) {
+      cachedConfig = { url, key };
+      return cachedConfig;
+    }
+    const read = reader || createRegistryReader();
+    const resolved = resolveWebhookConfig({ env, readRegistry: read });
+    // 直接注入值与读取值可互补（如注入 url、环境补 key）。
+    const merged = {
+      url: (typeof url === 'string' && url) || resolved?.url || null,
+      key: (typeof key === 'string' && key) || resolved?.key || null,
+    };
+    cachedConfig = merged.url && merged.key ? merged : null;
+    return cachedConfig;
+  }
+
+  async function attemptSend(payload, config) {
+    try {
+      const res = await fetchImpl(config.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${config.key}`,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(sendTimeoutMs),
+      });
+      try {
+        await res.arrayBuffer(); // 排空响应体释放连接；内容不读不存
+      } catch {
+        /* 忽略 */
+      }
+      if (res.status >= 200 && res.status < 300) return { ok: true, httpStatus: res.status };
+      return { ok: false, httpStatus: res.status };
+    } catch {
+      // 网络异常/超时：不取 err.message（可能含 URL），只按失败处理。
+      return { ok: false, httpStatus: undefined };
+    }
+  }
+
+  function enqueueForRetry(key, payload, eventId) {
+    const t = now();
+    store.enqueueWebhook({
+      sourceEventId: Number.isInteger(eventId) ? eventId : null,
+      dedupeKey: key,
+      payload,
+      now: t,
+      dueAt: t + giveUpMs,
+      // 首次发送已失败并计为 attempt 1；下次重试延迟 = backoff(1)。
+      attempts: 1,
+      nextSendAt: t + backoffMs(1),
+    });
+  }
+
+  /**
+   * 事件到达时的叫醒决策。返回 { woke, reason? }；永不抛错、永不阻塞调用方
+   * 的业务响应（hub 以 fire-and-forget 调用，测试可直接 await）。
+   */
+  async function onEvent({ type, sessionRef = null, eventId = null, at = null } = {}) {
+    try {
+      if (!isWakeType(type)) return { woke: false, reason: 'type-not-wake' };
+      const config = resolveConfig();
+      if (!config) {
+        log('webhook.unconfigured', { eventType: type });
+        return { woke: false, reason: 'unconfigured' };
+      }
+
+      if (type === EVENTS.SESSION_IDLE || type === EVENTS.SESSION_NEEDS_ATTENTION) {
+        // idle 无会话引用无法评估门槛，不叫醒；needs_attention 一律叫醒。
+        if (type === EVENTS.SESSION_IDLE && !sessionRef) {
+          return { woke: false, reason: 'no-session' };
+        }
+        if (type === EVENTS.SESSION_IDLE && sessionRef) {
+          const interest = store.sessionWakeInterest(sessionRef);
+          if (!interest.hasActiveTask && !interest.hasAwaitingIdle && !interest.watched) {
+            return { woke: false, reason: 'no-interest' };
+          }
+        }
+        if (sessionRef) {
+          // idle 与 needs_attention 都收尾该会话全部 awaitingIdle。
+          store.clearAwaitingIdle(sessionRef);
+        }
+      }
+
+      const key = `${sessionRef ?? ''}|${type}`;
+      const current = now();
+      const last = lastAttemptAt.get(key);
+      if (last !== undefined && current - last < debounceMs) {
+        // 窗口内同类事件合并进上一次发送/排队项；事件历史保持不动。
+        return { woke: false, reason: 'debounced' };
+      }
+      lastAttemptAt.set(key, current);
+
+      const payload = {
+        type,
+        session: sessionRef ?? null,
+        summary: WAKE_SUMMARY[type],
+        suggestedAction: suggestedActionFor(type, sessionRef, eventId),
+        at: at ?? current,
+      };
+
+      const result = await attemptSend(payload, config);
+      if (result.ok) {
+        log('webhook.sent', { eventType: type });
+        return { woke: true };
+      }
+      enqueueForRetry(key, payload, eventId);
+      log('webhook.queued', { eventType: type, httpStatus: result.httpStatus, attempt: 1 });
+      return { woke: false, reason: 'queued' };
+    } catch {
+      // 决策异常不影响事件入库与业务响应；只记受控错误码。
+      log('webhook.internal');
+      return { woke: false, reason: 'internal' };
+    }
+  }
+
+  /**
+   * 补发泵：先放弃到期项（24h 自首次入队算起），再补发到期队列项。
+   * hub 用真实定时器周期调用；测试可注入时钟后手动调用。
+   */
+  async function pump() {
+    try {
+      const t = now();
+      const abandoned = store.expireDueWebhooks({ now: t });
+      for (const item of abandoned) {
+        log('webhook.abandoned', { attempt: item.attempts, eventCount: 1 });
+      }
+      const config = resolveConfig();
+      if (!config) return { abandoned: abandoned.length, sent: 0, failed: 0, skipped: 'unconfigured' };
+
+      const due = store.listDueWebhooks({ now: t, limit: 20 });
+      let sent = 0;
+      let failed = 0;
+      for (const item of due) {
+        const payload = item.payload && typeof item.payload === 'object' ? item.payload : null;
+        if (!payload) {
+          // 队列项正文缺失（不应发生）：按失败推迟，保持受控日志。
+          store.markWebhookFailed(item.id, { now: now(), nextSendAt: now() + backoffMs(item.attempts + 1) });
+          failed += 1;
+          continue;
+        }
+        const result = await attemptSend(payload, config);
+        const t2 = now();
+        if (result.ok) {
+          store.markWebhookSent(item.id, { now: t2 });
+          log('webhook.sent', { attempt: item.attempts + 1 });
+          sent += 1;
+        } else {
+          store.markWebhookFailed(item.id, {
+            now: t2,
+            nextSendAt: t2 + backoffMs(item.attempts + 1),
+          });
+          log('webhook.retry-failed', { attempt: item.attempts + 1, httpStatus: result.httpStatus });
+          failed += 1;
+        }
+      }
+      return { abandoned: abandoned.length, sent, failed };
+    } catch {
+      log('webhook.internal');
+      return { abandoned: 0, sent: 0, failed: 0, error: true };
+    }
+  }
+
+  return {
+    onEvent,
+    pump,
+    isConfigured: () => resolveConfig() !== null,
+  };
+}
+
+export default createWebhook;

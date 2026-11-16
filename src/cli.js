@@ -1,25 +1,198 @@
-// cli.js — 最小分发骨架（票01 仅 serve；票02 扩展其余命令）。
-// 输出约定：单行 JSON 到 stdout；错误也输出 JSON 且退出码非 0。
-import { createHub } from './hub.js';
+// cli.js — msgbox 命令行（票02 全量命令）。
+//
+// 契约（票02 02.2/02.3）：
+//  - 每条命令输出单行 JSON 到 stdout；错误也是单行 JSON 且退出码非 0；
+//    错误体 { ok:false, error:{ code, message } }，message 受控。
+//  - CLI 只调用 hub：连接信息由运行目录 hub.json 发现（MSGBOX_DATA_DIR 覆盖）。
+//  - create/send/list/read/projects 经 POST /api/call（默认等 30s、上限 60s）；
+//    超时回 pending 表示「已提交、未完成」，CLI 不自动重建调用。
+//  - wait：taskId 分支只等 RPC 回执 done/failed/expired；operation 分支把
+//    完整 operation JSON 原样传桥（多 operation 默认 mode=all，--mode any 覆盖）。
+//  - prompt 三种输入：--prompt <text> / --prompt-file <path>（UTF-8）/ --prompt -（stdin）。
 
-export const NOT_IMPLEMENTED = Object.freeze(['status', 'hosts', 'projects', 'list', 'read', 'create', 'send', 'wait', 'task', 'watch', 'unwatch', 'events', 'ask']);
+import fs from 'node:fs';
+import os from 'node:os';
+import http from 'node:http';
+import path from 'node:path';
+import { createHub } from './hub.js';
+import {
+  DEFAULTS,
+  ERRORS,
+  CLIENT_ERRORS,
+  clientErrorBody,
+  isSafeSessionRef,
+  isTerminalStatus,
+} from './protocol.js';
+
+const USAGE =
+  'msgbox serve | status | hosts | projects --host <h> [--query <q>] | ' +
+  'list --host <h> [--query <q>] [--project <id>] [--limit <n>] | ' +
+  'read <session> [--messages] [--limit <n>] | ' +
+  'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] | ' +
+  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) | ' +
+  'wait <taskId|operation...> [--timeout <ms>] [--mode any] | task <taskId> | ' +
+  'watch <session> | unwatch <session> | events [--since <id>] | ' +
+  'ask "<问题>" [--session <session>]';
+
+const FLAG_WITH_VALUE = new Set([
+  'port', 'host', 'query', 'project', 'limit', 'model',
+  'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session',
+]);
 
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
 }
 
 function emitError(code) {
-  emit({ ok: false, error: code });
+  emit(clientErrorBody(code));
   return 1;
 }
 
-/** 启动前台 hub；SIGINT/SIGTERM 优雅关闭。 */
-async function serve(argv) {
-  const options = {};
-  if (argv.port !== undefined) options.port = Number(argv.port);
+function defaultDataDir() {
+  if (process.env.MSGBOX_DATA_DIR) return process.env.MSGBOX_DATA_DIR;
+  const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  return path.join(base, 'msgbox');
+}
+
+/** 读取 hub.json；缺失/损坏返回 null（统一报 hub-unreachable，不回显内容）。 */
+function loadHubConnection() {
+  let parsed = null;
+  try {
+    parsed = JSON.parse(fs.readFileSync(path.join(defaultDataDir(), 'hub.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  if (!Number.isInteger(parsed.port) || typeof parsed.token !== 'string' || parsed.token.length === 0) {
+    return null;
+  }
+  return { port: parsed.port, token: parsed.token };
+}
+
+function hubRequest({ conn, method, route, body, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? null : JSON.stringify(body);
+    const headers = {
+      Host: `127.0.0.1:${conn.port}`,
+      Authorization: `Bearer ${conn.token}`,
+    };
+    if (payload !== null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload);
+    }
+    const req = http.request(
+      { hostname: '127.0.0.1', port: conn.port, method, path: route, headers },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            json = null;
+          }
+          resolve({ status: res.statusCode, body: json });
+        });
+      },
+    );
+    req.on('error', (err) => {
+      err.clientCode = CLIENT_ERRORS.HUB_UNREACHABLE;
+      reject(err);
+    });
+    req.setTimeout(timeoutMs, () => {
+      const err = new Error('cli-request-timeout');
+      err.clientCode = CLIENT_ERRORS.HUB_UNREACHABLE;
+      req.destroy(err);
+    });
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+/** 统一把 hub 响应变成「打印 JSON + 退出码」；传输层失败归 hub-unreachable。 */
+async function callHub(conn, { method, route, body, timeoutMs }) {
+  let res;
+  try {
+    res = await hubRequest({ conn, method, route, body, timeoutMs });
+  } catch (err) {
+    return { ok: false, exitCode: 1, body: clientErrorBody(err.clientCode ?? ERRORS.INTERNAL) };
+  }
+  if (res.body === null) {
+    return { ok: false, exitCode: 1, body: clientErrorBody(ERRORS.INTERNAL) };
+  }
+  const failed = res.status >= 400 || res.body.ok === false;
+  return { ok: !failed, exitCode: failed ? 1 : 0, body: res.body };
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/** 测试钩子：MSGBOX_CALL_WAIT_MS 缩短 /api/call 默认等待；默认 30 秒。 */
+function callWaitMs() {
+  const raw = process.env.MSGBOX_CALL_WAIT_MS;
+  if (raw !== undefined && /^\d+$/.test(raw)) return Math.max(0, Number(raw));
+  return DEFAULTS.CALL_WAIT_DEFAULT_MS;
+}
+
+function parseTimeoutMs(flags, fallback) {
+  if (flags.timeout === undefined) return { value: fallback };
+  if (!/^\d+$/.test(flags.timeout)) return { error: ERRORS.INVALID_INPUT };
+  return { value: Math.max(0, Number(flags.timeout)) };
+}
+
+// ---- prompt 三种输入（02.3）-----------------------------------------------
+
+function readStdin() {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    process.stdin.on('data', (c) => chunks.push(c));
+    process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    process.stdin.on('error', () => reject(new Error('stdin')));
+  });
+}
+
+/**
+ * 解析 prompt 来源。多来源、缺来源、文件读取失败、空正文都返回受控错误码。
+ * 正文绝不进入错误 message。
+ */
+async function resolvePrompt(flags) {
+  const hasPrompt = flags.prompt !== undefined;
+  const hasFile = flags['prompt-file'] !== undefined;
+  if (hasPrompt && hasFile) return { error: ERRORS.INVALID_INPUT };
+  if (!hasPrompt && !hasFile) return { error: ERRORS.INVALID_INPUT };
+  let prompt;
+  if (hasPrompt) {
+    prompt = flags.prompt === '-' ? await readStdin() : flags.prompt;
+  } else {
+    try {
+      prompt = fs.readFileSync(flags['prompt-file'], 'utf8');
+    } catch {
+      return { error: CLIENT_ERRORS.PROMPT_FILE_UNREADABLE };
+    }
+  }
+  if (typeof prompt !== 'string' || prompt.length === 0) return { error: ERRORS.INVALID_INPUT };
+  return { prompt };
+}
+
+// ---- serve（票01 就有；票02 打开 webhook 管线，运行日志只落文件）-----------
+
+async function serve(rest) {
+  const options = { webhook: {} }; // 生产路径启用 webhook；未配置时只记日志不发 POST
+  const portIdx = rest.indexOf('--port');
+  if (portIdx >= 0 && rest[portIdx + 1] && /^\d+$/.test(rest[portIdx + 1])) {
+    options.port = Number(rest[portIdx + 1]);
+  }
   const hub = createHub(options);
-  const { port } = await hub.start();
-  emit({ ok: true, command: 'serve', port, state: 'listening' });
+  try {
+    const { port } = await hub.start();
+    emit({ ok: true, command: 'serve', port, state: 'listening' });
+  } catch {
+    // 启动失败（含 ACL 失败中止）：受控错误码，不含异常原文。
+    return emitError(ERRORS.INTERNAL);
+  }
 
   let stopping = false;
   const shutdown = async () => {
@@ -30,36 +203,299 @@ async function serve(argv) {
       emit({ ok: true, command: 'serve', state: 'stopped' });
       process.exitCode = 0;
     } catch {
-      emitError('internal');
+      emitError(ERRORS.INTERNAL);
       process.exitCode = 1;
     }
   };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
-  // HTTP server 自身保活事件循环；此处不阻塞返回。
   return 0;
 }
 
-/**
- * CLI 入口。返回进程退出码。
- * @param {string[]} args process.argv.slice(2)
- */
+// ---- 查询/提交命令 ---------------------------------------------------------
+
+async function cmdStatus(conn) {
+  const r = await callHub(conn, { method: 'GET', route: '/api/hosts', timeoutMs: 10_000 });
+  if (!r.ok) {
+    emit(r.body);
+    return r.exitCode;
+  }
+  const bridges = (r.body.hosts || []).map((h) => ({
+    host: h.host,
+    bridgeId: h.bridgeId,
+    version: h.version,
+    online: h.online,
+    lastSeen: h.lastSeen,
+  }));
+  emit({ ok: true, command: 'status', hub: { port: conn.port, running: true }, bridges });
+  return 0;
+}
+
+async function cmdHosts(conn) {
+  const r = await callHub(conn, { method: 'GET', route: '/api/hosts', timeoutMs: 10_000 });
+  emit(r.body);
+  return r.exitCode;
+}
+
+async function cmdTask(conn, positional) {
+  if (positional.length !== 1) return emitError(ERRORS.INVALID_INPUT);
+  const r = await callHub(conn, {
+    method: 'GET',
+    route: `/api/task/${encodeURIComponent(positional[0])}`,
+    timeoutMs: 10_000,
+  });
+  emit(r.body);
+  return r.exitCode;
+}
+
+async function cmdEvents(conn, flags) {
+  let route = '/api/events';
+  if (flags.since !== undefined) {
+    if (!/^\d+$/.test(flags.since)) return emitError(ERRORS.INVALID_INPUT);
+    route += `?since=${flags.since}`;
+  }
+  const r = await callHub(conn, { method: 'GET', route, timeoutMs: 10_000 });
+  emit(r.body);
+  return r.exitCode;
+}
+
+async function cmdWatch(conn, positional, watching) {
+  if (positional.length !== 1 || !isSafeSessionRef(positional[0])) {
+    return emitError(ERRORS.INVALID_INPUT);
+  }
+  const r = await callHub(conn, {
+    method: 'POST',
+    route: watching ? '/api/watch' : '/api/unwatch',
+    body: { session: positional[0] },
+    timeoutMs: 10_000,
+  });
+  emit(r.body);
+  return r.exitCode;
+}
+
+async function cmdAsk(conn, flags, positional) {
+  if (positional.length !== 1 || typeof positional[0] !== 'string' || positional[0].length === 0) {
+    return emitError(ERRORS.INVALID_INPUT);
+  }
+  if (flags.session !== undefined && !isSafeSessionRef(flags.session)) {
+    return emitError(ERRORS.INVALID_INPUT);
+  }
+  const body = { message: positional[0] };
+  if (flags.session !== undefined) body.session = flags.session;
+  const r = await callHub(conn, { method: 'POST', route: '/api/ask', body, timeoutMs: 10_000 });
+  emit(r.body);
+  return r.exitCode;
+}
+
+/** projects/list/read/create/send 全部走 /api/call，输出即 hub 回执。 */
+async function cmdCall(conn, flags, positional, action) {
+  let host = flags.host;
+  if (action === 'projects' || action === 'list' || action === 'create') {
+    if (!host || host.length === 0) return emitError(ERRORS.INVALID_INPUT);
+  }
+  const input = {};
+
+  if (action === 'read' || action === 'send') {
+    if (positional.length !== 1) return emitError(ERRORS.INVALID_INPUT);
+    input.session = positional[0];
+  }
+  if (action === 'create' || action === 'send') {
+    const p = await resolvePrompt(flags);
+    if (p.error) return emitError(p.error);
+    input.prompt = p.prompt;
+  }
+  if (action === 'create') {
+    if (flags.project !== undefined) input.project = flags.project;
+    if (flags.model !== undefined) input.model = flags.model;
+  }
+  if (action === 'list') {
+    if (flags.query !== undefined) input.query = flags.query;
+    if (flags.project !== undefined) input.project = flags.project;
+    if (flags.limit !== undefined) {
+      if (!/^\d+$/.test(flags.limit)) return emitError(ERRORS.INVALID_INPUT);
+      input.limit = Number(flags.limit);
+    }
+  }
+  if (action === 'read') {
+    if (flags.messages) input.view = 'messages';
+    if (flags.limit !== undefined) {
+      if (!/^\d+$/.test(flags.limit)) return emitError(ERRORS.INVALID_INPUT);
+      input.limit = Number(flags.limit);
+    }
+  }
+  if (action === 'projects' && flags.query !== undefined) {
+    input.query = flags.query;
+  }
+
+  const waitMs = callWaitMs();
+  const r = await callHub(conn, {
+    method: 'POST',
+    route: '/api/call',
+    body: { host, action, input, waitMs },
+    timeoutMs: waitMs + 5_000, // 留出余量；超时不代表未提交
+  });
+  emit(r.body);
+  return r.exitCode;
+}
+
+// ---- wait（主管裁定：taskId 只等 RPC 回执；operation 原样传桥）-------------
+
+function parseWaitArgs(positional) {
+  const operations = [];
+  const taskIds = [];
+  for (const arg of positional) {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(arg);
+    } catch {
+      parsed = null;
+    }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      operations.push(parsed);
+    } else if (typeof arg === 'string' && arg.length > 0) {
+      taskIds.push(arg);
+    } else {
+      return { error: ERRORS.INVALID_INPUT };
+    }
+  }
+  if (operations.length > 0 && taskIds.length > 0) return { error: ERRORS.INVALID_INPUT };
+  if (taskIds.length > 1) return { error: ERRORS.INVALID_INPUT };
+  return { operations, taskId: taskIds[0] ?? null };
+}
+
+/** 从 operation 提取宿主：首个含合法 session 的操作取 `host:` 前缀。 */
+function deriveHostFromOperations(operations) {
+  for (const op of operations) {
+    const session = op && typeof op === 'object' ? op.input?.session : null;
+    if (typeof session === 'string') {
+      const i = session.indexOf(':');
+      if (i > 0) return session.slice(0, i);
+    }
+  }
+  return null;
+}
+
+async function cmdWait(conn, flags, positional) {
+  const parsedArgs = parseWaitArgs(positional);
+  if (parsedArgs.error) return emitError(parsedArgs.error);
+  const timeout = parseTimeoutMs(flags, callWaitMs());
+  if (timeout.error) return emitError(timeout.error);
+
+  // taskId 分支：只等 RPC 回执 done/failed/expired，不等待宿主执行完成。
+  if (parsedArgs.taskId) {
+    if (flags.mode !== undefined) return emitError(ERRORS.INVALID_INPUT);
+    const deadline = Date.now() + timeout.value;
+    while (true) {
+      const r = await callHub(conn, {
+        method: 'GET',
+        route: `/api/task/${encodeURIComponent(parsedArgs.taskId)}`,
+        timeoutMs: 10_000,
+      });
+      if (!r.ok) {
+        emit(r.body);
+        return r.exitCode;
+      }
+      const task = r.body.task;
+      if (task && isTerminalStatus(task.status)) {
+        emit({ ok: true, task });
+        return 0;
+      }
+      if (Date.now() >= deadline) return emitError(CLIENT_ERRORS.WAIT_TIMEOUT);
+      await sleep(Math.min(250, Math.max(1, deadline - Date.now())));
+    }
+  }
+
+  // operation 分支：完整 operation JSON 原样放进 input.operations 传桥。
+  const { operations } = parsedArgs;
+  if (operations.some((op) => !op.taskId || !op.action)) return emitError(ERRORS.INVALID_INPUT);
+  const host = flags.host !== undefined ? flags.host : deriveHostFromOperations(operations);
+  if (!host || host.length === 0) return emitError(ERRORS.INVALID_INPUT);
+  const mode = flags.mode === undefined ? 'all' : flags.mode;
+  if (mode !== 'all' && mode !== 'any') return emitError(ERRORS.INVALID_INPUT);
+
+  const waitMs = Math.min(timeout.value, DEFAULTS.CALL_WAIT_MAX_MS);
+  const r = await callHub(conn, {
+    method: 'POST',
+    route: '/api/call',
+    body: {
+      host,
+      action: 'wait',
+      input: { operations, timeoutMs: timeout.value, mode },
+      waitMs,
+    },
+    timeoutMs: waitMs + 5_000,
+  });
+  // 终态回执（桥的逐操作状态）或 pending（已提交，可用 msgbox task 跟进）。
+  emit(r.body);
+  return r.exitCode;
+}
+
+// ---- 入口 -------------------------------------------------------------------
+
 export async function run(args = []) {
   const [command, ...rest] = args;
   if (!command || command === '--help' || command === '-h') {
-    emit({ ok: true, usage: 'msgbox serve | <command> (票01 仅实现 serve)' });
+    emit({ ok: true, usage: USAGE });
     return 0;
   }
+
   if (command === 'serve') {
-    // 仅识别 --port <n>；未知参数保守忽略（票02 完善解析）。
-    const portIdx = rest.indexOf('--port');
-    const argv = portIdx >= 0 && rest[portIdx + 1] ? { port: rest[portIdx + 1] } : {};
-    return serve(argv);
+    return serve(rest);
   }
-  if (NOT_IMPLEMENTED.includes(command)) {
-    return emitError('not-implemented');
+
+  const flags = {};
+  const positional = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a.startsWith('--')) {
+      const name = a.slice(2);
+      if (FLAG_WITH_VALUE.has(name)) {
+        const v = rest[++i];
+        if (v === undefined || v.startsWith('--')) return emitError(ERRORS.INVALID_INPUT);
+        flags[name] = v;
+      } else if (name === 'messages') {
+        flags.messages = true;
+      } else {
+        return emitError(ERRORS.INVALID_INPUT);
+      }
+    } else {
+      positional.push(a);
+    }
   }
-  return emitError('unknown-command');
+
+  const conn = loadHubConnection();
+  if (!conn) return emitError(CLIENT_ERRORS.HUB_UNREACHABLE);
+
+  switch (command) {
+    case 'status':
+      return cmdStatus(conn);
+    case 'hosts':
+      return cmdHosts(conn);
+    case 'projects':
+      return cmdCall(conn, flags, positional, 'projects');
+    case 'list':
+      return cmdCall(conn, flags, positional, 'list');
+    case 'read':
+      return cmdCall(conn, flags, positional, 'read');
+    case 'create':
+      return cmdCall(conn, flags, positional, 'create');
+    case 'send':
+      return cmdCall(conn, flags, positional, 'send');
+    case 'wait':
+      return cmdWait(conn, flags, positional);
+    case 'task':
+      return cmdTask(conn, positional);
+    case 'watch':
+      return cmdWatch(conn, positional, true);
+    case 'unwatch':
+      return cmdWatch(conn, positional, false);
+    case 'events':
+      return cmdEvents(conn, flags);
+    case 'ask':
+      return cmdAsk(conn, flags, positional);
+    default:
+      return emitError(CLIENT_ERRORS.UNKNOWN_COMMAND);
+  }
 }
 
 export default run;
