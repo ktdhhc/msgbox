@@ -599,3 +599,87 @@ test('两桥并发 pull 同一任务不双领（事务领取）', async () => {
     await ctx.stop();
   }
 });
+
+test('B2(复审) 默认通配原因表下第四次拒绝后 result 完整可见', async () => {
+  const ctx = await startHub({ config: { coldStartRetryDelayMs: 50, maxRetries: 3 } });
+  try {
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'b-z' });
+    const finalReceipt = {
+      status: 'rejected',
+      reason: 'cold_start',
+      creation: 'rejected',
+    };
+    const t = ctx.hub.submitTask({ host: 'zcode', action: 'send', input: {} });
+    // 共 4 次拒绝：3 次换新 ID 重试，第 4 次耗尽终结。
+    for (let i = 0; i < 3; i++) {
+      const [task] = await claim(ctx, { bridgeId: 'b-z' });
+      await ctx.post('/bridge/result', {
+        bridgeId: 'b-z',
+        taskId: task.taskId,
+        ok: false,
+        result: finalReceipt,
+      });
+      ctx.clock.advance(50);
+    }
+    const [task4] = await claim(ctx, { bridgeId: 'b-z' });
+    await ctx.post('/bridge/result', {
+      bridgeId: 'b-z',
+      taskId: task4.taskId,
+      ok: false,
+      result: finalReceipt,
+    });
+    const final = ctx.hub.getTask(t.taskId);
+    assert.equal(final.status, STATUS.FAILED);
+    assert.equal(final.errorCode, 'retry-exhausted');
+    // 最终结构化回执完整保留。
+    assert.deepEqual(final.result, finalReceipt);
+    assert.equal(final.result.reason, 'cold_start');
+  } finally {
+    await ctx.stop();
+  }
+});
+
+// 仅 Windows 跑真实 icacls 断言；其它平台跳过并说明。
+test('B1(复审) 预置 Everyone:(R) 的 hub.json 启动后 DACL 仅当前用户', { skip: process.platform !== 'win32' && 'non-Windows' }, async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const pathMod = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const { createHub } = await import('../src/hub.js');
+
+  const dir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'msgbox-acl-'));
+  let hub = null;
+  try {
+    const hubPath = pathMod.join(dir, 'hub.json');
+    // 预置一个带其它主体显式授权的文件（含一个旧令牌）。
+    fs.writeFileSync(hubPath, JSON.stringify({ port: 47831, token: 'old-token' }));
+    try {
+      execFileSync('icacls', [hubPath, '/grant', 'Everyone:(R)'], { stdio: 'pipe' });
+    } catch {
+      // 某些精简版系统可能没有 Everyone 别名；跳过以免误报。
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    }
+    // 用真实 ACL 启动。
+    const clock = createClock();
+    hub = createHub({ dataDir: dir, port: 0, fileLog: false, now: clock.now });
+    await hub.start();
+
+    const out = execFileSync('icacls', [hubPath], { encoding: 'utf8' });
+    // 去掉文件名行后的授权行：应只有当前用户一条 (F)，没有 Everyone。
+    const lines = out.split('\n').map((s) => s.trim()).filter(Boolean);
+    const grantLines = lines.filter((l) => l.includes(':('));
+    const user = process.env.USERNAME || process.env.USER || 'Users';
+    assert.equal(grantLines.length, 1, `期望仅一条授权，实际:\n${out}`);
+    assert.equal(grantLines[0].toLowerCase().includes(`${user.toLowerCase()}:(f)`), true, grantLines[0]);
+    assert.equal(/everyone/i.test(out), false);
+    // hub.json 结构正确；正常重启沿用原 token（不随意更换），实际端口已写入。
+    const json = JSON.parse(fs.readFileSync(hubPath, 'utf8'));
+    assert.deepEqual(Object.keys(json).sort(), ['port', 'token']);
+    assert.equal(json.port, hub.port);
+    assert.equal(json.token, 'old-token');
+  } finally {
+    if (hub) await hub.stop();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

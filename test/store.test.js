@@ -304,3 +304,47 @@ test('close 幂等：重复关闭不抛错', () => {
   store.close(); // 不应抛错
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('B3(复审) read/list 等非 create/send 带 sessionRef 成功也不置 awaitingIdle', () => {
+  const { store, dir } = makeStore();
+  for (const action of ['read', 'list', 'wait', 'projects']) {
+    const t = store.submitTask({
+      host: 'zcode',
+      action,
+      input: {},
+      sessionRef: 'zcode:sess_1',
+      now: 0,
+    });
+    store.claimTasks({ bridgeId: 'b1', host: 'zcode', now: 0 });
+    const out = store.completeTask({
+      taskId: t.taskId,
+      ok: true,
+      result: { session: 'zcode:sess_1' },
+      now: 10,
+    });
+    assert.equal(out.task.status, STATUS.DONE, action);
+    assert.equal(out.task.awaitingIdle, false, `${action} 不应置 awaitingIdle`);
+  }
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('B2(复审) 重试耗尽终结时保存最终结构化回执', () => {
+  const { store, dir } = makeStore({ maxRetries: 1, coldStartRetryDelayMs: 10 });
+  const finalReceipt = {
+    status: 'rejected',
+    reason: 'cold_start',
+    creation: 'rejected',
+  };
+  const t = store.submitTask({ host: 'zcode', action: 'send', input: {}, now: 0 });
+  // 第 1 次拒绝：换新 ID 重试（retries 0 < maxRetries 1）。
+  const r1 = store.retryTaskWithNewRequestId({ taskId: t.taskId, result: finalReceipt, now: 10 });
+  assert.equal(r1.status, 'retried');
+  // 第 2 次拒绝：retries 已达上限 → 耗尽终结，保存回执。
+  const r2 = store.retryTaskWithNewRequestId({ taskId: t.taskId, result: finalReceipt, now: 20 });
+  assert.equal(r2.status, 'exhausted');
+  assert.equal(r2.task.status, STATUS.FAILED);
+  assert.deepEqual(r2.task.result, finalReceipt);
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
