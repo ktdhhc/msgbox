@@ -133,7 +133,13 @@ export class Store {
   }
 
   close() {
-    this.db.close();
+    // node:sqlite 在已关闭的库上再次 close 会抛 ERR_INVALID_STATE；
+    // 重启测试里会先 stop 再 stop，这里做幂等。
+    try {
+      this.db.close();
+    } catch {
+      /* 已关闭 */
+    }
   }
 
   // ---- 内部事务助手 -------------------------------------------------------
