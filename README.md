@@ -1,0 +1,148 @@
+# msgbox — 本机 hub ＋ CLI（Grok / 宿主 agent 的调度中枢）
+
+msgbox 在单台 Windows 机器上提供：
+
+- **hub**（`msgbox serve`）：本机 HTTP 服务，持久化任务、事件、桥与 webhook 发送队列；
+- **CLI**（`msgbox <命令>`）：Grok 或宿主 agent 通过它向宿主（当前为 zcode）提交调用、查询任务、读取会话、关注会话、主动提问；
+- **叫醒**：会话事件符合条件时通过 webhook POST 叫醒 Grok，失败后持久化重试。
+
+零第三方依赖（Node ≥ 24 内置 `node:http` / `node:sqlite` / `node:test`），ESM 纯 JS。
+
+正式的 ZCode 宿主桥插件在 **`msgbox/zcode-bridge/`**（票03 交付）。安装、授权、重启 ZCode 与真机联调步骤由主管提供、用户执行；本 README 只覆盖 hub 与 CLI。
+
+---
+
+## 1. 运行时文件
+
+`MSGBOX_DATA_DIR` 环境变量覆盖全部运行文件位置，默认 `%LOCALAPPDATA%\msgbox\`：
+
+| 文件 | 内容 |
+|---|---|
+| `hub.json` | `{ port, token }`。首次启动生成 32 字节随机令牌；仅当前用户可读（Windows icacls 去继承）。CLI 与桥都从这里发现连接。 |
+| `msgbox.sqlite` | 任务、事件、桥、关注列表、webhook 发送队列（WAL 模式，跨重启保留）。 |
+| `logs/hub-YYYY-MM-DD.log` | 运行日志：只有动作、引用、耗时、受控错误码。**绝不包含** prompt/会话正文、令牌、webhook URL 与密钥。 |
+
+环境变量：`MSGBOX_DATA_DIR`（运行目录）、`MSGBOX_PORT`（监听端口，默认 47831）。
+
+## 2. 启动
+
+```
+msgbox serve [--port <n>]
+```
+
+前台运行；就绪时向 stdout 输出一行 `{"ok":true,"command":"serve","port":…,"state":"listening"}`，此后运行日志只落文件、不进 stdout。`SIGINT`/`SIGTERM` 优雅关闭并输出 `state:"stopped"` 一行。
+
+## 3. 命令与默认值
+
+每条命令输出**单行 JSON** 到 stdout；错误也是单行 JSON 且退出码非 0。`<session>` 一律为 `<host>:<sessionId>`（如 `zcode:sess_1ae8`）。
+
+```
+msgbox serve [--port <n>]                          启动 hub（前台）
+msgbox status                                      hub 端口 + 各桥在线情况
+msgbox hosts                                       桥的能力/版本/在线明细
+msgbox projects --host <h> [--query <q>]           项目列表（zcode 桥侧精确匹配）
+msgbox list --host <h> [--query <q>] [--project <id>] [--limit <n>]
+msgbox read <session> [--messages] [--limit <n>]   默认摘要视图；--messages 读最近消息
+msgbox create --host <h> (--prompt <t> | --prompt-file <p> | --prompt -)
+            [--project <id>] [--model <id>]        新建会话并提交首条 prompt
+msgbox send <session> (--prompt <t> | --prompt-file <p> | --prompt -)
+msgbox wait <taskId|operation...> [--timeout <ms>] [--mode any]
+msgbox task <taskId>                               查单个任务当前状态
+msgbox watch <session> | unwatch <session>         关注列表增删
+msgbox events [--since <id>]                       事件历史（持久化递增 ID）
+msgbox ask "<问题>" [--session <session>]          宿主 agent 主动找 Grok
+```
+
+默认值一览：
+
+| 项 | 默认 | 说明 |
+|---|---|---|
+| `/api/call` 等待 | 30 秒 | 上限 60 秒；到期返回 `pending` |
+| CLI `wait --timeout` | 30 秒 | taskId 分支轮询至终态或超时 |
+| `list/read` limit | 不限 | 1–1000；缺省由桥决定 |
+| 领取超时重派 | 60 秒 | 以原 requestId 重派 |
+| 任务总寿命 | 24 小时 | 到期 `expired` |
+| 冷启动重试 | 最多 3 次 | send 明确 rejected 才整次重试，间隔 5 秒 |
+| webhook 防抖 | 60 秒 | 键 = 会话引用 + 事件类型 |
+| webhook 重试退避 | 1s·2^(n-1)，封顶 5 分钟 | 24 小时自首次入队算起，到期放弃 |
+| webhook 配置读取 | 进程环境优先 | 缺失回退注册表 `HKCU\Environment` 的 `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY`；每进程读一次 |
+
+`read`/`send` 未给 `--host` 时从会话引用的 `<host>:` 前缀派生宿主。
+
+测试钩子：`MSGBOX_CALL_WAIT_MS` 可把 CLI 提交等待缩短（见 §7 隔离测试）。
+
+## 4. JSON 与错误契约
+
+**正常响应**是单个 JSON 对象。`/api/call`（即 create/send/list/read/projects/wait 命令）的回执：
+
+```json
+{"ok":true,"taskId":"…","operation":{"taskId":"…","requestId":"…","action":"send","input":{…}},"status":"done","result":{…},"errorCode":null}
+```
+
+- `operation` 就是派发给桥的对象；`msgbox wait` 的 operation 分支把它**原样**回放传桥（多 operation 默认 `mode=all`，`--mode any` 覆盖）。
+- 查询类命令：`task` → `{"ok":true,"task":{…}}`；`hosts` → `{"ok":true,"hosts":[…]}`；`events` → `{"ok":true,"events":[…],"lastId":N}`；`watch/unwatch` → `{"ok":true,"session":"…","watched":true|false}`；`ask` → `{"ok":true,"eventId":N}`。
+
+**错误响应**：`{"ok":false,"error":{"code":"<受控码>","message":"<受控文案>"}}`，退出码 1。message 受控，不回显秘密或正文。受控码包括：`unauthorized`、`bad-host`、`bad-json`、`body-too-large`、`invalid-input`、`unknown-action`、`task-not-found`、`bridge-not-found`、`task-expired`、`internal`，以及 CLI 侧的 `hub-unreachable`、`wait-timeout`、`prompt-file-unreadable`、`unknown-command`。
+
+**退出码规则**（固定）：`0` = 命令拿到了确定的 JSON 答案（含 `pending`）；`1` = 没拿到答案或调用本身有错（超时/不可达/参数错/未找到）。**业务结果必须看 JSON，不能只看退出码**——详见下节。
+
+**prompt 三种输入**（避免 Windows 命令行引号问题）：`--prompt <text>`、`--prompt-file <path>`（UTF-8）、`--prompt -`（stdin）。多来源、缺来源、文件读不到、空正文都报 `invalid-input`（文件读不到报 `prompt-file-unreadable`），不会执行宿主动作。
+
+## 5. pending / accepted / 执行完成的区别
+
+| 状态 | 含义 | 谁产生 |
+|---|---|---|
+| `pending`（`/api/call` 超时返回） | 任务**已提交进队列**，等待期内没拿到桥回执。可用 `msgbox task <taskId>` 继续查。 | hub |
+| `accepted` / `start_now` / `queued`（`result` 里） | 桥确认**已送达**宿主会话；`accepted/start_now` 表示立即开跑，`queued` 表示已排队。之后等该会话 `session.idle` 收尾。 | 桥 |
+| `rejected`（`result` 里） | **未送达**。冷启动类原因 hub 会自动用新 requestId 重试（≤3 次）；其他原因原样返回。 | 桥 |
+| `unknown` | 可能已送达。hub 只用原 requestId 对账，不换新 ID。 | 桥 |
+| `done`（任务状态） | **桥回执到达**（任何回执都算 done）。不代表宿主已执行完；真正的完成信号是随后的 `session.idle` 事件（会通过 webhook 叫醒 Grok）。 | hub |
+| `failed` / `expired` | 重试耗尽 / 24 小时总寿命到期。 | hub |
+
+要点：`msgbox create/send` 退出码 0 且 `status:"done"` 只说明**拿到了桥回执**；回执是不是 `accepted` 要看 `result`。`done ≠ 执行完成`。
+
+## 6. watch 规则与叫醒
+
+- 唤醒事件类型：`session.idle`、`session.needs_attention`、`agent.ask`；`bridge.online/offline` 不叫醒（补发任务、`msgbox hosts` 可见即可）。
+- `session.idle` 有门槛：该会话存在 queued/claimed 任务、存在 awaitingIdle 标记、或在关注列表（`msgbox watch`）——三者任一即叫醒，全部没有则不叫醒。
+- `session.needs_attention` 与 `agent.ask` **一律**叫醒。
+- create/send 成功回执后，hub 持久化该会话的 awaitingIdle；该会话后续 `idle` 或 `needs_attention` 事件**叫醒一次并清除其全部 awaitingIdle**（一次事件收尾多个排队任务）。wait/list/read/projects 不置位。
+- 防抖：同会话同类型 60 秒内合并为一次 POST；合并不删事件历史（`msgbox events` 完整保留）。
+- webhook 正文：`{"type","session","summary","suggestedAction","at"}`，`summary` 为受控短语，**不含会话全文**；Grok 需要细节时自己 `msgbox read` 或 `msgbox events --since <id>`。认证为 `Authorization: Bearer <GROK_WEBHOOK_KEY>`。
+- 发送失败（HTTP 非 2xx、超时、连接异常）入 SQLite 队列，指数退避重试，hub 重启后自动补发；自首次入队 24 小时后放弃并记受控日志。队列只存 POST 正文，不存 URL/key。
+- 未配置 `GROK_WEBHOOK_URL`/`GROK_WEBHOOK_KEY` 时：只记日志、不报错、不发 POST，事件与 ask 照常工作。
+
+## 7. 隔离测试
+
+```
+cd <仓库根>
+node --test "test/*.test.js"
+```
+
+- 每个测试用独立临时目录设 `MSGBOX_DATA_DIR`；hub、假桥、假 webhook 全部监听 port 0 随机端口；不触碰真实 `%LOCALAPPDATA%\msgbox`，不依赖固定 47831。
+- webhook 配置读取测试全部注入假值/读取桩，**不读取**真实 `GROK_WEBHOOK_URL`/`GROK_WEBHOOK_KEY` 或真实注册表值。
+- `MSGBOX_CALL_WAIT_MS` 仅用于把 CLI 子进程测试的提交等待缩短到毫秒级；生产使用无需设置。
+- 日志哨兵（`test/logging.test.js`）用专用标记验证日志零命中 prompt/正文/令牌/URL/密钥。
+- 注意：Windows 上 `child.kill()` 无法触发子进程的 SIGINT 处理器，serve 的优雅停止路径靠真实控制台 Ctrl+C 验证。
+
+## 8. 安全边界
+
+- hub 只监听 `127.0.0.1`；Host 头仅接受本机端口；所有请求 `Authorization: Bearer <token>`（timingSafeEqual 比较）；请求体上限 1 MiB。
+- `hub.json` 仅当前用户可读；令牌不进日志。
+- 日志白名单只含动作、引用（taskId/bridgeId/host/会话引用）、耗时、受控错误码与 HTTP 状态码；异常原文、宿主自由文本 reason 一律不落日志。
+- webhook URL/key 只在发送时使用，不打印、不入库、不进队列。
+- 不自动审批、不代批；宿主 `needs_attention` 一律转告（叫醒）Grok。
+
+## 9. 联调入口（正式桥）
+
+正式 ZCode 桥插件位于 `msgbox/zcode-bridge/`（票03）：读 `%LOCALAPPDATA%\msgbox\hub.json` 连 hub，`hello` 后长轮询领取任务，事件订阅 `ctx.sessions.onDidChangeList`。安装目录、插件市场位置、授权（`sessions.read`/`sessions.write`）、重启 ZCode 与 SELFTEST 会话的操作步骤由主管提供，用户执行。
+
+联调时常用的 hub 侧命令序列：
+
+```
+msgbox serve
+msgbox status                       # 桥应显示 online
+msgbox create --host zcode --prompt-file prompt.txt
+msgbox task <taskId>                # 查回执与结果
+msgbox hosts / list / read / events
+```
