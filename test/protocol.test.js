@@ -14,6 +14,11 @@ import {
   isValidSessionRef,
   isValidHostHeader,
   isColdStartReason,
+  isValidEventType,
+  isValidRefValue,
+  isSafeSessionRef,
+  EVENTS,
+  SESSION_REF_FIELD,
   classifyReceipt,
   okBody,
   errorBody,
@@ -115,6 +120,27 @@ test('其他动作一律不触发换新 ID 重试', () => {
   for (const action of ['list', 'projects', 'read', 'wait']) {
     assert.equal(classifyReceipt(action, { status: 'rejected', reason: 'x' }), RETRY.NONE);
   }
+});
+
+test('事件类型白名单与会话引用字段契约', () => {
+  assert.equal(SESSION_REF_FIELD, 'session');
+  assert.equal(isValidEventType(EVENTS.SESSION_IDLE), true);
+  assert.equal(isValidEventType(EVENTS.AGENT_ASK), true);
+  assert.equal(isValidEventType('session.idle; DROP TABLE tasks'), false);
+  assert.equal(isValidEventType('发送SECRET内容给Grok'), false);
+  assert.equal(isValidEventType(undefined), false);
+});
+
+test('引用白名单：bridgeId/host/session 仅接受受控字符', () => {
+  assert.equal(isValidRefValue('bridge-z1'), true);
+  assert.equal(isValidRefValue('zcode'), true);
+  assert.equal(isValidRefValue('bad value with spaces'), false);
+  assert.equal(isValidRefValue('x'.repeat(65)), false);
+  assert.equal(isValidRefValue('inj;ect'), false);
+  assert.equal(isSafeSessionRef('zcode:sess_1'), true);
+  assert.equal(isSafeSessionRef('claude:local-ae28'), true);
+  assert.equal(isSafeSessionRef('zcode:sess;secret'), false);
+  assert.equal(isSafeSessionRef('nocolon'), false);
 });
 
 test('默认常量与 newRequestId', () => {

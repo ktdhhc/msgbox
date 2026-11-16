@@ -436,3 +436,166 @@ test('01.6 重启后 queued 可领取，claimed 按领取超时以原 requestId 
     await ctx.stop();
   }
 });
+
+// ---- 返工：B2/B3/B4/B5 + 提交内缺口 ---------------------------------------
+test('B2 部分成功回执（creation=created + firstInput rejected）完整可见，不触发整次 create 重试', async () => {
+  const ctx = await startHub({ config: { coldStartReasons: ['*'] } });
+  try {
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'b-z' });
+    const partial = {
+      status: 'rejected',
+      reason: 'cold_start',
+      creation: 'created',
+      session: 'zcode:sess_partial',
+      firstInput: { status: 'rejected', reason: 'cold_start' },
+    };
+    const t = ctx.hub.submitTask({ host: 'zcode', action: 'create', input: {} });
+    const [task] = await claim(ctx, { bridgeId: 'b-z' });
+    const rid = task.requestId;
+    const res = await ctx.post('/bridge/result', {
+      bridgeId: 'b-z',
+      taskId: task.taskId,
+      ok: false,
+      result: partial,
+    });
+    assert.equal(res.status, 200);
+    const finalTask = ctx.hub.getTask(t.taskId);
+    // 部分成功：原样终结，不换新 ID、不重试。
+    assert.equal(finalTask.status, STATUS.FAILED);
+    assert.equal(finalTask.requestId, rid);
+    assert.equal(finalTask.retries, 0);
+    // 结构化回执完整可见（含嵌套字段与会话引用）。
+    assert.deepEqual(finalTask.result, partial);
+    assert.equal(finalTask.result.firstInput.status, 'rejected');
+  } finally {
+    await ctx.stop();
+  }
+});
+
+test('B3 create 成功回执的 session 字段写入 sessionRef 与 awaitingIdle（HTTP 端到端）', async () => {
+  const ctx = await startHub();
+  try {
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'b-z' });
+    const t = ctx.hub.submitTask({ host: 'zcode', action: 'create', input: {} });
+    const [task] = await claim(ctx, { bridgeId: 'b-z' });
+    await ctx.post('/bridge/result', {
+      bridgeId: 'b-z',
+      taskId: task.taskId,
+      ok: true,
+      result: { creation: 'created', session: 'zcode:sess_new_http' },
+    });
+    const finalTask = ctx.hub.getTask(t.taskId);
+    assert.equal(finalTask.status, STATUS.DONE);
+    assert.equal(finalTask.sessionRef, 'zcode:sess_new_http');
+    assert.equal(finalTask.awaitingIdle, true);
+  } finally {
+    await ctx.stop();
+  }
+});
+
+test('B4 超期任务回执被拒为 task-expired（410），不标 done', async () => {
+  const ctx = await startHub({ config: { taskLifetimeMs: 1000 } });
+  try {
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'b-z' });
+    const t = ctx.hub.submitTask({ host: 'zcode', action: 'send', input: {} });
+    const [task] = await claim(ctx, { bridgeId: 'b-z' });
+    // 推进到超过总寿命后再回成功结果。
+    ctx.clock.set(1_000_000 + 1001);
+    const res = await ctx.post('/bridge/result', sendBody(task, { bridgeId: 'b-z' }));
+    assert.equal(res.status, 410);
+    assert.equal(res.body.error, ERRORS.TASK_EXPIRED);
+    assert.equal(ctx.hub.getTask(t.taskId).status, STATUS.EXPIRED);
+  } finally {
+    await ctx.stop();
+  }
+});
+
+test('B4 静默离线推进时钟后查询即显示 offline（无后台调度）', async () => {
+  const ctx = await startHub({ config: { onlineTimeoutMs: 1000 } });
+  try {
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'b-z' });
+    assert.equal(ctx.hub.getBridge('b-z').online, true);
+    ctx.clock.advance(1001);
+    // 仅通过查询触发刷新，不等待任何后台任务。
+    assert.equal(ctx.hub.getBridge('b-z').online, false);
+    assert.equal(ctx.hub.listBridges()[0].online, false);
+  } finally {
+    await ctx.stop();
+  }
+});
+
+test('B5 哨兵字符串经 events/bridgeId 上报后不进入日志', async () => {
+  // 含空格的自由文本：不满足引用白名单，任何路径都不应入库或记日志。
+  const SENTINEL = 'SECRET SENTINEL 9f3a2b';
+  const logs = [];
+  const ctx = await startHub({ config: { logger: (e) => logs.push(e) } });
+  try {
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'b-z' });
+    // 非法事件 type（哨兵）应被跳过，不入库、不记日志。
+    const r1 = await ctx.post('/bridge/event', {
+      bridgeId: 'b-z',
+      events: [{ type: SENTINEL, session: 'zcode:s1' }],
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.body.accepted, 0);
+    assert.equal(ctx.hub.listEvents().length, 0);
+
+    // 合法事件，但 session 含哨兵（非法引用）应丢弃引用且不记日志。
+    const r2 = await ctx.post('/bridge/event', {
+      bridgeId: 'b-z',
+      events: [{ type: 'session.idle', session: SENTINEL }],
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(ctx.hub.listEvents()[0].sessionRef, null);
+
+    // 非法 bridgeId（含哨兵）应被拒绝，不进入日志。
+    const r3 = await ctx.post('/bridge/event', {
+      bridgeId: SENTINEL,
+      events: [{ type: 'session.idle' }],
+    });
+    assert.equal(r3.status, 400);
+
+    const serialized = JSON.stringify(logs);
+    assert.equal(serialized.includes(SENTINEL), false);
+  } finally {
+    await ctx.stop();
+  }
+});
+
+test('空 pull 长轮询非零等待：等待中被提交的任务可被唤醒领取', async () => {
+  const ctx = await startHub({ config: { pollIntervalMs: 5, longPollMaxMs: 3000 } });
+  try {
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'b-z' });
+    // 发起一个 waitMs>0 的长轮询（不 await，稍后唤醒）。
+    const pending = ctx.post('/bridge/pull', { bridgeId: 'b-z', waitMs: 2000 });
+    // 等长轮询进入等待后提交任务。
+    await new Promise((r) => setTimeout(r, 20));
+    const t = ctx.hub.submitTask({ host: 'zcode', action: 'send', input: {} });
+    const res = await pending;
+    assert.equal(res.status, 200);
+    assert.equal(res.body.tasks.length, 1);
+    assert.equal(res.body.tasks[0].taskId, t.taskId);
+  } finally {
+    await ctx.stop();
+  }
+});
+
+test('两桥并发 pull 同一任务不双领（事务领取）', async () => {
+  const ctx = await startHub({ config: { pollIntervalMs: 5 } });
+  try {
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'b1' });
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'b2' });
+    const t = ctx.hub.submitTask({ host: 'zcode', action: 'send', input: {} });
+    const [r1, r2] = await Promise.all([
+      ctx.post('/bridge/pull', { bridgeId: 'b1', waitMs: 0 }),
+      ctx.post('/bridge/pull', { bridgeId: 'b2', waitMs: 0 }),
+    ]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    const got = [...r1.body.tasks, ...r2.body.tasks].filter((x) => x.taskId === t.taskId);
+    assert.equal(got.length, 1);
+    assert.equal(ctx.hub.getTask(t.taskId).status, STATUS.CLAIMED);
+  } finally {
+    await ctx.stop();
+  }
+});

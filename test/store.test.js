@@ -199,3 +199,108 @@ test('events 持久化递增 ID；bridges 心跳与在线状态', () => {
   store.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('B2 失败/部分成功回执完整保留（不因 ok=false 被丢弃）', () => {
+  const { store, dir } = makeStore();
+  const partial = {
+    status: 'rejected',
+    reason: 'cold',
+    creation: 'created',
+    session: 'zcode:sess_partial',
+    firstInput: { status: 'rejected', reason: 'cold' },
+  };
+  const t = store.submitTask({ host: 'zcode', action: 'create', input: {}, now: 0 });
+  store.claimTasks({ bridgeId: 'b1', host: 'zcode', now: 0 });
+  const out = store.completeTask({
+    taskId: t.taskId,
+    ok: false,
+    result: partial,
+    errorCode: 'bridge-error',
+    now: 10,
+  });
+  assert.equal(out.status, 'completed');
+  assert.equal(out.task.status, STATUS.FAILED);
+  // 结构化回执完整可见（含嵌套字段）。
+  assert.deepEqual(out.task.result, partial);
+  assert.equal(out.task.result.creation, 'created');
+  assert.equal(out.task.result.firstInput.status, 'rejected');
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('B3 create 成功从 session 字段写 sessionRef 与 awaitingIdle', () => {
+  const { store, dir } = makeStore();
+  const t = store.submitTask({ host: 'zcode', action: 'create', input: {}, now: 0 });
+  assert.equal(t.sessionRef, null);
+  store.claimTasks({ bridgeId: 'b1', host: 'zcode', now: 0 });
+  const out = store.completeTask({
+    taskId: t.taskId,
+    ok: true,
+    result: { creation: 'created', session: 'zcode:sess_new_1' },
+    now: 10,
+  });
+  assert.equal(out.task.sessionRef, 'zcode:sess_new_1');
+  assert.equal(out.task.awaitingIdle, true);
+  assert.equal(out.task.status, STATUS.DONE);
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('B3 send 成功沿用提交时的 sessionRef（不依赖回执字段）', () => {
+  const { store, dir } = makeStore();
+  const t = store.submitTask({
+    host: 'zcode',
+    action: 'send',
+    input: {},
+    sessionRef: 'zcode:sess_existing',
+    now: 0,
+  });
+  store.claimTasks({ bridgeId: 'b1', host: 'zcode', now: 0 });
+  const out = store.completeTask({
+    taskId: t.taskId,
+    ok: true,
+    // 故意不带 session 字段，send 应沿用提交时引用。
+    result: { status: 'accepted', accepted: 'start_now' },
+    now: 10,
+  });
+  assert.equal(out.task.sessionRef, 'zcode:sess_existing');
+  assert.equal(out.task.awaitingIdle, true);
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('B4 查询边界刷新时间状态：静默离线与超期即时可见', () => {
+  const { store, dir } = makeStore({ onlineTimeoutMs: 1000, taskLifetimeMs: 2000 });
+  store.upsertBridge({ bridgeId: 'b1', host: 'zcode', now: 100 });
+  const t = store.submitTask({ host: 'zcode', action: 'send', input: {}, now: 100 });
+  // 推进时钟超过 lastSeen+阈值与 expiresAt(100+2000=2100)，仅通过查询触发刷新。
+  assert.equal(store.getBridge('b1', { now: 2200 }).online, false);
+  assert.equal(store.getTask(t.taskId, { now: 2200 }).status, STATUS.EXPIRED);
+  assert.equal(store.listTasks({ now: 2200 })[0].status, STATUS.EXPIRED);
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('B4 超期任务回执被拒为 expired（事务内再次校验 expiresAt）', () => {
+  const { store, dir } = makeStore({ taskLifetimeMs: 1000 });
+  const t = store.submitTask({ host: 'zcode', action: 'send', input: {}, now: 0 });
+  store.claimTasks({ bridgeId: 'b1', host: 'zcode', now: 0 });
+  // now 已超过 expiresAt：completeTask 应先判超期，不接受结果。
+  const out = store.completeTask({
+    taskId: t.taskId,
+    ok: true,
+    result: { status: 'accepted' },
+    now: 1001,
+  });
+  assert.equal(out.status, 'expired');
+  assert.equal(store.getTask(t.taskId).status, STATUS.EXPIRED);
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('close 幂等：重复关闭不抛错', () => {
+  const { store, dir } = makeStore();
+  store.close();
+  store.close(); // 不应抛错
+  fs.rmSync(dir, { recursive: true, force: true });
+});
