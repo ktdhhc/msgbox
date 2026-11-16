@@ -46,7 +46,7 @@ msgbox read <session> [--messages] [--limit <n>]   默认摘要视图；--messag
 msgbox create --host <h> (--prompt <t> | --prompt-file <p> | --prompt -)
             [--project <id>] [--model <id>]        新建会话并提交首条 prompt
 msgbox send <session> (--prompt <t> | --prompt-file <p> | --prompt -)
-msgbox wait <taskId|operation...> [--timeout <ms>] [--mode any]
+msgbox wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any]
 msgbox task <taskId>                               查单个任务当前状态
 msgbox watch <session> | unwatch <session>         关注列表增删
 msgbox events [--since <id>]                       事件历史（持久化递增 ID）
@@ -58,8 +58,8 @@ msgbox ask "<问题>" [--session <session>]          宿主 agent 主动找 Grok
 | 项 | 默认 | 说明 |
 |---|---|---|
 | `/api/call` 等待 | 30 秒 | 上限 60 秒；到期返回 `pending` |
-| CLI `wait --timeout` | 30 秒 | taskId 分支轮询至终态或超时 |
-| `list/read` limit | 不限 | 1–1000；缺省由桥决定 |
+| CLI `wait --timeout` | 30 秒 | taskId 分支轮询至终态；operation 分支为传桥等待上限（桥限 60 秒） |
+| `list/read` limit | 1–200 | 与正式桥单页上限一致；缺省由宿主决定 |
 | 领取超时重派 | 60 秒 | 以原 requestId 重派 |
 | 任务总寿命 | 24 小时 | 到期 `expired` |
 | 冷启动重试 | 最多 3 次 | send 明确 rejected 才整次重试，间隔 5 秒 |
@@ -76,11 +76,30 @@ msgbox ask "<问题>" [--session <session>]          宿主 agent 主动找 Grok
 **正常响应**是单个 JSON 对象。`/api/call`（即 create/send/list/read/projects/wait 命令）的回执：
 
 ```json
-{"ok":true,"taskId":"…","operation":{"taskId":"…","requestId":"…","action":"send","input":{…}},"status":"done","result":{…},"errorCode":null}
+{"ok":true,"taskId":"…","operation":{"session":{…},"sessionId":"…","commandId":"…"},"status":"done","result":{…},"errorCode":null}
 ```
 
-- `operation` 就是派发给桥的对象；`msgbox wait` 的 operation 分支把它**原样**回放传桥（多 operation 默认 `mode=all`，`--mode any` 覆盖）。
+- `operation` 是 create/send 成功回执里**宿主返回的可等待操作引用**（桥回执 `result.operation` 原样透传，形如 `{sessionId, commandId, …}`，字段名与宿主一致）。查询类动作、失败回执与 `pending` 时该字段为 `null`；hub 内部的派发对象（taskId/requestId/action/input）不经此字段暴露。
 - 查询类命令：`task` → `{"ok":true,"task":{…}}`；`hosts` → `{"ok":true,"hosts":[…]}`；`events` → `{"ok":true,"events":[…],"lastId":N}`；`watch/unwatch` → `{"ok":true,"session":"…","watched":true|false}`；`ask` → `{"ok":true,"eventId":N}`。
+
+**wait 的两种分支**（按参数形态自动区分，语义不同）：
+
+| 分支 | 命令 | 等什么 |
+|---|---|---|
+| taskId | `msgbox wait <taskId> [--timeout <ms>]` | 轮询该任务的 RPC 回执终态 `done` / `failed` / `expired`（桥是否回了话），不代表宿主执行完成 |
+| operation | `msgbox wait <operation...> [--host <h>] [--timeout <ms>] [--mode any]` | 把 create/send 成功回执的 `operation` **原样**交桥执行宿主 wait（单次上限 60 秒），等宿主侧操作到位；逐操作状态在回执 `result` |
+
+operation 分支的宿主必须可确定：显式 `--host <h>`，或引用内含 `<host>:` 前缀的字符串会话（如 `"sessionId":"zcode:s1"`）时自动推导；推不出报 `invalid-input`。多个 operation 默认 `mode=all`（全部到位才算完成），`--mode any` 任一即完成。
+
+示例：
+
+```
+msgbox send zcode:s1 --prompt "run the tests"
+# {"ok":true,"taskId":"…","operation":{"session":{…},"sessionId":"…","commandId":"…"},"status":"done","result":{…}}
+
+msgbox wait '{"session":{…},"sessionId":"…","commandId":"…"}' --host zcode --timeout 30000
+# {"ok":true,"taskId":"…","operation":null,"status":"done","result":{"status":"completed","operations":[…]}}
+```
 
 **错误响应**：`{"ok":false,"error":{"code":"<受控码>","message":"<受控文案>"}}`，退出码 1。message 受控，不回显秘密或正文。受控码包括：`unauthorized`、`bad-host`、`bad-json`、`body-too-large`、`invalid-input`、`unknown-action`、`task-not-found`、`bridge-not-found`、`task-expired`、`internal`，以及 CLI 侧的 `hub-unreachable`、`wait-timeout`、`prompt-file-unreadable`、`unknown-command`。
 

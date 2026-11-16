@@ -56,6 +56,19 @@ const LOG_FIELDS = new Set([
 ]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * B1（复审裁定）：/api/call 顶层 `operation` 只放宿主返回的可等待操作引用
+ * （create/send 成功回执 result.operation 原样）；无引用（查询类、失败回执、
+ * pending）时为 null。hub 内部派发对象 {taskId, requestId, action, input}
+ * 不再以 operation 名义对外暴露。
+ */
+function hostOperationOf(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
+  const op = result.operation;
+  if (!op || typeof op !== 'object' || Array.isArray(op)) return null;
+  return op;
+}
+
 function defaultDataDir() {
   if (process.env.MSGBOX_DATA_DIR) return process.env.MSGBOX_DATA_DIR;
   const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
@@ -537,12 +550,6 @@ export function createHub(options = {}) {
         sessionRef,
         now: config.now(),
       });
-      const operation = {
-        taskId: task.taskId,
-        requestId: task.requestId,
-        action: task.action,
-        input: task.input,
-      };
       log('api.call.submitted', { action: 'call', host: hostName, taskId: task.taskId });
 
       // 与 pull 相同：deadline 用真实时钟，任务状态经注入时钟查询。
@@ -551,7 +558,8 @@ export function createHub(options = {}) {
       while (!isTerminalStatus(current.status)) {
         if (Date.now() >= deadline) {
           log('api.call.pending', { action: 'call', taskId: task.taskId });
-          return sendJson(res, 200, { ok: true, status: 'pending', taskId: task.taskId, operation });
+          // pending：宿主回执未到，尚无 operation 引用。
+          return sendJson(res, 200, { ok: true, status: 'pending', taskId: task.taskId, operation: null });
         }
         await sleep(Math.min(config.pollIntervalMs, Math.max(1, deadline - Date.now())));
         current = store.getTask(task.taskId, { now: config.now() });
@@ -560,7 +568,8 @@ export function createHub(options = {}) {
       return sendJson(res, 200, {
         ok: true,
         taskId: task.taskId,
-        operation,
+        // B1（复审裁定）：宿主 operation 引用（回执里原样），无则 null。
+        operation: hostOperationOf(current.result),
         status: current.status,
         result: current.result ?? null,
         errorCode: current.errorCode ?? null,

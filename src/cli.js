@@ -7,7 +7,8 @@
 //  - create/send/list/read/projects 经 POST /api/call（默认等 30s、上限 60s）；
 //    超时回 pending 表示「已提交、未完成」，CLI 不自动重建调用。
 //  - wait：taskId 分支只等 RPC 回执 done/failed/expired；operation 分支把
-//    完整 operation JSON 原样传桥（多 operation 默认 mode=all，--mode any 覆盖）。
+//    宿主返回的可等待操作引用（create/send 成功回执的 operation）原样传桥
+//    （多 operation 默认 mode=all，--mode any 覆盖）。
 //  - prompt 三种输入：--prompt <text> / --prompt-file <path>（UTF-8）/ --prompt -（stdin）。
 
 import fs from 'node:fs';
@@ -30,7 +31,7 @@ const USAGE =
   'read <session> [--messages] [--limit <n>] | ' +
   'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] | ' +
   'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) | ' +
-  'wait <taskId|operation...> [--timeout <ms>] [--mode any] | task <taskId> | ' +
+  'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | task <taskId> | ' +
   'watch <session> | unwatch <session> | events [--since <id>] | ' +
   'ask "<问题>" [--session <session>]';
 
@@ -323,14 +324,19 @@ async function cmdCall(conn, flags, positional, action) {
     if (flags.project !== undefined) input.project = flags.project;
     if (flags.limit !== undefined) {
       if (!/^\d+$/.test(flags.limit)) return emitError(ERRORS.INVALID_INPUT);
-      input.limit = Number(flags.limit);
+      const n = Number(flags.limit);
+      // 与桥侧 optLimit 一致：1–200（顺手修：原 1–1000 与正式桥不符）。
+      if (n < 1 || n > 200) return emitError(ERRORS.INVALID_INPUT);
+      input.limit = n;
     }
   }
   if (action === 'read') {
     input.view = flags.messages ? 'messages' : 'summary';
     if (flags.limit !== undefined) {
       if (!/^\d+$/.test(flags.limit)) return emitError(ERRORS.INVALID_INPUT);
-      input.limit = Number(flags.limit);
+      const n = Number(flags.limit);
+      if (n < 1 || n > 200) return emitError(ERRORS.INVALID_INPUT); // 与桥侧一致 1–200
+      input.limit = n;
     }
   }
   if (action === 'projects' && flags.query !== undefined) {
@@ -373,13 +379,15 @@ function parseWaitArgs(positional) {
   return { operations, taskId: taskIds[0] ?? null };
 }
 
-/** 从 operation 提取宿主：首个含合法 session 的操作取 `host:` 前缀。 */
+/** 从宿主 operation 引用提取宿主：首个带 `<host>:` 前缀的字符串会话
+ *  （session 或 sessionId）；宿主对象引用（无前缀）推不出，需 --host。 */
 function deriveHostFromOperations(operations) {
   for (const op of operations) {
-    const session = op && typeof op === 'object' ? op.input?.session : null;
-    if (typeof session === 'string') {
-      const i = session.indexOf(':');
-      if (i > 0) return session.slice(0, i);
+    for (const cand of [op?.session, op?.sessionId]) {
+      if (typeof cand === 'string') {
+        const i = cand.indexOf(':');
+        if (i > 0) return cand.slice(0, i);
+      }
     }
   }
   return null;
@@ -415,9 +423,9 @@ async function cmdWait(conn, flags, positional) {
     }
   }
 
-  // operation 分支：完整 operation JSON 原样放进 input.operations 传桥。
+  // operation 分支：宿主可等待操作引用（create/send 成功回执的 operation）
+  // 原样放进 input.operations 传桥；结构由 hub 校验（只接受宿主引用）。
   const { operations } = parsedArgs;
-  if (operations.some((op) => !op.taskId || !op.action)) return emitError(ERRORS.INVALID_INPUT);
   const host = flags.host !== undefined ? flags.host : deriveHostFromOperations(operations);
   if (!host || host.length === 0) return emitError(ERRORS.INVALID_INPUT);
   const mode = flags.mode === undefined ? 'all' : flags.mode;

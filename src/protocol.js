@@ -316,7 +316,7 @@ function isOptionalString(v, max = MAX_TEXT_FIELD) {
 }
 
 function isOptionalLimit(v) {
-  return v === undefined || v === null || (Number.isInteger(v) && v >= 1 && v <= 1000);
+  return v === undefined || v === null || (Number.isInteger(v) && v >= 1 && v <= 200);
 }
 
 /**
@@ -363,12 +363,11 @@ export function validateCallInput(action, input) {
         return ERRORS.INVALID_INPUT;
       }
       for (const op of input.operations) {
-        if (!op || typeof op !== 'object' || Array.isArray(op)) return ERRORS.INVALID_INPUT;
-        if (!isValidRefValue(op.taskId)) return ERRORS.INVALID_INPUT;
-        if (!isValidAction(op.action)) return ERRORS.INVALID_INPUT;
-        if (!op.input || typeof op.input !== 'object' || Array.isArray(op.input)) {
-          return ERRORS.INVALID_INPUT;
-        }
+        // B1（复审裁定）：operation 分支只接受宿主返回的可等待操作引用
+        // （create/send 成功回执 result.operation 的原样结构，形如
+        // {sessionId, commandId, …}）；hub 内部派发对象
+        // {taskId, action, input} 不再被此分支接受。
+        if (!isValidHostOperationRef(op)) return ERRORS.INVALID_INPUT;
       }
       if (input.timeoutMs !== undefined && input.timeoutMs !== null
         && (!Number.isFinite(input.timeoutMs) || input.timeoutMs < 0)) {
@@ -386,9 +385,32 @@ export function validateCallInput(action, input) {
 }
 
 /**
+ * 宿主可等待操作引用（B1 复审裁定）：send/create 成功回执里的
+ * `result.operation`，形如 `{sessionId, commandId, …}`（字段名与宿主一致，
+ * 额外字段允许）。hub 只做结构校验，不改写、不重组；桥按同一结构还原。
+ */
+export function isValidHostOperationRef(op) {
+  if (!op || typeof op !== 'object' || Array.isArray(op)) return false;
+  if (typeof op.commandId !== 'string' || op.commandId.length === 0) return false;
+  if (typeof op.sessionId === 'string' && op.sessionId.length > 0) return true;
+  if (typeof op.session === 'string' && op.session.length > 0) return true;
+  if (
+    op.session
+    && typeof op.session === 'object'
+    && !Array.isArray(op.session)
+    && typeof op.session.sessionId === 'string'
+    && op.session.sessionId.length > 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * 从 call input 提取派发过滤用的会话引用：
  *  - send/read：input.session；
- *  - wait：首个含合法 session 的 operation（桥按会话过滤领取）；
+ *  - wait：首个带 `<host>:` 前缀字符串会话的 operation（桥按会话过滤领取；
+ *    session 为宿主对象引用时无前缀可取，返回 null，由 host 路由）；
  *  - list/projects/create：null（host 级动作，任意桥可领）。
  */
 export function sessionRefForAction(action, input) {
@@ -397,7 +419,7 @@ export function sessionRefForAction(action, input) {
   }
   if (action === ACTIONS.WAIT && Array.isArray(input?.operations)) {
     for (const op of input.operations) {
-      const s = op && typeof op === 'object' ? op.input?.session : null;
+      const s = op && typeof op === 'object' ? op.session : null;
       if (isSafeSessionRef(s)) return s;
     }
   }

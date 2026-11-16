@@ -1,6 +1,7 @@
 // cli.test.js — 全命令单行 JSON 契约与 prompt 三种输入（票02 02.2/02.3）。
 // CLI 以子进程运行（node bin/msgbox.mjs），hub 用测试内真 hub（随机端口），
 // MSGBOX_DATA_DIR 指向独立临时目录；MSGBOX_CALL_WAIT_MS 缩短提交等待。
+// 末尾含 B1 接缝用例：CLI → 正式桥（zcode-bridge 插件）→ 假 ctx 端到端。
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawn } from 'node:child_process';
@@ -10,6 +11,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startHub, createClock } from './helpers/hub.js';
 import { startFakeBridge } from './helpers/fake-bridge.js';
+import { createBridge } from '../zcode-bridge/plugins/msgbox-bridge/extension.mjs';
+import { createFakeCtx } from '../zcode-bridge/test/helpers/fake-ctx.mjs';
 
 const BIN = fileURLToPath(new URL('../bin/msgbox.mjs', import.meta.url));
 
@@ -134,7 +137,7 @@ test('02.2 status / hosts 报告 hub 与桥在线情况，单行 JSON', async ()
   }
 });
 
-test('02.2 projects / list / read 经 /api/call 输出回执，含 taskId 与 operation', async () => {
+test('02.2 projects / list / read 经 /api/call 输出回执；查询类无宿主 operation（null）', async () => {
   const env = await startCliEnv({
     handlers: {
       projects: () => ({ ok: true, result: { projects: [{ id: 'p1', name: 'proj' }] } }),
@@ -148,8 +151,8 @@ test('02.2 projects / list / read 经 /api/call 输出回执，含 taskId 与 op
     const pjJson = parseSingleJson(pj);
     assert.equal(pjJson.status, 'done');
     assert.equal(pjJson.taskId.length > 0, true);
-    assert.equal(pjJson.operation.action, 'projects');
-    assert.deepEqual(pjJson.operation.input, { query: 'proj' });
+    // 查询类动作无宿主 operation 引用 → null（B1 复审裁定）。
+    assert.equal(pjJson.operation, null);
     assert.deepEqual(pjJson.result, { projects: [{ id: 'p1', name: 'proj' }] });
     assert.equal(env.bridge.received[0].action, 'projects');
 
@@ -157,28 +160,48 @@ test('02.2 projects / list / read 经 /api/call 输出回执，含 taskId 与 op
       { dataDir: env.dataDir });
     const lsJson = parseSingleJson(ls);
     assert.equal(lsJson.status, 'done');
-    assert.deepEqual(lsJson.operation.input, { project: 'p1', limit: 5 });
+    assert.equal(lsJson.operation, null);
+
+    // limit 与正式桥一致收紧为 1–200：201 本地拒绝、不执行宿主动作。
+    const badLimit = await runCli(['list', '--host', 'zcode', '--limit', '201'],
+      { dataDir: env.dataDir });
+    assert.equal(badLimit.code, 1);
+    assert.equal(parseSingleJson(badLimit).error.code, 'invalid-input');
 
     const rd = await runCli(['read', 'zcode:s1', '--messages', '--limit', '10'],
       { dataDir: env.dataDir });
     const rdJson = parseSingleJson(rd);
     assert.equal(rdJson.status, 'done');
-    assert.deepEqual(rdJson.operation.input, { session: 'zcode:s1', view: 'messages', limit: 10 });
+    assert.equal(rdJson.operation, null);
 
     // 不带 --messages 默认 summary 视图。
     const rd2 = await runCli(['read', 'zcode:s1'], { dataDir: env.dataDir });
     const rd2Json = parseSingleJson(rd2);
-    assert.deepEqual(rd2Json.operation.input, { session: 'zcode:s1', view: 'summary' });
+    assert.equal(rd2Json.status, 'done');
+    assert.equal(rd2Json.operation, null);
   } finally {
     await env.stop();
   }
 });
 
-test('02.2 create / send 输出同时含 taskId 与 operation；host 收到正文', async () => {
+test('02.2 create / send 输出同时含 taskId 与宿主 operation 引用；host 收到正文', async () => {
   const env = await startCliEnv({
     handlers: {
-      create: () => ({ ok: true, result: { creation: 'created', session: 'zcode:new1' } }),
-      send: () => ({ ok: true, result: { status: 'accepted', accepted: 'start_now' } }),
+      // B1（复审裁定）：成功回执带宿主可等待操作引用 result.operation。
+      create: () => ({
+        ok: true,
+        result: {
+          creation: 'created', session: 'zcode:new1',
+          operation: { sessionId: 'new1', commandId: 'cmd_create_1' },
+        },
+      }),
+      send: () => ({
+        ok: true,
+        result: {
+          status: 'accepted', accepted: 'start_now',
+          operation: { sessionId: 's1', commandId: 'cmd_send_1' },
+        },
+      }),
     },
   });
   try {
@@ -191,16 +214,18 @@ test('02.2 create / send 输出同时含 taskId 与 operation；host 收到正�
     assert.equal(crJson.ok, true);
     assert.equal(crJson.status, 'done');
     assert.ok(crJson.taskId);
-    assert.equal(crJson.operation.action, 'create');
-    assert.deepEqual(crJson.operation.input, { prompt: 'BUILD-PROMPT-MARKER', project: 'p1', model: 'm1' });
-    assert.deepEqual(crJson.result, { creation: 'created', session: 'zcode:new1' });
+    // 顶层 operation = 宿主引用原样（非 hub 派发对象）。
+    assert.deepEqual(crJson.operation, { sessionId: 'new1', commandId: 'cmd_create_1' });
+    assert.deepEqual(crJson.result, {
+      creation: 'created', session: 'zcode:new1',
+      operation: { sessionId: 'new1', commandId: 'cmd_create_1' },
+    });
 
     const sd = await runCli(['send', 'zcode:s1', '--prompt', 'SEND-PROMPT-MARKER'],
       { dataDir: env.dataDir });
     assert.equal(sd.code, 0);
     const sdJson = parseSingleJson(sd);
-    assert.equal(sdJson.operation.action, 'send');
-    assert.deepEqual(sdJson.operation.input, { session: 'zcode:s1', prompt: 'SEND-PROMPT-MARKER' });
+    assert.deepEqual(sdJson.operation, { sessionId: 's1', commandId: 'cmd_send_1' });
   } finally {
     await env.stop();
   }
@@ -216,7 +241,8 @@ test('02.2 宿主离线时 create 超时回 pending（exit 0），之后 task �
     assert.equal(json.ok, true);
     assert.equal(json.status, 'pending');
     assert.ok(json.taskId);
-    assert.equal(json.operation.action, 'create');
+    // pending：宿主回执未到，无 operation 引用。
+    assert.equal(json.operation, null);
 
     const tk = await runCli(['task', json.taskId], { dataDir: env.dataDir });
     assert.equal(tk.code, 0);
@@ -288,16 +314,24 @@ test('02.2 wait taskId 分支：只等 RPC 回执终态；timeout 报 wait-timeo
   }
 });
 
-test('02.2 wait operation 分支：完整 operation 原样传桥，--mode any 覆盖默认 all', async () => {
+test('02.2 wait operation 分支：宿主引用原样传桥；--host 指定宿主；--mode any 覆盖默认 all', async () => {
   let seenInput = null;
   const env = await startCliEnv({
     handlers: {
+      // B1（复审裁定）：send 成功回执带宿主可等待操作引用。
+      send: () => ({
+        ok: true,
+        result: {
+          status: 'accepted', accepted: 'start_now',
+          operation: { sessionId: 's1', commandId: 'cmd_op1' },
+        },
+      }),
       wait: (task) => {
         seenInput = task.input;
         return {
           ok: true,
           result: {
-            operations: task.input.operations.map((op) => ({ taskId: op.taskId, status: 'done' })),
+            operations: task.input.operations.map((op) => ({ ...op, status: 'done' })),
           },
         };
       },
@@ -306,9 +340,11 @@ test('02.2 wait operation 分支：完整 operation 原样传桥，--mode any �
   try {
     const cr = await runCli(['send', 'zcode:s1', '--prompt', 'OP1'], { dataDir: env.dataDir });
     const op = parseSingleJson(cr).operation;
+    assert.deepEqual(op, { sessionId: 's1', commandId: 'cmd_op1' });
 
+    // 宿主引用是对象形式（无可推导前缀），operation 分支需 --host。
     const w = await runCli(
-      ['wait', JSON.stringify(op), '--timeout', '2000'],
+      ['wait', JSON.stringify(op), '--host', 'zcode', '--timeout', '2000'],
       { dataDir: env.dataDir },
     );
     assert.equal(w.code, 0);
@@ -317,14 +353,53 @@ test('02.2 wait operation 分支：完整 operation 原样传桥，--mode any �
     // 原样传桥：operations[0] 与 create/send 输出的 operation 完全一致。
     assert.deepEqual(seenInput.operations, [op]);
     assert.equal(seenInput.mode, 'all'); // 默认 all
-    assert.equal(wJson.result.operations[0].taskId, op.taskId);
+    assert.equal(wJson.result.operations[0].commandId, op.commandId);
+    assert.equal(wJson.result.operations[0].sessionId, op.sessionId);
 
     const w2 = await runCli(
-      ['wait', JSON.stringify(op), '--timeout', '2000', '--mode', 'any'],
+      ['wait', JSON.stringify(op), '--host', 'zcode', '--timeout', '2000', '--mode', 'any'],
       { dataDir: env.dataDir },
     );
     assert.equal(w2.code, 0);
     assert.equal(seenInput.mode, 'any');
+
+    // 对象引用推不出宿主且缺 --host → 本地 invalid-input，不产生任务。
+    const noHost = await runCli(['wait', JSON.stringify(op), '--timeout', '2000'],
+      { dataDir: env.dataDir });
+    assert.equal(noHost.code, 1);
+    assert.equal(parseSingleJson(noHost).error.code, 'invalid-input');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('02.2 wait operation 分支：带 <host>: 前缀字符串会话自动推导宿主', async () => {
+  let seenInput = null;
+  const env = await startCliEnv({
+    handlers: {
+      send: () => ({
+        ok: true,
+        result: {
+          status: 'accepted', accepted: 'start_now',
+          operation: { sessionId: 'zcode:s1', commandId: 'cmd_op2' }, // 带前缀字符串
+        },
+      }),
+      wait: (task) => {
+        seenInput = task.input;
+        return { ok: true, result: { operations: [{ ...task.input.operations[0], status: 'done' }] } };
+      },
+    },
+  });
+  try {
+    const cr = await runCli(['send', 'zcode:s1', '--prompt', 'OP2'], { dataDir: env.dataDir });
+    const op = parseSingleJson(cr).operation;
+
+    // 不给 --host：从 sessionId 的 `zcode:` 前缀推导宿主。
+    const w = await runCli(['wait', JSON.stringify(op), '--timeout', '2000'],
+      { dataDir: env.dataDir });
+    assert.equal(w.code, 0);
+    assert.equal(parseSingleJson(w).status, 'done');
+    assert.deepEqual(seenInput.operations, [op]);
   } finally {
     await env.stop();
   }
@@ -532,7 +607,7 @@ test('02.3 多来源、缺来源、文件读取失败、空正文：JSON 报错�
   }
 });
 
-test('02.2 wait 混用 taskId 与 operation、未知 flag → invalid-input', async () => {
+test('02.2 wait 混用 taskId 与 operation、旧派发对象/无宿主可推 → invalid-input', async () => {
   const env = await startCliEnv();
   try {
     const mixed = await runCli(
@@ -542,10 +617,106 @@ test('02.2 wait 混用 taskId 与 operation、未知 flag → invalid-input', as
     assert.equal(mixed.code, 1);
     assert.equal(parseSingleJson(mixed).error.code, 'invalid-input');
 
+    // 旧 hub 派发对象（B1 前的 operation 形状）不再被 operation 分支接受：
+    // 既无可推导宿主，hub 侧校验也只接受宿主引用。
+    const legacy = await runCli(
+      ['wait', '{"taskId":"t1","action":"send","input":{}}'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(legacy.code, 1);
+    assert.equal(parseSingleJson(legacy).error.code, 'invalid-input');
+
     const badFlag = await runCli(['status', '--bogus'], { dataDir: env.dataDir });
     assert.equal(badFlag.code, 1);
     assert.equal(parseSingleJson(badFlag).error.code, 'invalid-input');
   } finally {
+    await env.stop();
+  }
+});
+
+// ---- B1 接缝：CLI → 正式桥（zcode-bridge 插件）→ 假 ctx ----------------------
+// 既有 CLI 测试用假桥、桥测试直接 submitTask，各绕对端（正是漏网原因）；
+// 本用例走完整链路：msgbox send/create 输出的顶层 operation（宿主引用）
+// 原样回放给 msgbox wait，正式桥还原为 ctx.sessions.waitSessions 入参。
+
+const SEAM_TIMINGS = {
+  pullWaitMs: 100,
+  heartbeatMs: 50,
+  backoffInitialMs: 20,
+  backoffMaxMs: 150,
+  helloTimeoutMs: 3000,
+  requestTimeoutMarginMs: 3000,
+};
+
+test('B1 接缝 CLI→正式桥→假ctx：send→wait 与 create→wait 端到端', async () => {
+  const env = await startCliEnv({ bridge: false }); // 不起假桥，改用正式桥
+  const fake = createFakeCtx();
+  const bridge = createBridge(fake, {
+    configPath: path.join(env.dataDir, 'hub.json'),
+    timings: SEAM_TIMINGS,
+  });
+  bridge.start();
+  try {
+    for (let i = 0; i < 100 && env.ctx.hub.getBridge('zcode-bridge')?.online !== true; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(env.ctx.hub.getBridge('zcode-bridge')?.online, true, 'real bridge online');
+
+    // send：顶层 operation = 宿主可等待操作引用（原样）。
+    const sd = await runCli(['send', 'zcode:sess_1', '--prompt', 'SEAM-SEND-PROMPT'],
+      { dataDir: env.dataDir });
+    assert.equal(sd.code, 0);
+    const sdJson = parseSingleJson(sd);
+    assert.equal(sdJson.status, 'done');
+    const op = sdJson.operation;
+    assert.equal(op.sessionId, 'sess_1');
+    assert.equal(op.commandId, 'cmd_send_1');
+
+    // wait：原样回放；正式桥还原为 waitSessions {sessionId, commandId}。
+    fake.setBehavior('waitSessions', (input) => ({
+      status: 'completed',
+      operations: input.operations.map((o) => ({ ...o, status: 'completed' })),
+    }));
+    const w = await runCli(
+      ['wait', JSON.stringify(op), '--host', 'zcode', '--timeout', '1500'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(w.code, 0, w.stdout);
+    const wJson = parseSingleJson(w);
+    assert.equal(wJson.status, 'done');
+    assert.deepEqual(wJson.result, {
+      status: 'completed',
+      operations: [{ sessionId: 'sess_1', commandId: 'cmd_send_1', status: 'completed' }],
+    });
+    const waitCall = fake.calls.filter((c) => c.method === 'waitSessions')[0];
+    assert.ok(waitCall, 'waitSessions called by real bridge');
+    assert.deepEqual(waitCall.input, {
+      operations: [{ sessionId: 'sess_1', commandId: 'cmd_send_1' }],
+      mode: 'all',
+      timeoutMs: 1500,
+    });
+
+    // create → wait 同链路（默认 mode=all）。
+    const cr = await runCli(['create', '--host', 'zcode', '--prompt', 'SEAM-CREATE-PROMPT'],
+      { dataDir: env.dataDir });
+    assert.equal(cr.code, 0);
+    const cop = parseSingleJson(cr).operation;
+    assert.equal(cop.sessionId, 'sess_created_1');
+    assert.equal(cop.commandId, 'cmd_create_1');
+
+    const w2 = await runCli(
+      ['wait', JSON.stringify(cop), '--host', 'zcode', '--timeout', '1500'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(w2.code, 0, w2.stdout);
+    assert.equal(parseSingleJson(w2).status, 'done');
+    const waitCall2 = fake.calls.filter((c) => c.method === 'waitSessions')[1];
+    assert.deepEqual(waitCall2.input.operations, [
+      { sessionId: 'sess_created_1', commandId: 'cmd_create_1' },
+    ]);
+    assert.equal(waitCall2.input.mode, 'all');
+  } finally {
+    await bridge.stop();
     await env.stop();
   }
 });

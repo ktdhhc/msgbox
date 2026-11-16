@@ -1,10 +1,14 @@
 // api.test.js — 客户端 /api/* 五端点与 watch/unwatch（票02 02.1，02.4 接口侧）。
 // 每个用例独立临时目录 + 真 hub + 假桥，全部随机端口；webhook 不参与本文件。
+// 末尾含 B1 接缝用例：API → 正式桥（zcode-bridge 插件）→ 假 ctx 端到端。
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import path from 'node:path';
 import { startHub, createClock } from './helpers/hub.js';
 import { startFakeBridge } from './helpers/fake-bridge.js';
 import { STATUS } from '../src/protocol.js';
+import { createBridge } from '../zcode-bridge/plugins/msgbox-bridge/extension.mjs';
+import { createFakeCtx } from '../zcode-bridge/test/helpers/fake-ctx.mjs';
 
 // 短等待配置：默认等 300ms、上限 1s；显式传 waitMs 的用例同样受上限约束。
 const SHORT_WAIT = { callWaitDefaultMs: 300, callWaitMaxMs: 1000 };
@@ -25,8 +29,21 @@ test('02.1 /api/call 走通 create→send→list→read，projects 也可路由'
   const bridge = startFakeBridge({
     hub: { port: ctx.port, token: ctx.token },
     handlers: {
-      create: () => ({ ok: true, result: { creation: 'created', session: 'zcode:s1' } }),
-      send: () => ({ ok: true, result: { status: 'accepted', accepted: 'start_now' } }),
+      // B1（复审裁定）：create/send 成功回执带宿主可等待操作引用 result.operation。
+      create: () => ({
+        ok: true,
+        result: {
+          creation: 'created', session: 'zcode:s1',
+          operation: { sessionId: 's1', commandId: 'cmd_create_1' },
+        },
+      }),
+      send: () => ({
+        ok: true,
+        result: {
+          status: 'accepted', accepted: 'start_now',
+          operation: { sessionId: 's1', commandId: 'cmd_send_1' },
+        },
+      }),
       list: () => ({ ok: true, result: { sessions: [{ id: 's1', title: 't', status: 'idle', project: null }] } }),
       read: () => ({ ok: true, result: { summary: 'hello', messages: [] } }),
       projects: () => ({ ok: true, result: { projects: [{ id: 'p1', name: 'proj' }] } }),
@@ -40,23 +57,25 @@ test('02.1 /api/call 走通 create→send→list→read，projects 也可路由'
     assert.equal(created.body.ok, true);
     assert.equal(created.body.status, 'done');
     assert.equal(typeof created.body.taskId, 'string');
-    // 创建/发送回执同时含 taskId 与 operation（主管裁定）。
-    assert.deepEqual(Object.keys(created.body.operation).sort(), ['action', 'input', 'requestId', 'taskId']);
-    assert.equal(created.body.operation.action, 'create');
-    assert.deepEqual(created.body.operation.input, { prompt: 'P1' });
-    assert.deepEqual(created.body.result, { creation: 'created', session: 'zcode:s1' });
+    // 顶层 operation = 宿主返回的可等待操作引用（result.operation 原样）。
+    assert.deepEqual(created.body.operation, { sessionId: 's1', commandId: 'cmd_create_1' });
+    assert.deepEqual(created.body.result, {
+      creation: 'created', session: 'zcode:s1',
+      operation: { sessionId: 's1', commandId: 'cmd_create_1' },
+    });
 
     const sent = await api(ctx, '/api/call', {
       body: { host: 'zcode', action: 'send', input: { session: 'zcode:s1', prompt: 'P2' }, waitMs: 2000 },
     });
     assert.equal(sent.body.status, 'done');
-    assert.equal(sent.body.operation.action, 'send');
-    assert.deepEqual(sent.body.operation.input, { session: 'zcode:s1', prompt: 'P2' });
+    assert.deepEqual(sent.body.operation, { sessionId: 's1', commandId: 'cmd_send_1' });
 
     const listed = await api(ctx, '/api/call', {
       body: { host: 'zcode', action: 'list', input: { limit: 5 }, waitMs: 2000 },
     });
     assert.equal(listed.body.status, 'done');
+    // 查询类动作无宿主 operation 引用 → null。
+    assert.equal(listed.body.operation, null);
     assert.deepEqual(listed.body.result, {
       sessions: [{ id: 's1', title: 't', status: 'idle', project: null }],
     });
@@ -65,12 +84,14 @@ test('02.1 /api/call 走通 create→send→list→read，projects 也可路由'
       body: { host: 'zcode', action: 'read', input: { session: 'zcode:s1' }, waitMs: 2000 },
     });
     assert.equal(read.body.status, 'done');
+    assert.equal(read.body.operation, null);
     assert.deepEqual(read.body.result, { summary: 'hello', messages: [] });
 
     const projects = await api(ctx, '/api/call', {
       body: { host: 'zcode', action: 'projects', input: {}, waitMs: 2000 },
     });
     assert.equal(projects.body.status, 'done');
+    assert.equal(projects.body.operation, null);
     assert.deepEqual(projects.body.result, { projects: [{ id: 'p1', name: 'proj' }] });
 
     // 假桥确实收到预期动作与正文。
@@ -95,7 +116,8 @@ test('02.1 无结果时等到上限返回 {status:"pending",taskId}；随后 /ap
     assert.equal(res.body.ok, true);
     assert.equal(res.body.status, 'pending');
     assert.equal(typeof res.body.taskId, 'string');
-    assert.equal(res.body.operation.action, 'send');
+    // pending：宿主回执未到，无 operation 引用。
+    assert.equal(res.body.operation, null);
 
     // 同一任务可查，不新建任务。
     const task = await api(ctx, `/api/task/${res.body.taskId}`, { method: 'GET' });
@@ -162,7 +184,12 @@ test('02.1 /api/call 参数错误、未知 action 均为受控错误契约', asy
       [{ host: 'zcode', action: 'send', input: { session: 'zcode:s1' } }, 'invalid-input'],
       [{ host: 'zcode', action: 'read', input: { session: 'zcode:s1', view: 'nope' } }, 'invalid-input'],
       [{ host: 'zcode', action: 'list', input: { limit: 0 } }, 'invalid-input'],
+      [{ host: 'zcode', action: 'list', input: { limit: 201 } }, 'invalid-input'], // 与桥一致 1–200
       [{ host: 'zcode', action: 'wait', input: { operations: [] } }, 'invalid-input'],
+      // B1：wait operation 分支只接受宿主可等待操作引用；
+      // hub 内部派发对象（旧形状）与缺 commandId 的结构均拒绝。
+      [{ host: 'zcode', action: 'wait', input: { operations: [{ taskId: 't1', action: 'send', input: {} }] } }, 'invalid-input'],
+      [{ host: 'zcode', action: 'wait', input: { operations: [{ sessionId: 's1' }] } }, 'invalid-input'],
     ];
     for (const [body, code] of cases) {
       const res = await api(ctx, '/api/call', { body });
@@ -330,6 +357,112 @@ test('02.1 /api/watch 与 /api/unwatch 增删关注列表', async () => {
     const bad = await api(ctx, '/api/watch', { body: { session: 'nope' } });
     assert.equal(bad.status, 400);
   } finally {
+    await ctx.stop();
+  }
+});
+
+// ---- B1 接缝：API → 正式桥 → 假 ctx（send→wait / create→wait 端到端）---------
+// 既有两侧测试各绕对端（API 用假桥、桥用 submitTask），本用例补上完整链路：
+// /api/call send/create 的顶层 operation（宿主引用）原样放回 /api/call wait，
+// 正式桥回放为 ctx.sessions.waitSessions 的 {sessionId, commandId}。
+
+const SEAM_TIMINGS = {
+  pullWaitMs: 100,
+  heartbeatMs: 50,
+  backoffInitialMs: 20,
+  backoffMaxMs: 150,
+  helloTimeoutMs: 3000,
+  requestTimeoutMarginMs: 3000,
+};
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function seamWaitFor(fn, label = 'condition', timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  let last;
+  for (;;) {
+    try {
+      last = fn();
+      if (last) return last;
+    } catch {
+      /* 条件未满足时允许探测函数抛错 */
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`seam waitFor timeout: ${label}`);
+    }
+    await sleepMs(10);
+  }
+}
+
+test('B1 接缝 API→正式桥→假ctx：send→wait 与 create→wait 端到端', async () => {
+  const ctx = await startHub({ ...SHORT_WAIT, clock: createClock(4_000_000) });
+  const fake = createFakeCtx();
+  const bridge = createBridge(fake, {
+    configPath: path.join(ctx.dir, 'hub.json'),
+    timings: SEAM_TIMINGS,
+  });
+  bridge.start();
+  try {
+    await seamWaitFor(() => ctx.hub.getBridge('zcode-bridge')?.online === true, 'bridge online');
+
+    // send：/api/call 顶层 operation = 宿主可等待操作引用（原样）。
+    const sent = await api(ctx, '/api/call', {
+      body: { host: 'zcode', action: 'send', input: { session: 'zcode:sess_1', prompt: 'SEAM-SEND' }, waitMs: 2000 },
+    });
+    assert.equal(sent.body.status, 'done');
+    const op = sent.body.operation;
+    assert.deepEqual(op, { session: { kind: 'app', sessionId: 'sess_1', workspacePath: 'C:\\msgbox-selftest' }, sessionId: 'sess_1', commandId: 'cmd_send_1' });
+
+    // wait：把宿主引用原样放回 input.operations，正式桥回放为 waitSessions。
+    fake.setBehavior('waitSessions', (input) => ({
+      status: 'completed',
+      operations: input.operations.map((o) => ({ ...o, status: 'completed' })),
+    }));
+    const waited = await api(ctx, '/api/call', {
+      body: {
+        host: 'zcode', action: 'wait',
+        input: { operations: [op], timeoutMs: 800, mode: 'all' },
+        waitMs: 1000,
+      },
+    });
+    assert.equal(waited.body.ok, true, JSON.stringify(waited.body));
+    assert.equal(waited.body.status, 'done');
+    assert.equal(waited.body.operation, null); // wait 自身无宿主引用
+    assert.deepEqual(waited.body.result, {
+      status: 'completed',
+      operations: [{ sessionId: 'sess_1', commandId: 'cmd_send_1', status: 'completed' }],
+    });
+    // 桥收到的是还原后的宿主引用（剥前缀/对象引用），非派发对象。
+    const waitCall = fake.calls.filter((c) => c.method === 'waitSessions')[0];
+    assert.ok(waitCall, 'waitSessions called by real bridge');
+    assert.deepEqual(waitCall.input, {
+      operations: [{ sessionId: 'sess_1', commandId: 'cmd_send_1' }],
+      mode: 'all',
+      timeoutMs: 800,
+    });
+
+    // create：同样从回执取 operation 再 wait。
+    const created = await api(ctx, '/api/call', {
+      body: { host: 'zcode', action: 'create', input: { prompt: 'SEAM-CREATE' }, waitMs: 2000 },
+    });
+    assert.equal(created.body.status, 'done');
+    const cop = created.body.operation;
+    assert.equal(cop.sessionId, 'sess_created_1');
+    assert.equal(cop.commandId, 'cmd_create_1');
+
+    const waited2 = await api(ctx, '/api/call', {
+      body: {
+        host: 'zcode', action: 'wait',
+        input: { operations: [cop], timeoutMs: 800 },
+        waitMs: 1000,
+      },
+    });
+    assert.equal(waited2.body.status, 'done');
+    const waitCall2 = fake.calls.filter((c) => c.method === 'waitSessions')[1];
+    assert.deepEqual(waitCall2.input.operations, [{ sessionId: 'sess_created_1', commandId: 'cmd_create_1' }]);
+    assert.equal(waitCall2.input.mode, 'all'); // 默认 mode=all
+  } finally {
+    await bridge.stop();
     await ctx.stop();
   }
 });
