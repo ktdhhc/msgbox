@@ -1,47 +1,551 @@
-// cli.test.js — 最小 serve 分发骨架（票01 不测真实 serve 阻塞路径）。
+// cli.test.js — 全命令单行 JSON 契约与 prompt 三种输入（票02 02.2/02.3）。
+// CLI 以子进程运行（node bin/msgbox.mjs），hub 用测试内真 hub（随机端口），
+// MSGBOX_DATA_DIR 指向独立临时目录；MSGBOX_CALL_WAIT_MS 缩短提交等待。
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { run, NOT_IMPLEMENTED } from '../src/cli.js';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { startHub, createClock } from './helpers/hub.js';
+import { startFakeBridge } from './helpers/fake-bridge.js';
 
-// 捕获 stdout 单行 JSON。
-function captureStdout(fn) {
-  const chunks = [];
-  const orig = process.stdout.write;
-  process.stdout.write = (chunk, ...rest) => {
-    chunks.push(chunk);
-    return true;
-  };
-  return Promise.resolve()
-    .then(fn)
-    .finally(() => {
-      process.stdout.write = orig;
-    })
-    .then((code) => ({ code, lines: chunks.join('').trim().split('\n') }));
+const BIN = fileURLToPath(new URL('../bin/msgbox.mjs', import.meta.url));
+
+const CLI_ENV_WAIT = '600';
+
+function tempDir(label) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `msgbox-cli-${label}-`));
 }
 
-test('无参数 / --help 输出合法 usage JSON', async () => {
-  for (const args of [[], ['--help']]) {
-    const { code, lines } = await captureStdout(() => run(args));
-    assert.equal(code, 0);
-    assert.equal(lines.length, 1);
-    const json = JSON.parse(lines[0]);
+/** 运行 CLI 子进程；返回 {code, stdoutLines, stdout, stderr}。 */
+function runCli(args, { dataDir, input = null, extraEnv = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [BIN, ...args], {
+      cwd: path.dirname(BIN),
+      env: {
+        ...(dataDir ? { MSGBOX_DATA_DIR: dataDir } : {}),
+        ...(input === null ? {} : {}),
+        MSGBOX_CALL_WAIT_MS: CLI_ENV_WAIT,
+        ...extraEnv,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const out = [];
+    const err = [];
+    child.stdout.on('data', (c) => out.push(c));
+    child.stderr.on('data', (c) => err.push(c));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      const stdout = Buffer.concat(out).toString('utf8');
+      const lines = stdout.length === 0 ? [] : stdout.trim().split('\n');
+      resolve({ code, stdout, stdoutLines: lines, stderr: Buffer.concat(err).toString('utf8') });
+    });
+    if (input !== null) child.stdin.end(input, 'utf8');
+    else child.stdin.end();
+  });
+}
+
+function parseSingleJson(r) {
+  assert.equal(r.stdoutLines.length, 1, `stdout 应为单行 JSON：${JSON.stringify(r.stdoutLines)}`);
+  return JSON.parse(r.stdoutLines[0]);
+}
+
+// 每个用例独立 hub + 假桥 + 数据目录；CLI 子进程经 hub.json 发现连接。
+// bridge:false 时不起假桥（离线宿主场景）。
+async function startCliEnv({ handlers = {}, sessions = null, bridge: withBridge = true } = {}) {
+  const dir = tempDir('hub');
+  const ctx = await startHub({
+    dataDir: dir,
+    callWaitDefaultMs: 300,
+    callWaitMaxMs: 2000,
+    clock: createClock(3_000_000),
+  });
+  let bridge = null;
+  if (withBridge) {
+    bridge = startFakeBridge({
+      hub: { port: ctx.port, token: ctx.token },
+      handlers,
+      ...(sessions ? { sessions } : {}),
+    });
+  }
+  const dataDir = ctx.dir;
+  const stop = async () => {
+    if (bridge) bridge.stop();
+    await ctx.stop();
+  };
+  return { ctx, bridge, dataDir, stop };
+}
+
+// ---- 02.2 输出契约与全命令 ---------------------------------------------------
+
+test('02.2 --help 输出单行合法 JSON（含全部命令提示）', async () => {
+  const r = await runCli(['--help']);
+  assert.equal(r.code, 0);
+  const json = parseSingleJson(r);
+  assert.equal(json.ok, true);
+  for (const cmd of ['serve', 'status', 'hosts', 'projects', 'list', 'read', 'create', 'send',
+    'wait', 'task', 'watch', 'unwatch', 'events', 'ask']) {
+    assert.ok(json.usage.includes(cmd), `usage 缺少 ${cmd}`);
+  }
+});
+
+test('02.2 未知命令输出错误 JSON 且非零退出码', async () => {
+  const r = await runCli(['bogus'], { dataDir: tempDir('empty') });
+  assert.equal(r.code, 1);
+  const json = parseSingleJson(r);
+  assert.equal(json.ok, false);
+  assert.equal(json.error.code, 'unknown-command');
+  assert.equal(typeof json.error.message, 'string');
+});
+
+test('02.2 hub 不可达（无 hub.json）→ hub-unreachable 非零退出', async () => {
+  const dir = tempDir('nohub');
+  const r = await runCli(['status'], { dataDir: dir });
+  assert.equal(r.code, 1);
+  const json = parseSingleJson(r);
+  assert.equal(json.ok, false);
+  assert.equal(json.error.code, 'hub-unreachable');
+});
+
+test('02.2 status / hosts 报告 hub 与桥在线情况，单行 JSON', async () => {
+  const env = await startCliEnv();
+  try {
+    await new Promise((r) => setTimeout(r, 80));
+    const st = await runCli(['status'], { dataDir: env.dataDir });
+    assert.equal(st.code, 0);
+    const stJson = parseSingleJson(st);
+    assert.equal(stJson.ok, true);
+    assert.equal(stJson.hub.port, env.ctx.port);
+    assert.equal(stJson.bridges.length, 1);
+    assert.equal(stJson.bridges[0].host, 'zcode');
+    assert.equal(stJson.bridges[0].online, true);
+
+    const hs = await runCli(['hosts'], { dataDir: env.dataDir });
+    assert.equal(hs.code, 0);
+    const hsJson = parseSingleJson(hs);
+    assert.equal(hsJson.ok, true);
+    assert.equal(hsJson.hosts[0].bridgeId, 'bridge-fake');
+    assert.deepEqual(hsJson.hosts[0].capabilities, ['sessions.read', 'sessions.write']);
+  } finally {
+    await env.stop();
+  }
+});
+
+test('02.2 projects / list / read 经 /api/call 输出回执，含 taskId 与 operation', async () => {
+  const env = await startCliEnv({
+    handlers: {
+      projects: () => ({ ok: true, result: { projects: [{ id: 'p1', name: 'proj' }] } }),
+      list: () => ({ ok: true, result: { sessions: [{ id: 's1', status: 'idle', project: null }] } }),
+      read: () => ({ ok: true, result: { summary: 'SUM-MARKER', messages: [{ role: 'user', text: 'hi' }] } }),
+    },
+  });
+  try {
+    const pj = await runCli(['projects', '--host', 'zcode', '--query', 'proj'], { dataDir: env.dataDir });
+    assert.equal(pj.code, 0);
+    const pjJson = parseSingleJson(pj);
+    assert.equal(pjJson.status, 'done');
+    assert.equal(pjJson.taskId.length > 0, true);
+    assert.equal(pjJson.operation.action, 'projects');
+    assert.deepEqual(pjJson.operation.input, { query: 'proj' });
+    assert.deepEqual(pjJson.result, { projects: [{ id: 'p1', name: 'proj' }] });
+    assert.equal(env.bridge.received[0].action, 'projects');
+
+    const ls = await runCli(['list', '--host', 'zcode', '--project', 'p1', '--limit', '5'],
+      { dataDir: env.dataDir });
+    const lsJson = parseSingleJson(ls);
+    assert.equal(lsJson.status, 'done');
+    assert.deepEqual(lsJson.operation.input, { project: 'p1', limit: 5 });
+
+    const rd = await runCli(['read', 'zcode:s1', '--messages', '--limit', '10'],
+      { dataDir: env.dataDir });
+    const rdJson = parseSingleJson(rd);
+    assert.equal(rdJson.status, 'done');
+    assert.deepEqual(rdJson.operation.input, { session: 'zcode:s1', view: 'messages', limit: 10 });
+
+    // 不带 --messages 默认 summary 视图。
+    const rd2 = await runCli(['read', 'zcode:s1'], { dataDir: env.dataDir });
+    const rd2Json = parseSingleJson(rd2);
+    assert.deepEqual(rd2Json.operation.input, { session: 'zcode:s1', view: 'summary' });
+  } finally {
+    await env.stop();
+  }
+});
+
+test('02.2 create / send 输出同时含 taskId 与 operation；host 收到正文', async () => {
+  const env = await startCliEnv({
+    handlers: {
+      create: () => ({ ok: true, result: { creation: 'created', session: 'zcode:new1' } }),
+      send: () => ({ ok: true, result: { status: 'accepted', accepted: 'start_now' } }),
+    },
+  });
+  try {
+    const cr = await runCli(
+      ['create', '--host', 'zcode', '--prompt', 'BUILD-PROMPT-MARKER', '--project', 'p1', '--model', 'm1'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(cr.code, 0);
+    const crJson = parseSingleJson(cr);
+    assert.equal(crJson.ok, true);
+    assert.equal(crJson.status, 'done');
+    assert.ok(crJson.taskId);
+    assert.equal(crJson.operation.action, 'create');
+    assert.deepEqual(crJson.operation.input, { prompt: 'BUILD-PROMPT-MARKER', project: 'p1', model: 'm1' });
+    assert.deepEqual(crJson.result, { creation: 'created', session: 'zcode:new1' });
+
+    const sd = await runCli(['send', 'zcode:s1', '--prompt', 'SEND-PROMPT-MARKER'],
+      { dataDir: env.dataDir });
+    assert.equal(sd.code, 0);
+    const sdJson = parseSingleJson(sd);
+    assert.equal(sdJson.operation.action, 'send');
+    assert.deepEqual(sdJson.operation.input, { session: 'zcode:s1', prompt: 'SEND-PROMPT-MARKER' });
+  } finally {
+    await env.stop();
+  }
+});
+
+test('02.2 宿主离线时 create 超时回 pending（exit 0），之后 task 可查', async () => {
+  const env = await startCliEnv({ bridge: false }); // 无桥在线
+  try {
+    const cr = await runCli(['create', '--host', 'zcode', '--prompt', 'x'],
+      { dataDir: env.dataDir });
+    assert.equal(cr.code, 0);
+    const json = parseSingleJson(cr);
     assert.equal(json.ok, true);
-    assert.match(json.usage, /serve/);
+    assert.equal(json.status, 'pending');
+    assert.ok(json.taskId);
+    assert.equal(json.operation.action, 'create');
+
+    const tk = await runCli(['task', json.taskId], { dataDir: env.dataDir });
+    assert.equal(tk.code, 0);
+    const tkJson = parseSingleJson(tk);
+    assert.equal(tkJson.ok, true);
+    assert.equal(tkJson.task.taskId, json.taskId); // 同一任务，未新建
+    assert.equal(tkJson.task.status, 'queued');
+  } finally {
+    await env.stop();
   }
 });
 
-test('未实现命令输出 not-implemented 且退出码非 0', async () => {
-  for (const cmd of NOT_IMPLEMENTED) {
-    const { code, lines } = await captureStdout(() => run([cmd]));
-    assert.equal(code, 1);
-    const json = JSON.parse(lines[0]);
-    assert.equal(json.ok, false);
-    assert.equal(json.error, 'not-implemented');
+test('02.2 task 未知 id → task-not-found 非零退出；缺参数 → invalid-input', async () => {
+  const env = await startCliEnv();
+  try {
+    const missing = await runCli(['task', '00000000-0000-0000-0000-000000000000'],
+      { dataDir: env.dataDir });
+    assert.equal(missing.code, 1);
+    assert.equal(parseSingleJson(missing).error.code, 'task-not-found');
+
+    const noArg = await runCli(['task'], { dataDir: env.dataDir });
+    assert.equal(noArg.code, 1);
+    assert.equal(parseSingleJson(noArg).error.code, 'invalid-input');
+  } finally {
+    await env.stop();
   }
 });
 
-test('未知命令输出 unknown-command 且退出码非 0', async () => {
-  const { code, lines } = await captureStdout(() => run(['bogus']));
-  assert.equal(code, 1);
-  assert.deepEqual(JSON.parse(lines[0]), { ok: false, error: 'unknown-command' });
+test('02.2 wait taskId 分支：只等 RPC 回执终态；timeout 报 wait-timeout', async () => {
+  const env = await startCliEnv({
+    handlers: {
+      // s1 延迟 400ms 回执，验证 wait 会等到 done；s2 永不回执。
+      send: (task) => {
+        if (task.input.session === 'zcode:s1') {
+          return new Promise((resolve) => {
+            setTimeout(() => resolve({ ok: true, result: { status: 'accepted' } }), 400);
+          });
+        }
+        return new Promise(() => {}); // 永不完成
+      },
+    },
+  });
+  try {
+    const cr = await runCli(['send', 'zcode:s1', '--prompt', 'W1'], { dataDir: env.dataDir });
+    const { taskId } = parseSingleJson(cr);
+
+    const waited = await runCli(['wait', taskId, '--timeout', '8000'], { dataDir: env.dataDir });
+    assert.equal(waited.code, 0);
+    const wJson = parseSingleJson(waited);
+    assert.equal(wJson.ok, true);
+    assert.equal(wJson.task.status, 'done');
+    assert.equal(wJson.task.taskId, taskId);
+
+    // 未完成（桥不回执）→ 到期 wait-timeout，非零退出。
+    const cr2 = await runCli(['send', 'zcode:s2', '--prompt', 'W2'], { dataDir: env.dataDir });
+    const pending = parseSingleJson(cr2);
+    const timedOut = await runCli(['wait', pending.taskId, '--timeout', '300'],
+      { dataDir: env.dataDir });
+    assert.equal(timedOut.code, 1);
+    assert.equal(parseSingleJson(timedOut).error.code, 'wait-timeout');
+
+    // 未知任务 → task-not-found。
+    const nf = await runCli(['wait', '00000000-0000-0000-0000-000000000000', '--timeout', '500'],
+      { dataDir: env.dataDir });
+    assert.equal(nf.code, 1);
+    assert.equal(parseSingleJson(nf).error.code, 'task-not-found');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('02.2 wait operation 分支：完整 operation 原样传桥，--mode any 覆盖默认 all', async () => {
+  let seenInput = null;
+  const env = await startCliEnv({
+    handlers: {
+      wait: (task) => {
+        seenInput = task.input;
+        return {
+          ok: true,
+          result: {
+            operations: task.input.operations.map((op) => ({ taskId: op.taskId, status: 'done' })),
+          },
+        };
+      },
+    },
+  });
+  try {
+    const cr = await runCli(['send', 'zcode:s1', '--prompt', 'OP1'], { dataDir: env.dataDir });
+    const op = parseSingleJson(cr).operation;
+
+    const w = await runCli(
+      ['wait', JSON.stringify(op), '--timeout', '2000'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(w.code, 0);
+    const wJson = parseSingleJson(w);
+    assert.equal(wJson.status, 'done');
+    // 原样传桥：operations[0] 与 create/send 输出的 operation 完全一致。
+    assert.deepEqual(seenInput.operations, [op]);
+    assert.equal(seenInput.mode, 'all'); // 默认 all
+    assert.equal(wJson.result.operations[0].taskId, op.taskId);
+
+    const w2 = await runCli(
+      ['wait', JSON.stringify(op), '--timeout', '2000', '--mode', 'any'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(w2.code, 0);
+    assert.equal(seenInput.mode, 'any');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('02.2 watch / unwatch / events / ask 输出契约正确', async () => {
+  const env = await startCliEnv();
+  try {
+    const w = await runCli(['watch', 'zcode:s1'], { dataDir: env.dataDir });
+    assert.equal(w.code, 0);
+    assert.deepEqual(parseSingleJson(w), { ok: true, session: 'zcode:s1', watched: true });
+    assert.equal(env.ctx.hub.store.isSessionWatched('zcode:s1'), true);
+
+    const uw = await runCli(['unwatch', 'zcode:s1'], { dataDir: env.dataDir });
+    assert.equal(uw.code, 0);
+    assert.deepEqual(parseSingleJson(uw), { ok: true, session: 'zcode:s1', watched: false });
+    assert.equal(env.ctx.hub.store.isSessionWatched('zcode:s1'), false);
+
+    const ask = await runCli(['ask', 'ASK-QUESTION-MARKER', '--session', 'zcode:s1'],
+      { dataDir: env.dataDir });
+    assert.equal(ask.code, 0);
+    const askJson = parseSingleJson(ask);
+    assert.equal(askJson.ok, true);
+    assert.ok(Number.isInteger(askJson.eventId));
+    const events = env.ctx.hub.listEvents();
+    assert.equal(events[events.length - 1].type, 'agent.ask');
+    assert.equal(events[events.length - 1].data.message, 'ASK-QUESTION-MARKER');
+
+    const ev = await runCli(['events', '--since', '0'], { dataDir: env.dataDir });
+    assert.equal(ev.code, 0);
+    const evJson = parseSingleJson(ev);
+    assert.equal(evJson.ok, true);
+    assert.equal(evJson.events.length >= 1, true);
+    assert.ok(evJson.lastId >= evJson.events[evJson.events.length - 1].id);
+
+    const badWatch = await runCli(['watch', 'no-colon'], { dataDir: env.dataDir });
+    assert.equal(badWatch.code, 1);
+    assert.equal(parseSingleJson(badWatch).error.code, 'invalid-input');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('02.2 serve 就绪输出一条 JSON；运行日志不混入 stdout；SIGINT 优雅退出', async () => {
+  const dir = tempDir('serve');
+  const child = spawn(process.execPath, [BIN, 'serve'], {
+    cwd: path.dirname(BIN),
+    env: { MSGBOX_DATA_DIR: dir },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const out = [];
+  child.stdout.on('data', (c) => out.push(c));
+  try {
+    // 等待就绪行。
+    let ready = null;
+    for (let i = 0; i < 100 && !ready; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      const text = Buffer.concat(out).toString('utf8').trim();
+      if (text.length > 0) ready = JSON.parse(text.split('\n')[0]);
+    }
+    assert.ok(ready, 'serve 未在 5s 内输出就绪 JSON');
+    assert.equal(ready.ok, true);
+    assert.equal(ready.state, 'listening');
+    const port = ready.port;
+
+    // 用运行中的 hub 做一次桥交互（运行日志只落文件，不进 stdout）。
+    const hubJson = JSON.parse(fs.readFileSync(path.join(dir, 'hub.json'), 'utf8'));
+    assert.equal(hubJson.port, port);
+    const bridge = startFakeBridge({ hub: { port, token: hubJson.token } });
+    await new Promise((r) => setTimeout(r, 300));
+    bridge.stop();
+
+    const textBefore = Buffer.concat(out).toString('utf8').trim();
+    assert.equal(textBefore.split('\n').length, 1, '运行日志混入了 stdout');
+
+    // 日志确实落在文件里（受控字段）。
+    const logsDir = path.join(dir, 'logs');
+    assert.ok(fs.existsSync(logsDir));
+
+    child.kill();
+    // Windows 上 child.kill 无法触发子进程的 SIGINT 处理器（真实控制台
+    // Ctrl+C 可以），且被杀进程 close 事件 code 为 null（带 signal）。
+    // 因此这里只断言进程已退出、stdout 仍只有就绪一行；优雅停止由
+    // SIGINT/SIGTERM 处理器实现覆盖，平台限制记入回报。
+    const closed = new Promise((resolve) => child.on('close', resolve));
+    const result = await Promise.race([
+      closed.then(() => 'closed'),
+      new Promise((r) => setTimeout(() => r('timeout'), 3000)),
+    ]);
+    assert.equal(result, 'closed', 'serve 子进程应被终止');
+    const finalLines = Buffer.concat(out).toString('utf8').trim().split('\n');
+    assert.equal(finalLines.length, 1, `serve stdout 仍应只有就绪一行：${JSON.stringify(finalLines)}`);
+  } finally {
+    child.kill('SIGKILL');
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch { /* 忽略 */ }
+  }
+});
+
+// ---- 02.3 prompt 三种输入 ------------------------------------------------------
+
+test('02.3 --prompt 提交中文、空格、引号，假桥收到预期正文', async () => {
+  const env = await startCliEnv({
+    handlers: { send: () => ({ ok: true, result: { status: 'accepted' } }) },
+  });
+  try {
+    const text = '中文正文 带 空格 "引号" 与单引号';
+    const r = await runCli(['send', 'zcode:s1', '--prompt', text], { dataDir: env.dataDir });
+    assert.equal(r.code, 0);
+    const delivered = env.bridge.received[env.bridge.received.length - 1];
+    assert.equal(delivered.action, 'send');
+    assert.equal(delivered.input.prompt, text);
+    assert.equal(delivered.input.session, 'zcode:s1');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('02.3 --prompt-file 按 UTF-8 读取（含中文、换行、引号）', async () => {
+  const env = await startCliEnv({
+    handlers: { create: () => ({ ok: true, result: { creation: 'created', session: 'zcode:n' } }) },
+  });
+  try {
+    const file = path.join(env.dataDir, 'prompt.txt');
+    const content = '第一行 中文\n第二行 "引号" 与 \\ 反斜杠\n';
+    fs.writeFileSync(file, content, 'utf8');
+    const r = await runCli(['create', '--host', 'zcode', '--prompt-file', file],
+      { dataDir: env.dataDir });
+    assert.equal(r.code, 0);
+    const delivered = env.bridge.received[env.bridge.received.length - 1];
+    assert.equal(delivered.input.prompt, content);
+  } finally {
+    await env.stop();
+  }
+});
+
+test('02.3 --prompt - 从 stdin 读取完整正文', async () => {
+  const env = await startCliEnv({
+    handlers: { send: () => ({ ok: true, result: { status: 'accepted' } }) },
+  });
+  try {
+    const content = 'STDIN 正文 第一行\n第二行 "quotes" 中文\n';
+    const r = await runCli(['send', 'zcode:s1', '--prompt', '-'], { dataDir: env.dataDir, input: content });
+    assert.equal(r.code, 0);
+    const delivered = env.bridge.received[env.bridge.received.length - 1];
+    assert.equal(delivered.input.prompt, content);
+  } finally {
+    await env.stop();
+  }
+});
+
+test('02.3 多来源、缺来源、文件读取失败、空正文：JSON 报错且非零退出，不执行宿主动作', async () => {
+  const env = await startCliEnv({
+    handlers: {
+      create: () => ({ ok: true, result: { creation: 'created', session: 'zcode:x' } }),
+      send: () => ({ ok: true, result: { status: 'accepted' } }),
+    },
+  });
+  try {
+    const file = path.join(env.dataDir, 'p.txt');
+    fs.writeFileSync(file, 'content', 'utf8');
+
+    // 多来源。
+    const multi = await runCli(
+      ['create', '--host', 'zcode', '--prompt', 'a', '--prompt-file', file],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(multi.code, 1);
+    assert.equal(parseSingleJson(multi).error.code, 'invalid-input');
+
+    // 缺来源。
+    const missing = await runCli(['create', '--host', 'zcode'], { dataDir: env.dataDir });
+    assert.equal(missing.code, 1);
+    assert.equal(parseSingleJson(missing).error.code, 'invalid-input');
+
+    const missingSend = await runCli(['send', 'zcode:s1'], { dataDir: env.dataDir });
+    assert.equal(missingSend.code, 1);
+    assert.equal(parseSingleJson(missingSend).error.code, 'invalid-input');
+
+    // 文件读取失败。
+    const unreadable = await runCli(
+      ['create', '--host', 'zcode', '--prompt-file', path.join(env.dataDir, 'no-such-file.txt')],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(unreadable.code, 1);
+    assert.equal(parseSingleJson(unreadable).error.code, 'prompt-file-unreadable');
+
+    // 空正文（--prompt ""）。
+    const empty = await runCli(['send', 'zcode:s1', '--prompt', ''], { dataDir: env.dataDir });
+    assert.equal(empty.code, 1);
+    assert.equal(parseSingleJson(empty).error.code, 'invalid-input');
+
+    // 空 stdin。
+    const emptyStdin = await runCli(['send', 'zcode:s1', '--prompt', '-'],
+      { dataDir: env.dataDir, input: '' });
+    assert.equal(emptyStdin.code, 1);
+    assert.equal(parseSingleJson(emptyStdin).error.code, 'invalid-input');
+
+    // 全程假桥未收到任何动作。
+    assert.equal(env.bridge.received.length, 0);
+  } finally {
+    await env.stop();
+  }
+});
+
+test('02.2 wait 混用 taskId 与 operation、未知 flag → invalid-input', async () => {
+  const env = await startCliEnv();
+  try {
+    const mixed = await runCli(
+      ['wait', '00000000-0000-0000-0000-000000000000', '{"taskId":"t1","action":"send","input":{}}'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(mixed.code, 1);
+    assert.equal(parseSingleJson(mixed).error.code, 'invalid-input');
+
+    const badFlag = await runCli(['status', '--bogus'], { dataDir: env.dataDir });
+    assert.equal(badFlag.code, 1);
+    assert.equal(parseSingleJson(badFlag).error.code, 'invalid-input');
+  } finally {
+    await env.stop();
+  }
 });

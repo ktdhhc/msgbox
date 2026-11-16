@@ -69,7 +69,9 @@ function makePost(getCtx) {
  *  - ctx.stop() 关闭「当前」hub（重启后指向新实例）并清理目录
  */
 export async function startHub(overrides = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msgbox-hub-'));
+  // 支持外部指定数据目录（CLI 子进程测试经 hub.json 发现连接）；
+  // 未指定时自建独立临时目录，ctx.stop() 一并清理。
+  const dir = overrides.dataDir || fs.mkdtempSync(path.join(os.tmpdir(), 'msgbox-hub-'));
   const clock = overrides.clock || createClock(overrides.clockStart);
 
   const config = {

@@ -39,6 +39,11 @@ const FLAG_WITH_VALUE = new Set([
   'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session',
 ]);
 
+const COMMANDS = Object.freeze([
+  'status', 'hosts', 'projects', 'list', 'read', 'create', 'send',
+  'wait', 'task', 'watch', 'unwatch', 'events', 'ask',
+]);
+
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
 }
@@ -298,6 +303,11 @@ async function cmdCall(conn, flags, positional, action) {
   if (action === 'read' || action === 'send') {
     if (positional.length !== 1) return emitError(ERRORS.INVALID_INPUT);
     input.session = positional[0];
+    // <session> 为 <host>:<sessionId>；未显式给 --host 时从会话引用派生。
+    if (host === undefined) {
+      const i = positional[0].indexOf(':');
+      if (i > 0) host = positional[0].slice(0, i);
+    }
   }
   if (action === 'create' || action === 'send') {
     const p = await resolvePrompt(flags);
@@ -317,7 +327,7 @@ async function cmdCall(conn, flags, positional, action) {
     }
   }
   if (action === 'read') {
-    if (flags.messages) input.view = 'messages';
+    input.view = flags.messages ? 'messages' : 'summary';
     if (flags.limit !== undefined) {
       if (!/^\d+$/.test(flags.limit)) return emitError(ERRORS.INVALID_INPUT);
       input.limit = Number(flags.limit);
@@ -462,6 +472,9 @@ export async function run(args = []) {
       positional.push(a);
     }
   }
+
+  // 命令名先于 hub 连接校验：用法错误不依赖 hub 在线。
+  if (!COMMANDS.includes(command)) return emitError(CLIENT_ERRORS.UNKNOWN_COMMAND);
 
   const conn = loadHubConnection();
   if (!conn) return emitError(CLIENT_ERRORS.HUB_UNREACHABLE);

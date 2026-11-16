@@ -50,6 +50,7 @@ const LOG_FIELDS = new Set([
   'durationMs',
   'eventType',
   'eventCount',
+  'sessionRef',
   'code',
   'attempt',
 ]);
@@ -470,7 +471,8 @@ export function createHub(options = {}) {
         now: config.now(),
       });
       let count = 0;
-      const acceptedTypes = [];
+      let firstType;
+      let firstSessionRef;
       for (const ev of body.events) {
         // B5：type 必须命中常量表；未知类型跳过，绝不原样记录或入库。
         if (!ev || !isValidEventType(ev.type)) continue;
@@ -483,7 +485,10 @@ export function createHub(options = {}) {
           at,
           data: ev.data && typeof ev.data === 'object' ? ev.data : null,
         });
-        acceptedTypes.push(ev.type);
+        if (firstType === undefined) {
+          firstType = ev.type;
+          firstSessionRef = sessionRef ?? undefined;
+        }
         count += 1;
         // 票02：叫醒决策不阻塞桥响应；onEvent 内部自捕获异常。
         if (webhook) {
@@ -496,8 +501,9 @@ export function createHub(options = {}) {
         action: 'event',
         bridgeId,
         eventCount: count,
-        // 仅记录常量表内的受控类型，不含宿主自由文本。
-        eventType: acceptedTypes.length > 0 ? acceptedTypes[0] : undefined,
+        // 仅记录常量表内的受控类型与受控格式的会话引用，不含宿主自由文本。
+        eventType: firstType,
+        sessionRef: firstSessionRef,
       });
       return sendJson(res, 200, okBody({ accepted: count }));
     }
