@@ -1,0 +1,873 @@
+// bridge.test.js — 正式桥全流程（票据 03.1～03.4、03.6 部分、03.7）。
+// 假 ctx（桩）＋ 真 hub（port 0 + 独立临时 MSGBOX_DATA_DIR）：读 hub.json →
+// hello → 长轮询 pull → 领取 → 六动作转换 → result 回报；hub 重启重连。
+// 桥自身不监听任何端口；测试不触碰真实 %LOCALAPPDATA%\msgbox。
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { startHub, restartHub } from '../../test/helpers/hub.js';
+import { createFakeCtx } from './helpers/fake-ctx.mjs';
+import { createBridge } from '../plugins/msgbox-bridge/extension.mjs';
+
+const PLUGIN_DIR = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'plugins',
+  'msgbox-bridge',
+);
+
+// 测试用短节奏：长轮询 120ms、执行期心跳 60ms、退避 20ms 起步上限 150ms。
+const TEST_TIMINGS = {
+  pullWaitMs: 120,
+  heartbeatMs: 60,
+  backoffInitialMs: 20,
+  backoffMaxMs: 150,
+  helloTimeoutMs: 3000,
+  requestTimeoutMarginMs: 3000,
+};
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(fn, label = 'condition', timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  let last;
+  for (;;) {
+    try {
+      last = fn();
+      if (last) return last;
+    } catch {
+      /* 断言条件尚未满足时允许探测函数抛错 */
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`waitFor timeout: ${label} (last=${JSON.stringify(last) ?? 'undefined'})`);
+    }
+    await sleep(10);
+  }
+}
+
+const logMsgs = (fake) => fake.logs.map((l) => l.msg);
+const countLog = (fake, exact) => logMsgs(fake).filter((m) => m === exact).length;
+
+/** 标准起法：真 hub（写 hub.json 到自己的 dataDir）＋ 假 ctx 桥读同一 hub.json 文件。 */
+async function setup(hubOverrides = {}, timings = TEST_TIMINGS) {
+  const hub = await startHub(hubOverrides);
+  const fake = createFakeCtx();
+  const bridge = createBridge(fake, { configPath: path.join(hub.dir, 'hub.json'), timings });
+  // 票1 助手时钟默认静止；以 1:1 步进近似真实时间流逝，
+  // 使领取超时/冷启动延迟/在线超时按真实节奏推进。
+  const ticker = setInterval(() => hub.clock.advance(25), 25);
+  if (typeof ticker.unref === 'function') ticker.unref();
+  bridge.start();
+  return {
+    hub,
+    fake,
+    bridge,
+    async teardown() {
+      await bridge.stop();
+      clearInterval(ticker);
+      await hub.stop();
+    },
+    async waitOnline() {
+      await waitFor(() => hub.hub.getBridge('zcode-bridge')?.online === true, 'bridge online');
+    },
+  };
+}
+
+function rowOf(sessionId, status, extra = {}) {
+  return {
+    session: { kind: 'app', sessionId, workspacePath: 'C:\\w' },
+    title: `SELFTEST ${sessionId}`,
+    status,
+    sourceAvailability: 'online',
+    ...extra,
+  };
+}
+
+// ---- 03.1 清单 ----------------------------------------------------------------
+
+test('03.1 清单与本地市场：name/version/grants/protocols/engines/activationEvents 准确，无 fullAccess', () => {
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8'),
+  );
+  assert.equal(manifest.name, 'msgbox-bridge');
+  assert.equal(manifest.version, '0.2.0');
+  assert.equal(manifest.extension.main, 'extension.mjs');
+  assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write']);
+  assert.deepEqual(manifest.extension.protocols, { sessions: 1 });
+  assert.equal(manifest.extension.engines.zcode, '^1.4.0');
+  assert.deepEqual(manifest.extension.activationEvents, ['onAvailable']);
+  assert.ok(fs.existsSync(path.join(PLUGIN_DIR, 'extension.mjs')));
+  const raw = fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8');
+  assert.ok(!raw.includes('sessions.fullAccess'));
+
+  const market = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, '..', '..', 'marketplace.json'), 'utf8'));
+  assert.equal(market.name, 'msgbox-local');
+  const entry = market.plugins.find((p) => p.name === 'msgbox-bridge');
+  assert.ok(entry, 'marketplace lists msgbox-bridge');
+  assert.equal(entry.version, '0.2.0');
+  assert.equal(entry.source, './plugins/msgbox-bridge');
+});
+
+// ---- 03.2 连接生命周期 ----------------------------------------------------------
+
+test('03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→result；心跳/在线可见', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    const bridgeRow = env.hub.hub.getBridge('zcode-bridge');
+    assert.equal(bridgeRow.online, true);
+    assert.equal(bridgeRow.host, 'zcode');
+    assert.equal(bridgeRow.version, '0.2.0');
+    assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write']);
+
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_1', prompt: 'hello there' },
+      sessionRef: 'zcode:sess_1',
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'send task done');
+    const done = env.hub.hub.getTask(task.taskId);
+    assert.equal(done.ok, true);
+    assert.equal(done.result.status, 'accepted');
+    assert.equal(done.result.delivery, 'start_now');
+    assert.equal(done.result.session, 'zcode:sess_1');
+    assert.equal(done.result.requestId, task.requestId);
+    assert.equal(done.sessionRef, 'zcode:sess_1');
+    assert.equal(done.awaitingIdle, true);
+
+    assert.equal(env.fake.calls.length, 1);
+    assert.equal(env.fake.calls[0].method, 'sendToSession');
+    assert.deepEqual(env.fake.calls[0].input, {
+      sessionId: 'sess_1',
+      prompt: 'hello there',
+      requestId: task.requestId,
+    });
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.2 hub 不存在：activate 立即返回不阻塞，后台退避重读配置；hub 出现后连上；start 不重复启动循环', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msgbox-bridge-cfg-'));
+  const fake = createFakeCtx();
+  const bridge = createBridge(fake, { configPath: path.join(dir, 'hub.json'), timings: TEST_TIMINGS });
+  try {
+    const t0 = Date.now();
+    bridge.start();
+    bridge.start(); // 重复 start 必须是 no-op
+    assert.ok(Date.now() - t0 < 200, 'start() does not block waiting for hub');
+
+    await sleep(120);
+    assert.equal(fake.calls.length, 0);
+    assert.ok(logMsgs(fake).some((m) => m.startsWith('hub-config code=')), 'config error logged');
+
+    // hub 随后出现（同一目录 → hub.json 出现），桥在退避后连上。
+    const hub = await startHub({ config: { dataDir: dir } });
+    try {
+      await waitFor(() => hub.hub.getBridge('zcode-bridge')?.online === true, 'late hub connect');
+      await sleep(100);
+      assert.equal(countLog(fake, 'hub-hello'), 1, 'exactly one polling loop / one hello');
+      assert.equal(fake.calls.length, 0);
+    } finally {
+      await bridge.stop();
+      await hub.stop();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+// ---- 03.3 六动作入参/结果转换 ----------------------------------------------------
+
+test('03.3 list→listSessions：--project 裸 id 经 listProjects 唯一匹配后透传原引用', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    env.fake.setBehavior('listProjects', () => ({
+      projects: [{ project: { kind: 'app', projectId: 'p1', sourceServerId: 'srv1' }, title: 'P One' }],
+      searchScope: { scopes: [], unavailableSources: [] },
+    }));
+    const listResult = {
+      sessions: [rowOf('sess_a', 'idle', { updatedAt: '2026-11-17T00:00:00.000Z' })],
+      searchScope: { scopes: [], unavailableSources: [] },
+    };
+    env.fake.setBehavior('listSessions', () => listResult);
+
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'list',
+      input: { query: 'selftest', project: 'p1', limit: 5 },
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'list done');
+    const listCall = env.fake.calls.filter((c) => c.method === 'listSessions')[0];
+    assert.ok(listCall, 'listSessions called');
+    assert.deepEqual(listCall.input, {
+      query: 'selftest',
+      project: { kind: 'app', projectId: 'p1', sourceServerId: 'srv1' },
+      limit: 5,
+    });
+    assert.deepEqual(env.hub.hub.getTask(task.taskId).result, listResult);
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.3 list 不传 project 用宿主默认；project 未找到/不唯一受控报错', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+
+    const t1 = env.hub.hub.submitTask({ host: 'zcode', action: 'list', input: { query: 'x' } });
+    await waitFor(() => env.hub.hub.getTask(t1.taskId).status === 'done', 'list no-project');
+    assert.deepEqual(env.fake.calls.at(-1).input, { query: 'x' });
+
+    env.fake.setBehavior('listProjects', () => ({
+      projects: [],
+      searchScope: { scopes: [], unavailableSources: [] },
+    }));
+    const t2 = env.hub.hub.submitTask({ host: 'zcode', action: 'list', input: { project: 'nope' } });
+    await waitFor(() => env.hub.hub.getTask(t2.taskId).status === 'failed', 'project-not-found');
+    assert.ok(logMsgs(env.fake).includes('list failed code=project-not-found'));
+
+    env.fake.setBehavior('listProjects', () => ({
+      projects: [
+        { project: { kind: 'app', projectId: 'dup', sourceServerId: 'a' }, title: 'A' },
+        { project: { kind: 'app', projectId: 'dup', sourceServerId: 'b' }, title: 'B' },
+      ],
+      searchScope: { scopes: [], unavailableSources: [] },
+    }));
+    const t3 = env.hub.hub.submitTask({ host: 'zcode', action: 'list', input: { project: 'dup' } });
+    await waitFor(() => env.hub.hub.getTask(t3.taskId).status === 'failed', 'project-ambiguous');
+    assert.ok(logMsgs(env.fake).includes('list failed code=project-ambiguous'));
+    assert.equal(env.fake.calls.filter((c) => c.method === 'listSessions').length, 1);
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.3 projects→listProjects 透传 query 与结果', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    const projectsResult = {
+      projects: [{ project: { kind: 'app', projectId: 'p9' }, title: 'Nine' }],
+      searchScope: { scopes: [], unavailableSources: [] },
+    };
+    env.fake.setBehavior('listProjects', () => projectsResult);
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'projects',
+      input: { query: 'nine' },
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'projects done');
+    assert.deepEqual(env.fake.calls[0].input, { query: 'nine' });
+    assert.deepEqual(env.hub.hub.getTask(task.taskId).result, projectsResult);
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.3 read→readSession：剥 zcode: 前缀；旧式无前缀 sessionId 不改写；view/limit 透传', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    const messagesResult = {
+      view: 'messages',
+      session: { kind: 'app', sessionId: 'sess_9', workspacePath: 'C:\\w' },
+      messages: [{ id: 'm1', role: 'user', text: 'hi' }],
+    };
+    env.fake.setBehavior('readSession', (input) =>
+      input.view === 'messages' ? messagesResult : { view: 'summary', summary: rowOf(input.sessionId, 'idle') },
+    );
+
+    const t1 = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'read',
+      input: { session: 'zcode:sess_9', view: 'messages', limit: 3 },
+    });
+    await waitFor(() => env.hub.hub.getTask(t1.taskId).status === 'done', 'read messages');
+    assert.deepEqual(env.fake.calls.at(-1).input, { sessionId: 'sess_9', view: 'messages', limit: 3 });
+    assert.deepEqual(env.hub.hub.getTask(t1.taskId).result, messagesResult);
+
+    const t2 = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'read',
+      input: { session: 'session_legacy001', view: 'summary' },
+    });
+    await waitFor(() => env.hub.hub.getTask(t2.taskId).status === 'done', 'read legacy');
+    assert.deepEqual(env.fake.calls.at(-1).input, { sessionId: 'session_legacy001', view: 'summary' });
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.3 create→createSession：写动作显式用 hub requestId；project 解析；回执补 zcode: 前缀', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    env.fake.setBehavior('listProjects', () => ({
+      projects: [{ project: { kind: 'app', projectId: 'p1', sourceServerId: 'srv1' }, title: 'P One' }],
+      searchScope: { scopes: [], unavailableSources: [] },
+    }));
+
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'create',
+      input: { prompt: 'make a thing', project: 'p1', model: 'glm-x' },
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'create done');
+    const createCall = env.fake.calls.filter((c) => c.method === 'createSession')[0];
+    assert.ok(createCall, 'createSession called');
+    assert.deepEqual(createCall.input, {
+      prompt: 'make a thing',
+      requestId: task.requestId,
+      project: { kind: 'app', projectId: 'p1', sourceServerId: 'srv1' },
+      model: 'glm-x',
+    });
+    const done = env.hub.hub.getTask(task.taskId);
+    assert.equal(done.ok, true);
+    assert.equal(done.result.creation, 'created');
+    assert.equal(done.result.firstInput, 'accepted');
+    assert.equal(done.result.delivery, 'start_now');
+    assert.equal(done.result.session, 'zcode:sess_created_1');
+    assert.equal(done.sessionRef, 'zcode:sess_created_1');
+    assert.equal(done.awaitingIdle, true);
+
+    // 不传 project/model：入参仅 prompt + requestId（宿主默认项目）。
+    const t2 = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'create',
+      input: { prompt: 'plain' },
+    });
+    await waitFor(() => env.hub.hub.getTask(t2.taskId).status === 'done', 'create default');
+    assert.deepEqual(env.fake.calls.at(-1).input, { prompt: 'plain', requestId: t2.requestId });
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.3 wait→waitSessions：operation 完整 JSON 回放并还原宿主引用；timeoutMs 钳制 ≤60s；mode 默认 all', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    const waitResult = {
+      status: 'completed',
+      operations: [
+        {
+          operation: {
+            session: { kind: 'app', sessionId: 'sess_w', workspacePath: 'C:\\w' },
+            sessionId: 'sess_w',
+            commandId: 'c1',
+          },
+          epoch: 'e1',
+          revision: 3,
+          status: 'completed',
+        },
+      ],
+    };
+    env.fake.setBehavior('waitSessions', () => waitResult);
+
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'wait',
+      input: {
+        operations: [
+          // 完整 operation JSON（create/send 回执原样）＋ 仅有 sessionId 的形态。
+          { session: { kind: 'app', sessionId: 'sess_w', workspacePath: 'C:\\w' }, sessionId: 'sess_w', commandId: 'c1' },
+          { sessionId: 'zcode:sess_w2', commandId: 'c2' },
+        ],
+        timeoutMs: 120000,
+        mode: 'any',
+      },
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'wait done');
+    assert.deepEqual(env.fake.calls[0].input, {
+      operations: [
+        { sessionId: 'sess_w', commandId: 'c1' },
+        { sessionId: 'sess_w2', commandId: 'c2' },
+      ],
+      mode: 'any',
+      timeoutMs: 60000,
+    });
+    assert.deepEqual(env.hub.hub.getTask(task.taskId).result, waitResult);
+
+    // 默认：mode=all、timeoutMs=60000；wait 动作不带 requestId。
+    const t2 = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'wait',
+      input: { operations: [{ sessionId: 'sess_w', commandId: 'c1' }] },
+    });
+    await waitFor(() => env.hub.hub.getTask(t2.taskId).status === 'done', 'wait defaults');
+    assert.deepEqual(env.fake.calls.at(-1).input, {
+      operations: [{ sessionId: 'sess_w', commandId: 'c1' }],
+      mode: 'all',
+      timeoutMs: 60000,
+    });
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.3 wait 超长等待真实透传：timeoutMs 在桥上限内不被截断', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    const t = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'wait',
+      input: { operations: [{ sessionId: 'sess_w', commandId: 'c1' }], timeoutMs: 45000 },
+    });
+    await waitFor(() => env.hub.hub.getTask(t.taskId).status === 'done', 'wait 45s cap');
+    assert.equal(env.fake.calls[0].input.timeoutMs, 45000);
+  } finally {
+    await env.teardown();
+  }
+});
+
+// ---- 03.4 回执矩阵：如实回报，不粉饰、不自造 ID 重试 -----------------------------
+
+test('03.4 send accepted/queued 如实回传', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    env.fake.setBehavior('sendToSession', (input) => ({
+      requestId: input.requestId,
+      session: { kind: 'app', sessionId: input.sessionId, workspacePath: 'C:\\w' },
+      admission: 'accepted',
+      delivery: 'queued',
+    }));
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_q', prompt: 'q' },
+      sessionRef: 'zcode:sess_q',
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'queued done');
+    const done = env.hub.hub.getTask(task.taskId);
+    assert.equal(done.result.status, 'accepted');
+    assert.equal(done.result.delivery, 'queued');
+    assert.equal(done.awaitingIdle, true);
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.4 send 明确 rejected（注入具体冷启动码）→ hub 以新 requestId 重试，桥两次都用 hub 值', async () => {
+  const env = await setup({ config: { coldStartReasons: ['cold-boot'] } });
+  try {
+    await env.waitOnline();
+    let n = 0;
+    env.fake.setBehavior('sendToSession', (input) => {
+      n += 1;
+      if (n === 1) {
+        return {
+          requestId: input.requestId,
+          session: { kind: 'app', sessionId: input.sessionId, workspacePath: 'C:\\w' },
+          admission: 'rejected',
+          delivery: 'none',
+          reason: 'cold-boot',
+        };
+      }
+      return {
+        requestId: input.requestId,
+        session: { kind: 'app', sessionId: input.sessionId, workspacePath: 'C:\\w' },
+        admission: 'accepted',
+        delivery: 'start_now',
+      };
+    });
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_c', prompt: 'c' },
+      sessionRef: 'zcode:sess_c',
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'cold retry done');
+    assert.equal(env.fake.calls.length, 2);
+    const r1 = env.fake.calls[0].input.requestId;
+    const r2 = env.fake.calls[1].input.requestId;
+    assert.notEqual(r1, r2, 'hub retried with a new requestId');
+    assert.equal(env.fake.calls[1].input.requestId, env.hub.hub.getTask(task.taskId).requestId);
+    const done = env.hub.hub.getTask(task.taskId);
+    assert.equal(done.ok, true);
+    assert.equal(done.retries, 1);
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.4 send rejected 重试耗尽：reason 原样带回 hub，桥不自造 ID、不额外重试', async () => {
+  // 默认原因表通配 *（主管裁定 4 的产品默认；具体码表已在上一用例注入验证）。
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    env.fake.setBehavior('sendToSession', (input) => ({
+      requestId: input.requestId,
+      session: { kind: 'app', sessionId: input.sessionId, workspacePath: 'C:\\w' },
+      admission: 'rejected',
+      delivery: 'none',
+      reason: 'cold-boot-REASON-SENTINEL',
+    }));
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_x', prompt: 'x' },
+      sessionRef: 'zcode:sess_x',
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'failed', 'exhausted');
+    const failed = env.hub.hub.getTask(task.taskId);
+    assert.equal(failed.errorCode, 'retry-exhausted');
+    assert.equal(failed.result.reason, 'cold-boot-REASON-SENTINEL');
+    // 初始 + 最多 3 次重试 = 4 次派发，桥恰好执行 4 次，每次都用 hub 的 requestId。
+    assert.equal(env.fake.calls.length, 4);
+    const ids = env.fake.calls.map((c) => c.input.requestId);
+    assert.equal(new Set(ids).size, 4, 'each attempt used the hub-provided requestId');
+    assert.ok(ids.every((id) => typeof id === 'string' && id.length > 0));
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.4 send unknown → hub 以原 requestId 重派（对账），桥重派后仍用同值', async () => {
+  const env = await setup({ config: { claimTimeoutMs: 300 } });
+  try {
+    await env.waitOnline();
+    let n = 0;
+    env.fake.setBehavior('sendToSession', (input) => {
+      n += 1;
+      if (n === 1) {
+        return {
+          requestId: input.requestId,
+          session: { kind: 'app', sessionId: input.sessionId, workspacePath: 'C:\\w' },
+          admission: 'unknown',
+          delivery: 'unknown',
+        };
+      }
+      return {
+        requestId: input.requestId,
+        session: { kind: 'app', sessionId: input.sessionId, workspacePath: 'C:\\w' },
+        admission: 'accepted',
+        delivery: 'start_now',
+      };
+    });
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_u', prompt: 'u' },
+      sessionRef: 'zcode:sess_u',
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'unknown reconcile done', 8000);
+    assert.equal(env.fake.calls.length, 2);
+    assert.equal(env.fake.calls[0].input.requestId, task.requestId);
+    assert.equal(env.fake.calls[1].input.requestId, task.requestId, 're-dispatch keeps the same requestId');
+    assert.equal(env.hub.hub.getTask(task.taskId).requestId, task.requestId);
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.4 create creation=rejected（明确未创建）→ hub 新 requestId 重试；created 后正常', async () => {
+  const env = await setup({ config: { coldStartReasons: ['cold-boot'] } });
+  try {
+    await env.waitOnline();
+    let n = 0;
+    env.fake.setBehavior('createSession', (input) => {
+      n += 1;
+      if (n === 1) {
+        return { requestId: input.requestId, creation: 'rejected', firstInput: 'rejected', delivery: 'none', reason: 'cold-boot' };
+      }
+      return {
+        requestId: input.requestId,
+        creation: 'created',
+        firstInput: 'accepted',
+        delivery: 'start_now',
+        session: { kind: 'app', sessionId: 'sess_created_2', workspacePath: 'C:\\w' },
+        operation: { session: { kind: 'app', sessionId: 'sess_created_2', workspacePath: 'C:\\w' }, sessionId: 'sess_created_2', commandId: 'cmd_2' },
+      };
+    });
+    const task = env.hub.hub.submitTask({ host: 'zcode', action: 'create', input: { prompt: 'p' } });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'create retry done');
+    assert.equal(env.fake.calls.length, 2);
+    assert.notEqual(env.fake.calls[0].input.requestId, env.fake.calls[1].input.requestId);
+    const done = env.hub.hub.getTask(task.taskId);
+    assert.equal(done.result.creation, 'created');
+    assert.equal(done.sessionRef, 'zcode:sess_created_2');
+    assert.equal(done.awaitingIdle, true);
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.4 create 已创建但首条 rejected：原样返回不重试，sessionRef 仍写入', async () => {
+  const env = await setup({ config: { coldStartReasons: ['*'] } });
+  try {
+    await env.waitOnline();
+    env.fake.setBehavior('createSession', (input) => ({
+      requestId: input.requestId,
+      creation: 'created',
+      firstInput: 'rejected',
+      delivery: 'none',
+      session: { kind: 'app', sessionId: 'sess_partial', workspacePath: 'C:\\w' },
+      reason: 'first-input-cold',
+    }));
+    const task = env.hub.hub.submitTask({ host: 'zcode', action: 'create', input: { prompt: 'p' } });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'partial done');
+    assert.equal(env.fake.calls.length, 1, 'no bridge-side or hub-side retry');
+    const done = env.hub.hub.getTask(task.taskId);
+    assert.equal(done.ok, true);
+    assert.equal(done.retries, 0);
+    assert.equal(done.result.creation, 'created');
+    assert.equal(done.result.firstInput, 'rejected');
+    assert.equal(done.result.session, 'zcode:sess_partial');
+    assert.equal(done.sessionRef, 'zcode:sess_partial');
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.4 ctx 抛错：桥如实回 ok:false，受控错误码；不重试不粉饰', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    env.fake.setBehavior('sendToSession', () => {
+      const e = new Error('ERRMSG-SENTINEL-hidden-detail');
+      e.code = 'not-granted';
+      throw e;
+    });
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_e', prompt: 'e' },
+      sessionRef: 'zcode:sess_e',
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'failed', 'throw failed');
+    assert.equal(env.fake.calls.length, 1, 'bridge does not retry on its own');
+    const failed = env.hub.hub.getTask(task.taskId);
+    assert.equal(failed.ok, false);
+    assert.equal(failed.errorCode, 'bridge-error');
+    assert.ok(logMsgs(env.fake).includes('send failed code=not-granted'));
+
+    // 无受控码的异常归 internal。
+    env.fake.setBehavior('sendToSession', () => {
+      throw new Error('plain failure');
+    });
+    const t2 = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_e2', prompt: 'e2' },
+      sessionRef: 'zcode:sess_e2',
+    });
+    await waitFor(() => env.hub.hub.getTask(t2.taskId).status === 'failed', 'internal failed');
+    assert.ok(logMsgs(env.fake).includes('send failed code=internal'));
+  } finally {
+    await env.teardown();
+  }
+});
+
+// ---- 03.6 重连 / 生命周期 --------------------------------------------------------
+
+test('03.6 hub 重启（端口与令牌变化）后桥重读配置、重新 hello 并恢复领取', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    const first = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_r1', prompt: 'r1' },
+      sessionRef: 'zcode:sess_r1',
+    });
+    await waitFor(() => env.hub.hub.getTask(first.taskId).status === 'done', 'pre-restart task');
+    const helloBefore = countLog(env.fake, 'hub-hello');
+    assert.equal(helloBefore, 1);
+
+    // 同目录重启：port 0 → 新端口；令牌也更换 → 桥必须重读 hub.json。
+    await restartHub(env.hub, { token: 'fresh-token-0123456789abcdef' });
+    assert.notEqual(env.hub.port, undefined);
+
+    const second = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_r2', prompt: 'r2' },
+      sessionRef: 'zcode:sess_r2',
+    });
+    await waitFor(() => env.hub.hub.getTask(second.taskId).status === 'done', 'post-restart task', 8000);
+    assert.ok(logMsgs(env.fake).some((m) => m.startsWith('hub-disconnected code=')));
+    assert.equal(countLog(env.fake, 'hub-hello'), 2, 'reconnected exactly once, no duplicate loop');
+
+    // 稳定窗口内不再增长（轮询循环只有一份）。
+    await sleep(300);
+    assert.equal(countLog(env.fake, 'hub-hello'), 2);
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.6 deactivate 停轮询/定时器并释放订阅；之后不再领取任务', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    await env.bridge.stop();
+    assert.equal(env.fake.subscriptionDisposed, true);
+    assert.equal(env.bridge.state().loopSettled, true);
+    assert.ok(logMsgs(env.fake).includes('bridge-deactivated'));
+
+    const helloAtStop = countLog(env.fake, 'hub-hello');
+    const logsAtStop = env.fake.logs.length;
+    await sleep(300);
+    assert.equal(countLog(env.fake, 'hub-hello'), helloAtStop, 'no reconnect after stop');
+    assert.equal(env.fake.logs.length, logsAtStop, 'no timers left running');
+
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_s', prompt: 's' },
+      sessionRef: 'zcode:sess_s',
+    });
+    await sleep(400);
+    assert.equal(env.hub.hub.getTask(task.taskId).status, 'queued', 'stopped bridge claims nothing');
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('03.6 长等待执行期间心跳持续推进（不被 wait 阻塞）', async () => {
+  const env = await setup({ config: { claimTimeoutMs: 5000 } });
+  let releaseWait;
+  try {
+    await env.waitOnline();
+    const waitResult = { status: 'completed', operations: [] };
+    env.fake.setBehavior(
+      'waitSessions',
+      () => new Promise((resolve) => {
+        releaseWait = () => resolve(waitResult);
+      }),
+    );
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'wait',
+      input: { operations: [{ sessionId: 'sess_w', commandId: 'c1' }], timeoutMs: 60000 },
+    });
+    await waitFor(() => env.fake.calls.some((c) => c.method === 'waitSessions'), 'wait claimed');
+
+    // 执行挂起期间：无 pull，靠 hello 心跳保住在线；观察 ≥1.2 秒（> hub 在线阈值 1s）。
+    await sleep(1200);
+    assert.equal(env.hub.hub.getBridge('zcode-bridge').online, true, 'heartbeat kept bridge online');
+    assert.equal(countLog(env.fake, 'hub-heartbeat') >= 2, true, 'heartbeat logs present');
+    assert.equal(env.fake.calls.filter((c) => c.method === 'waitSessions').length, 1);
+    assert.equal(env.hub.hub.getTask(task.taskId).status, 'claimed');
+
+    releaseWait();
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'wait done');
+    assert.deepEqual(env.hub.hub.getTask(task.taskId).result, waitResult);
+  } finally {
+    releaseWait?.();
+    await env.teardown();
+  }
+});
+
+test('03.6 长等待在途时 deactivate 在宽限内返回；在途结果仍回报 hub', async () => {
+  const env = await setup({}, { ...TEST_TIMINGS, stopGraceMs: 150 });
+  let releaseWait;
+  try {
+    await env.waitOnline();
+    const waitResult = { status: 'completed', operations: [] };
+    env.fake.setBehavior(
+      'waitSessions',
+      () => new Promise((resolve) => {
+        releaseWait = () => resolve(waitResult);
+      }),
+    );
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'wait',
+      input: { operations: [{ sessionId: 'sess_w', commandId: 'c1' }], timeoutMs: 60000 },
+    });
+    await waitFor(() => env.fake.calls.some((c) => c.method === 'waitSessions'), 'wait claimed');
+
+    const t0 = Date.now();
+    await env.bridge.stop(); // waitSessions 在途：deactivate 不得无限等待
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1500, `deactivate returned within grace (${elapsed}ms)`);
+    assert.equal(env.fake.subscriptionDisposed, true);
+
+    releaseWait(); // 在途执行在后台收尾并回报结果
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'in-flight result reported', 8000);
+    assert.deepEqual(env.hub.hub.getTask(task.taskId).result, waitResult);
+    await waitFor(() => env.bridge.state().loopSettled === true, 'loop settled eventually');
+  } finally {
+    releaseWait?.();
+    await env.teardown(); // stop 幂等
+  }
+});
+
+// ---- 03.7 日志哨兵 ---------------------------------------------------------------
+
+test('03.7 桥日志零命中：prompt 正文/令牌/自由文本 reason/异常原文；仍有动作与受控码', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    const PROMPT = 'PROMPT-SENTINEL-7f3a';
+    const REASON = 'REASON-SENTINEL-b82c';
+    const ERRMSG = 'ERRMSG-SENTINEL-d41f';
+    let n = 0;
+
+    // 任务 A：ctx 抛错（异常原文含哨兵）→ ok:false 终态。
+    env.fake.setBehavior('sendToSession', () => {
+      const e = new Error(`boom ${ERRMSG}`);
+      e.code = 'not-granted';
+      throw e;
+    });
+    const taskA = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_log1', prompt: PROMPT },
+      sessionRef: 'zcode:sess_log1',
+    });
+    await waitFor(() => env.hub.hub.getTask(taskA.taskId).status === 'failed', 'taskA failed');
+
+    // 任务 B：rejected＋自由文本 reason 哨兵 → hub 冷启动重试后 accepted。
+    env.fake.setBehavior('sendToSession', (input) => {
+      n += 1;
+      if (n === 1) {
+        return {
+          requestId: input.requestId,
+          session: { kind: 'app', sessionId: input.sessionId, workspacePath: 'C:\\w' },
+          admission: 'rejected',
+          delivery: 'none',
+          reason: REASON,
+        };
+      }
+      return {
+        requestId: input.requestId,
+        session: { kind: 'app', sessionId: input.sessionId, workspacePath: 'C:\\w' },
+        admission: 'accepted',
+        delivery: 'start_now',
+      };
+    });
+    const taskB = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_log2', prompt: PROMPT },
+      sessionRef: 'zcode:sess_log2',
+    });
+    await waitFor(() => env.hub.hub.getTask(taskB.taskId).status === 'done', 'taskB done');
+
+    const token = env.hub.hub.token;
+    const all = logMsgs(env.fake).join('\n');
+    assert.ok(!all.includes(token), 'token never logged');
+    assert.ok(!all.includes(PROMPT), 'prompt body never logged');
+    assert.ok(!all.includes(REASON), 'host free-text reason never logged');
+    assert.ok(!all.includes(ERRMSG), 'exception message never logged');
+
+    assert.ok(all.includes('send failed code=not-granted'), 'action + controlled code present');
+    assert.ok(all.includes('send ok'), 'successful action present');
+    assert.ok(all.includes('hub-hello'), 'connection lifecycle present');
+    // reason 原样进入 hub 回执（hub 侧存储允许，桥日志不允许）。
+    assert.equal(env.hub.hub.getTask(taskB.taskId).result.status, 'accepted');
+  } finally {
+    await env.teardown();
+  }
+});
