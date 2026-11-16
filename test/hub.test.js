@@ -333,6 +333,37 @@ test('01.4 不匹配原因不重试；unknown 不换新 ID；create 部分成功
   }
 });
 
+test('01.4 create 明确 creation=rejected 命中原因表 → 换新 requestId 重试', async () => {
+  const ctx = await startHub({
+    config: { coldStartReasons: ['cold_start'], coldStartRetryDelayMs: 100 },
+  });
+  try {
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'b-z' });
+    const t = ctx.hub.submitTask({ host: 'zcode', action: 'create', input: {} });
+    const [task] = await claim(ctx, { bridgeId: 'b-z' });
+    const oldRequestId = task.requestId;
+
+    const res = await ctx.post('/bridge/result', {
+      bridgeId: 'b-z',
+      taskId: task.taskId,
+      ok: false,
+      result: { status: 'rejected', reason: 'cold_start', creation: 'rejected' },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.retried, 'retried');
+    const current = ctx.hub.getTask(t.taskId);
+    assert.equal(current.retries, 1);
+    assert.notEqual(current.requestId, oldRequestId);
+    assert.equal(current.status, STATUS.QUEUED);
+
+    ctx.clock.advance(100);
+    const [next] = await claim(ctx, { bridgeId: 'b-z' });
+    assert.equal(next.requestId, current.requestId);
+  } finally {
+    await ctx.stop();
+  }
+});
+
 // ---- 01.5 离线排队、上线补发、超期（H5）----------------------------------
 test('01.5 目标桥离线任务保留 queued；hello 后领取；到寿命 expired 不再领', async () => {
   const ctx = await startHub({ config: { taskLifetimeMs: 10_000 } });

@@ -7,46 +7,47 @@ Branch: t1-hub-core
 
 $ node --test test/
 
-✔ 错误码全为小写 kebab-case，且都有 HTTP 状态映射 (1.131ms)
-✔ 状态与动作集合 (0.1128ms)
-✔ 会话引用校验 <host>:<sessionId> (0.0877ms)
-✔ Host 头仅接受实际端口的 127.0.0.1:<port> / localhost:<port> (0.0708ms)
-✔ 冷启动原因表默认通配，可配置精确表 (0.1069ms)
-✔ send 回执分类：明确 rejected 才换新 ID，unknown 原 ID 对账 (0.1141ms)
-✔ create 回执分类：仅明确 creation=rejected 才换新 ID；已创建或部分成功保守不重试 (0.0916ms)
-✔ 其他动作一律不触发换新 ID 重试 (0.0671ms)
-✔ 默认常量与 newRequestId (0.2853ms)
-✔ 建表并落盘持久化：重启后任务仍在 (11.1123ms)
-✔ 领取超时以原 requestId 恢复派发（H3），claimed 不退回其它状态 (9.763ms)
-✔ 冷启动重试换新 requestId，retries+1，不重置创建时间与 24h 期限 (10.3965ms)
-✔ 终态幂等：首个结果生效，重复结果不重复终结，attempt 不匹配被忽略 (10.4726ms)
-✔ 带值不匹配的 requestId 被忽略，不改变非终态任务 (9.6476ms)
-✔ 总寿命到期标记 expired，之后不再领取 (10.1367ms)
-✔ 不同 host 不互领任务；session 过滤生效 (10.2803ms)
-✔ events 持久化递增 ID；bridges 心跳与在线状态 (10.5903ms)
-✔ 01.2 无令牌 401，错误令牌 401，错误 Host 403，正确 200 (35.8507ms)
-✔ 01.2 非法 JSON 返回 JSON 错误；超过 1 MiB 请求体被拒绝 (15.5583ms)
-✔ 01.1 hub.json 固定 {port, token}，token 32 字节随机，port 0 写入实际端口 (9.4105ms)
-✔ 01.1 正常重启沿用原 token（不随意更换） (16.314ms)
-✔ 01.7 假桥走通 hello→领取→成功结果→事件；事件 ID 递增；心跳与在线可查询 (16.1518ms)
-✔ 01.7 终态重复结果不重复终结；不同 host 不互领任务 (16.0126ms)
-✔ 01.7 result 可选 requestId：缺省按当前 attempt；带值不匹配被忽略 (14.6651ms)
-✔ 01.3 领取后不回结果，超时再 pull 拿到同一 taskId/requestId；回结果后查终态 (17.1746ms)
-✔ 01.4 send 明确 rejected 命中原因表→延迟后新 requestId 重试，最多 3 次 (26.9923ms)
-✔ 01.4 不匹配原因不重试；unknown 不换新 ID；create 部分成功不重试 (22.013ms)
-✔ 01.5 目标桥离线任务保留 queued；hello 后领取；到寿命 expired 不再领 (16.588ms)
-✔ 01.6 重启后 queued 可领取，claimed 按领取超时以原 requestId 恢复，终态不退回 queued (24.56ms)
-✔ 无参数 / --help 输出合法 usage JSON (0.3493ms)
-✔ 未实现命令输出 not-implemented 且退出码非 0 (0.2206ms)
-✔ 未知命令输出 unknown-command 且退出码非 0 (0.0773ms)
-ℹ tests 32
+✔ 错误码全为小写 kebab-case，且都有 HTTP 状态映射 (1.1402ms)
+✔ 状态与动作集合 (0.1171ms)
+✔ 会话引用校验 <host>:<sessionId> (0.0889ms)
+✔ Host 头仅接受实际端口的 127.0.0.1:<port> / localhost:<port> (0.0727ms)
+✔ 冷启动原因表默认通配，可配置精确表 (0.0981ms)
+✔ send 回执分类：明确 rejected 才换新 ID，unknown 原 ID 对账 (0.1087ms)
+✔ create 回执分类：仅明确 creation=rejected 才换新 ID；已创建或部分成功保守不重试 (0.0808ms)
+✔ 其他动作一律不触发换新 ID 重试 (0.067ms)
+✔ 默认常量与 newRequestId (0.2965ms)
+✔ 建表并落盘持久化：重启后任务仍在 (11.6127ms)
+✔ 领取超时以原 requestId 恢复派发（H3），claimed 不退回其它状态 (9.0844ms)
+✔ 冷启动重试换新 requestId，retries+1，不重置创建时间与 24h 期限 (9.4074ms)
+✔ 终态幂等：首个结果生效，重复结果不重复终结，attempt 不匹配被忽略 (8.9746ms)
+✔ 带值不匹配的 requestId 被忽略，不改变非终态任务 (9.5753ms)
+✔ 总寿命到期标记 expired，之后不再领取 (10.6578ms)
+✔ 不同 host 不互领任务；session 过滤生效 (9.0843ms)
+✔ events 持久化递增 ID；bridges 心跳与在线状态 (9.6434ms)
+✔ 01.2 无令牌 401，错误令牌 401，错误 Host 403，正确 200 (36.5694ms)
+✔ 01.2 非法 JSON 返回 JSON 错误；超过 1 MiB 请求体被拒绝 (14.4825ms)
+✔ 01.1 hub.json 固定 {port, token}，token 32 字节随机，port 0 写入实际端口 (9.1646ms)
+✔ 01.1 正常重启沿用原 token（不随意更换） (11.9346ms)
+✔ 01.7 假桥走通 hello→领取→成功结果→事件；事件 ID 递增；心跳与在线可查询 (17.0358ms)
+✔ 01.7 终态重复结果不重复终结；不同 host 不互领任务 (15.8547ms)
+✔ 01.7 result 可选 requestId：缺省按当前 attempt；带值不匹配被忽略 (14.412ms)
+✔ 01.3 领取后不回结果，超时再 pull 拿到同一 taskId/requestId；回结果后查终态 (15.8174ms)
+✔ 01.4 send 明确 rejected 命中原因表→延迟后新 requestId 重试，最多 3 次 (24.7262ms)
+✔ 01.4 不匹配原因不重试；unknown 不换新 ID；create 部分成功不重试 (19.4878ms)
+✔ 01.4 create 明确 creation=rejected 命中原因表 → 换新 requestId 重试 (15.2151ms)
+✔ 01.5 目标桥离线任务保留 queued；hello 后领取；到寿命 expired 不再领 (17.4526ms)
+✔ 01.6 重启后 queued 可领取，claimed 按领取超时以原 requestId 恢复，终态不退回 queued (26.1058ms)
+✔ 无参数 / --help 输出合法 usage JSON (0.4399ms)
+✔ 未实现命令输出 not-implemented 且退出码非 0 (0.239ms)
+✔ 未知命令输出 unknown-command 且退出码非 0 (0.0866ms)
+ℹ tests 33
 ℹ suites 0
-ℹ pass 32
+ℹ pass 33
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 420.2738
+ℹ duration_ms 421.4091
 
 EXIT CODE: 0
 ============================================================
