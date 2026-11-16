@@ -1,0 +1,515 @@
+// hub.js — 本机 hub：HTTP 服务、鉴权/Host/体积校验、四个桥端点、任务生命周期、
+// hub.json（令牌安全）与最小内部接口。
+//
+// 安全约束（票01 共同约束 / 关键设计决定 6/7）：
+//  - 只监听 127.0.0.1；Host 头仅接受实际端口的 127.0.0.1 / localhost。
+//  - Bearer 令牌先做长度检查再 timingSafeEqual。
+//  - 请求体上限 1 MiB。
+//  - hub.json 固定 { port, token }；token 为 32 字节随机（hex）；Windows 上
+//    icacls 去继承、仅当前用户；ACL 失败即中止、删除未受保护文件。
+//  - 日志只含受控字段（动作、引用、耗时、受控错误码），绝不写 prompt/
+//    会话正文/令牌/webhook URL 与密钥/宿主 reason/异常 message 原文。
+
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { Store } from './store.js';
+import {
+  DEFAULTS,
+  ERRORS,
+  STATUS,
+  RETRY,
+  ACTIONS,
+  statusForError,
+  errorBody,
+  okBody,
+  isValidHostHeader,
+  classifyReceipt,
+} from './protocol.js';
+
+const LOG_FIELDS = new Set([
+  'taskId',
+  'bridgeId',
+  'host',
+  'action',
+  'status',
+  'httpStatus',
+  'durationMs',
+  'eventType',
+  'eventCount',
+  'code',
+  'attempt',
+]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function defaultDataDir() {
+  if (process.env.MSGBOX_DATA_DIR) return process.env.MSGBOX_DATA_DIR;
+  const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  return path.join(base, 'msgbox');
+}
+
+function resolveStartPort(optionPort, hubJson) {
+  if (optionPort !== undefined && optionPort !== null) return Number(optionPort);
+  if (process.env.MSGBOX_PORT !== undefined) return Number(process.env.MSGBOX_PORT);
+  if (hubJson && Number.isInteger(hubJson.port)) return hubJson.port;
+  return DEFAULTS.PORT;
+}
+
+/** Windows: 去继承并只授权当前用户；失败抛错（由 start 清理未保护文件）。 */
+function protectTokenFile(filePath) {
+  if (process.platform !== 'win32') return;
+  const user = process.env.USERNAME || process.env.USER || 'Users';
+  execFileSync(
+    'icacls',
+    [filePath, '/inheritance:r', '/grant:r', `${user}:(F)`],
+    { stdio: 'pipe' },
+  );
+}
+
+function makeLogger({ sink, fileLog, dataDir, now }) {
+  let stream = null;
+  if (fileLog !== false) {
+    try {
+      const logsDir = path.join(dataDir, 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      const day = new Date(now()).toISOString().slice(0, 10);
+      stream = fs.createWriteStream(path.join(logsDir, `hub-${day}.log`), { flags: 'a' });
+    } catch {
+      stream = null;
+    }
+  }
+  return (code, meta = {}) => {
+    const safe = { code };
+    for (const key of LOG_FIELDS) {
+      if (meta[key] !== undefined) safe[key] = meta[key];
+    }
+    safe.at = now();
+    if (typeof sink === 'function') {
+      try {
+        sink({ ...safe });
+      } catch {
+        /* 日志 sink 异常不影响业务 */
+      }
+    }
+    if (stream && !stream.destroyed) {
+      try {
+        stream.write(JSON.stringify(safe) + '\n');
+      } catch {
+        /* 忽略写入失败 */
+      }
+    }
+  };
+}
+
+function sendJson(res, status, obj) {
+  if (res.headersSent) return;
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+function readBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let done = false;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      if (done) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        done = true;
+        reject(ERRORS.BODY_TOO_LARGE);
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('error', () => {
+      if (done) return;
+      done = true;
+      reject(ERRORS.INTERNAL);
+    });
+  });
+}
+
+function parseJsonBody(buf) {
+  if (buf.length === 0) return {};
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    throw ERRORS.BAD_JSON;
+  }
+}
+
+function bearerToken(header) {
+  if (typeof header !== 'string') return null;
+  const m = /^Bearer\s+(.+)$/i.exec(header.trim());
+  return m ? m[1] : null;
+}
+
+function tokenEquals(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string') return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/**
+ * 创建 hub 实例。所有时间参数可经 config 注入，now() 可注入以便短时测试。
+ */
+export function createHub(options = {}) {
+  const dataDir = options.dataDir || defaultDataDir();
+  const hubPath = path.join(dataDir, 'hub.json');
+  const config = {
+    claimTimeoutMs: options.claimTimeoutMs ?? DEFAULTS.CLAIM_TIMEOUT_MS,
+    taskLifetimeMs: options.taskLifetimeMs ?? DEFAULTS.TASK_LIFETIME_MS,
+    coldStartRetryDelayMs: options.coldStartRetryDelayMs ?? DEFAULTS.COLD_START_RETRY_DELAY_MS,
+    maxRetries: options.maxRetries ?? DEFAULTS.MAX_RETRIES,
+    onlineTimeoutMs: options.onlineTimeoutMs ?? DEFAULTS.ONLINE_TIMEOUT_MS,
+    pollIntervalMs: options.pollIntervalMs ?? 100,
+    longPollMaxMs: options.longPollMaxMs ?? DEFAULTS.LONG_POLL_MAX_MS,
+    maxBodyBytes: options.maxBodyBytes ?? DEFAULTS.MAX_BODY_BYTES,
+    coldStartReasons: options.coldStartReasons ?? ['*'],
+    now: options.now ?? (() => Date.now()),
+    secureToken: options.secureToken !== false,
+    fileLog: options.fileLog !== false,
+  };
+
+  let existing = null;
+  if (fs.existsSync(hubPath)) {
+    try {
+      existing = JSON.parse(fs.readFileSync(hubPath, 'utf8'));
+    } catch {
+      existing = null;
+    }
+  }
+  const token =
+    options.token ||
+    (existing && typeof existing.token === 'string' && existing.token) ||
+    randomBytes(32).toString('hex');
+  const requestedPort = resolveStartPort(options.port, existing);
+
+  const store = new Store({ dataDir, config });
+  const log = makeLogger({ sink: options.logger, fileLog: config.fileLog, dataDir, now: config.now });
+  let server = null;
+  let actualPort = requestedPort;
+
+  async function persistHubJsonAndProtect() {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(hubPath, JSON.stringify({ port: actualPort, token }), { mode: 0o600 });
+    if (config.secureToken) {
+      try {
+        protectTokenFile(hubPath);
+      } catch (err) {
+        // ACL 失败：删除未保护文件、停服、抛受控错误（不含 icacls 原文）。
+        try {
+          fs.unlinkSync(hubPath);
+        } catch {
+          /* 忽略 */
+        }
+        const e = new Error('token-acl-failed');
+        e.code = 'token-acl-failed';
+        throw e;
+      }
+    }
+  }
+
+  function fail(res, code, extra = {}) {
+    log(code, { httpStatus: statusForError(code), ...extra });
+    sendJson(res, statusForError(code), { ...errorBody(code), ...extra });
+  }
+
+  async function handleBridgeRequest(req, res, pathname, body) {
+    const bridgeId = typeof body.bridgeId === 'string' ? body.bridgeId : null;
+
+    if (pathname === '/bridge/hello') {
+      if (!bridgeId || typeof body.host !== 'string' || !body.host) {
+        return fail(res, ERRORS.INVALID_INPUT, { action: 'hello' });
+      }
+      store.upsertBridge({
+        bridgeId,
+        host: body.host,
+        version: typeof body.version === 'string' ? body.version : null,
+        capabilities: Array.isArray(body.capabilities) ? body.capabilities : null,
+        sessions: Array.isArray(body.sessions) ? body.sessions : null,
+        now: config.now(),
+      });
+      store.markBridgesOffline({ now: config.now(), timeoutMs: config.onlineTimeoutMs });
+      log('bridge.hello', { action: 'hello', bridgeId, host: body.host });
+      return sendJson(res, 200, okBody());
+    }
+
+    if (pathname === '/bridge/pull') {
+      if (!bridgeId) return fail(res, ERRORS.INVALID_INPUT, { action: 'pull' });
+      const bridge = store.getBridge(bridgeId);
+      if (!bridge) return fail(res, ERRORS.BRIDGE_NOT_FOUND, { action: 'pull', bridgeId });
+
+      const sessions =
+        Array.isArray(body.sessions) && body.sessions.length > 0
+          ? body.sessions
+          : Array.isArray(bridge.sessions) && bridge.sessions.length > 0
+            ? bridge.sessions
+            : undefined;
+      // hello/pull 均更新心跳与在线状态。
+      store.upsertBridge({
+        bridgeId,
+        host: bridge.host,
+        version: bridge.version,
+        capabilities: bridge.capabilities,
+        sessions: Array.isArray(body.sessions) ? body.sessions : bridge.sessions,
+        now: config.now(),
+      });
+      store.markBridgesOffline({ now: config.now(), timeoutMs: config.onlineTimeoutMs });
+
+      const rawWait = Number.isFinite(body.waitMs) ? body.waitMs : DEFAULTS.LONG_POLL_DEFAULT_MS;
+      const waitMs = Math.max(0, Math.min(rawWait, config.longPollMaxMs));
+      const deadline = Date.now() + waitMs;
+      do {
+        const tasks = store.claimTasks({
+          bridgeId,
+          host: bridge.host,
+          sessions,
+          now: config.now(),
+        });
+        if (tasks.length > 0) {
+          log('bridge.pull.delivered', {
+            action: 'pull',
+            bridgeId,
+            host: bridge.host,
+            taskId: tasks[0].taskId,
+          });
+          return sendJson(res, 200, okBody({ tasks }));
+        }
+        if (Date.now() >= deadline) break;
+        await sleep(Math.min(config.pollIntervalMs, Math.max(1, deadline - Date.now())));
+      } while (true);
+      return sendJson(res, 200, okBody({ tasks: [] }));
+    }
+
+    if (pathname === '/bridge/result') {
+      if (!bridgeId || typeof body.taskId !== 'string') {
+        return fail(res, ERRORS.INVALID_INPUT, { action: 'result' });
+      }
+      const task = store.getTask(body.taskId);
+      if (!task) return fail(res, ERRORS.TASK_NOT_FOUND, { action: 'result', taskId: body.taskId });
+      if (STATUS_DONE_SET.has(task.status)) {
+        // 终态重复结果：幂等忽略，记受控日志。
+        log('bridge.result.duplicate', { action: 'result', taskId: task.taskId, status: task.status });
+        return sendJson(res, 200, okBody());
+      }
+      if (body.requestId != null && body.requestId !== task.requestId) {
+        // 带值不匹配当前 attempt：受控日志并忽略，不改变任务。
+        log('bridge.result.attempt-mismatch', { action: 'result', taskId: task.taskId });
+        return sendJson(res, 200, okBody());
+      }
+
+      const result = body.result && typeof body.result === 'object' ? body.result : null;
+      const decision = classifyReceipt(task.action, result, {
+        coldStartReasons: config.coldStartReasons,
+      });
+      if (decision === RETRY.NEW_REQUEST_ID) {
+        const retried = store.retryTaskWithNewRequestId({ taskId: task.taskId, now: config.now() });
+        log('bridge.result.cold-retry', {
+          action: 'result',
+          taskId: task.taskId,
+          status: retried.status,
+          attempt: retried.task ? retried.task.retries : undefined,
+        });
+        return sendJson(res, 200, okBody({ retried: retried.status }));
+      }
+
+      if (decision === RETRY.SAME_REQUEST_ID) {
+        // unknown / 可能已送达：不做终态、不换新 ID；保留 claimed，
+        // 由领取超时以原 requestId 再派发（原 ID 对账）。
+        log('bridge.result.same-id-reconcile', { action: 'result', taskId: task.taskId });
+        return sendJson(res, 200, okBody({ reconciled: 'same-request-id' }));
+      }
+
+      const ok = body.ok === true;
+      const errorCode = ok ? null : 'bridge-error';
+      const completed = store.completeTask({
+        taskId: task.taskId,
+        ok,
+        result: ok ? result : null,
+        errorCode,
+        now: config.now(),
+      });
+      log('bridge.result.completed', {
+        action: 'result',
+        taskId: task.taskId,
+        status: completed.status,
+      });
+      return sendJson(res, 200, okBody());
+    }
+
+    if (pathname === '/bridge/event') {
+      if (!bridgeId || !Array.isArray(body.events)) {
+        return fail(res, ERRORS.INVALID_INPUT, { action: 'event' });
+      }
+      const bridge = store.getBridge(bridgeId);
+      if (!bridge) return fail(res, ERRORS.BRIDGE_NOT_FOUND, { action: 'event', bridgeId });
+      store.upsertBridge({
+        bridgeId,
+        host: bridge.host,
+        version: bridge.version,
+        capabilities: bridge.capabilities,
+        sessions: bridge.sessions,
+        now: config.now(),
+      });
+      let count = 0;
+      for (const ev of body.events) {
+        if (!ev || typeof ev.type !== 'string') continue;
+        store.appendEvent({
+          type: ev.type,
+          sessionRef: typeof ev.session === 'string' ? ev.session : null,
+          at: Number.isFinite(ev.at) ? ev.at : config.now(),
+          data: ev.data && typeof ev.data === 'object' ? ev.data : null,
+        });
+        count += 1;
+      }
+      log('bridge.event', {
+        action: 'event',
+        bridgeId,
+        eventCount: count,
+        eventType: count > 0 ? body.events[0].type : undefined,
+      });
+      return sendJson(res, 200, okBody({ accepted: count }));
+    }
+
+    return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
+  }
+
+  const STATUS_DONE_SET = new Set([STATUS.DONE, STATUS.FAILED, STATUS.EXPIRED]);
+
+  const handler = async (req, res) => {
+    const started = Date.now();
+    try {
+      let pathname;
+      try {
+        pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+      } catch {
+        return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
+      }
+
+      if (!isValidHostHeader(req.headers.host, actualPort)) {
+        return fail(res, ERRORS.BAD_HOST, { action: 'route' });
+      }
+      const provided = bearerToken(req.headers.authorization);
+      if (!tokenEquals(provided, token)) {
+        return fail(res, ERRORS.UNAUTHORIZED, { action: 'route' });
+      }
+
+      const isBridgeRoute =
+        pathname === '/bridge/hello' ||
+        pathname === '/bridge/pull' ||
+        pathname === '/bridge/result' ||
+        pathname === '/bridge/event';
+      if (!isBridgeRoute) return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
+      if (req.method !== 'POST') return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
+
+      const buf = await readBody(req, config.maxBodyBytes);
+      const body = parseJsonBody(buf);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return fail(res, ERRORS.INVALID_INPUT, { action: 'route' });
+      }
+      await handleBridgeRequest(req, res, pathname, body);
+    } catch (code) {
+      const errCode = typeof code === 'string' && statusForError(code) ? code : ERRORS.INTERNAL;
+      // 绝不记录异常 message 原文。
+      fail(res, errCode, { action: 'route', durationMs: Date.now() - started });
+    } finally {
+      if (res.writableEnded === false && res.destroyed === false) {
+        try {
+          res.end();
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }
+  };
+
+  const hub = {
+    config,
+    store,
+    get port() {
+      return actualPort;
+    },
+    token,
+    dataDir,
+    hubPath,
+
+    async start() {
+      server = http.createServer(handler);
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(requestedPort, '127.0.0.1', () => {
+          server.removeListener('error', reject);
+          resolve();
+        });
+      });
+      actualPort = server.address().port;
+      try {
+        await persistHubJsonAndProtect();
+      } catch (err) {
+        await new Promise((r) => server.close(r));
+        store.close();
+        server = null;
+        throw err;
+      }
+      log('hub.started', { host: '127.0.0.1', status: 'ok' });
+      return { port: actualPort, token };
+    },
+
+    async stop() {
+      if (server) {
+        await new Promise((resolve) => server.close(() => resolve()));
+        server = null;
+      }
+      store.close();
+      log('hub.stopped', { status: 'ok' });
+    },
+
+    // ---- 内部/票02 模块接口 ------------------------------------------------
+    submitTask({
+      host,
+      action,
+      input,
+      sessionRef = null,
+      requestId,
+      waitMs,
+    } = {}) {
+      return store.submitTask({
+        host,
+        action,
+        input,
+        sessionRef,
+        requestId,
+        now: config.now(),
+      });
+    },
+    getTask: (taskId) => store.getTask(taskId),
+    listTasks: (opts) => store.listTasks(opts),
+    listEvents: (opts) => store.listEvents(opts),
+    getBridge: (bridgeId) => store.getBridge(bridgeId),
+    listBridges: () => store.listBridges(),
+    appendEvent: (ev) => store.appendEvent({ ...ev, at: ev.at ?? config.now() }),
+  };
+
+  // 校验 action 常量被引用，避免 tree-shaking 误删（语义文档用途）。
+  void ACTIONS;
+  return hub;
+}
+
+export default createHub;
