@@ -22,6 +22,10 @@ import {
   classifyReceipt,
   validateCallInput,
   sessionRefForAction,
+  MODES,
+  isValidMode,
+  CLIENT_ERRORS,
+  clientErrorBody,
   okBody,
   errorBody,
   newRequestId,
@@ -50,6 +54,7 @@ test('状态与动作集合', () => {
   assert.equal(isTerminalStatus(STATUS.CLAIMED), false);
   assert.equal(isValidAction('create'), true);
   assert.equal(isValidAction('models'), true);
+  assert.equal(isValidAction('mode'), true);
   assert.equal(isValidAction('bogus'), false);
   assert.equal(isValidAction(undefined), false);
 });
@@ -73,6 +78,31 @@ test('票03 /api/call 输入校验：models 与 send.model', () => {
 
   // models 是 host 级动作，不携带会话引用。
   assert.equal(sessionRefForAction('models', { query: 'x' }), null);
+});
+
+test('票04 权限模式枚举与校验：build/guarded/yolo；plan 与非法值受控', () => {
+  assert.deepEqual([...MODES], ['build', 'guarded', 'yolo']);
+  assert.equal(isValidMode('build'), true);
+  assert.equal(isValidMode('guarded'), true);
+  assert.equal(isValidMode('yolo'), true);
+  // plan 是单独开关，插件接口不开放。
+  assert.equal(isValidMode('plan'), false);
+  assert.equal(isValidMode('edit'), false);
+  assert.equal(isValidMode('YOLO'), false);
+  assert.equal(isValidMode(undefined), false);
+
+  // mode 客户端错误码存在且文案受控。
+  assert.equal(CLIENT_ERRORS.MODE_REQUIRES_PLUGIN_PROJECT, 'mode-requires-plugin-project');
+  assert.equal(typeof clientErrorBody(CLIENT_ERRORS.MODE_REQUIRES_PLUGIN_PROJECT).error.message, 'string');
+
+  // /api/call 对 mode action 的入参校验：session + mode 必填且受控。
+  assert.equal(validateCallInput('mode', { session: 'zcode:s1', mode: 'yolo' }), null);
+  assert.equal(validateCallInput('mode', { session: 'zcode:s1', mode: 'plan' }), ERRORS.INVALID_INPUT);
+  assert.equal(validateCallInput('mode', { session: 'nocolon', mode: 'build' }), ERRORS.INVALID_INPUT);
+  assert.equal(validateCallInput('mode', { session: 'zcode:s1' }), ERRORS.INVALID_INPUT);
+
+  // mode 按会话路由（sessionRefForAction 需返回该会话引用）。
+  assert.equal(sessionRefForAction('mode', { session: 'zcode:s1', mode: 'build' }), 'zcode:s1');
 });
 
 test('会话引用校验 <host>:<sessionId>', () => {

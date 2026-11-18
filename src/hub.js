@@ -38,6 +38,7 @@ import {
   classifyReceipt,
   validateCallInput,
   sessionRefForAction,
+  isControlledCode,
 } from './protocol.js';
 
 const LOG_FIELDS = new Set([
@@ -450,7 +451,28 @@ export function createHub(options = {}) {
       }
 
       const ok = body.ok === true;
-      const errorCode = ok ? null : 'bridge-error';
+      // 票04：桥从 createSession/setPermissionMode 异常提取的授权错误码需端到端可读。
+      // 仅接受 kebab-case 形状，异常原文/自由文本一律不采信：
+      //  - mode 动作：保留所有受控码（既有逻辑不动）；
+      //  - create 动作且任务携带 mode（create --mode yolo 入口）：只保留
+      //    not-declared / not-granted 两个授权码，其余 create 失败仍 bridge-error；
+      //  - 其它动作（send/models 等）失败语义完全不变，仍 bridge-error。
+      const reportedCode = body.error && typeof body.error === 'object' ? body.error.code : null;
+      const AUTH_CODES = ['not-declared', 'not-granted'];
+      const hasMode = task.input && typeof task.input === 'object' && task.input.mode != null;
+      let errorCode = null;
+      if (!ok) {
+        if (task.action === ACTIONS.MODE && isControlledCode(reportedCode)) {
+          errorCode = reportedCode;
+        } else if (
+          task.action === ACTIONS.CREATE && hasMode
+          && isControlledCode(reportedCode) && AUTH_CODES.includes(reportedCode)
+        ) {
+          errorCode = reportedCode;
+        } else {
+          errorCode = 'bridge-error';
+        }
+      }
       const completed = store.completeTask({
         taskId: task.taskId,
         ok,

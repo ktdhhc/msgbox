@@ -114,6 +114,26 @@ test('票03 --help 含 models 与 send --model 用法', async () => {
     `send 用法缺少 --model：${json.usage}`);
 });
 
+test('票04 --help 含 mode 命令与 create --mode 用法', async () => {
+  const r = await runCli(['--help']);
+  assert.equal(r.code, 0);
+  const json = parseSingleJson(r);
+  assert.ok(/\bmode\b/.test(json.usage), `usage 缺少 mode 命令：${json.usage}`);
+  assert.ok(/create[^\n]*\[--model/.test(json.usage) && /create[^\n]*\[--mode/.test(json.usage)
+    || /\[--mode/.test(json.usage.split('create')[1] ?? ''),
+    `create 用法缺少 --mode：${json.usage}`);
+});
+
+test('票04 mode --help 不依赖 hub 在线，说明三档/仅插件项目/fullAccess 需授权', async () => {
+  const r = await runCli(['mode', '--help'], { dataDir: tempDir('modehelp') });
+  assert.equal(r.code, 0);
+  const json = parseSingleJson(r);
+  const text = JSON.stringify(json);
+  for (const word of ['build', 'guarded', 'yolo', '插件项目', 'fullAccess', '授权']) {
+    assert.ok(text.includes(word), `mode --help 缺少说明「${word}」：${text}`);
+  }
+});
+
 test('02.2 hub 不可达（无 hub.json）→ hub-unreachable 非零退出', async () => {
   const dir = tempDir('nohub');
   const r = await runCli(['status'], { dataDir: dir });
@@ -353,6 +373,159 @@ test('票03 send --model 从 CLI 透传到桥 input.model；保留 requestId 与
     await env.stop();
   }
 });
+
+// 票04：create --mode 互斥裁定、mode 命令、yolo 受控错误端到端。
+const MODE_CREATE_HANDLERS = {
+  create: (task) => ({
+    ok: true,
+    result: {
+      creation: 'created', session: 'zcode:new_mode',
+      operation: { sessionId: 'new_mode', commandId: 'cmd_mode_1' },
+      echoMode: task.input.mode ?? null,
+      echoProject: task.input.project ?? null,
+    },
+  }),
+};
+
+test('票04 create --mode：省略 project 成功，三档原样透传，未传 mode 无 mode 字段', async () => {
+  const seen = [];
+  const env = await startCliEnv({
+    handlers: {
+      create: (task) => {
+        seen.push(task.input);
+        return MODE_CREATE_HANDLERS.create(task);
+      },
+    },
+  });
+  try {
+    for (const m of ['build', 'guarded', 'yolo']) {
+      const r = await runCli(
+        ['create', '--host', 'zcode', '--prompt', 'P', '--mode', m],
+        { dataDir: env.dataDir },
+      );
+      assert.equal(r.code, 0);
+      const json = parseSingleJson(r);
+      assert.equal(json.status, 'done');
+      assert.equal(json.result.echoMode, m);
+      assert.equal(json.result.echoProject, null);
+    }
+    // 不带 mode：input 不含 mode 字段（宿主走默认）。
+    const plain = await runCli(['create', '--host', 'zcode', '--prompt', 'P'],
+      { dataDir: env.dataDir });
+    assert.equal(plain.code, 0);
+    assert.equal(Object.hasOwn(seen[seen.length - 1], 'mode'), false);
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票04 create 同时带 --mode 与任意显式 --project：CLI 提交前报 mode-requires-plugin-project，未建任务', async () => {
+  let createCalls = 0;
+  const env = await startCliEnv({
+    handlers: {
+      create: () => {
+        createCalls += 1;
+        return MODE_CREATE_HANDLERS.create({ input: {} });
+      },
+    },
+  });
+  try {
+    // 其他项目 ID 与「插件项目」ID 都按互斥规则拒绝，不伪装成已识别归属。
+    for (const project of ['other-project-id', 'plugin-project-id']) {
+      const r = await runCli(
+        ['create', '--host', 'zcode', '--prompt', 'P', '--mode', 'yolo', '--project', project],
+        { dataDir: env.dataDir },
+      );
+      assert.equal(r.code, 1);
+      const json = parseSingleJson(r);
+      assert.equal(json.ok, false);
+      assert.equal(json.error.code, 'mode-requires-plugin-project');
+      assert.ok(json.error.message.includes('--project'));
+    }
+    assert.equal(createCalls, 0, 'createSession 未被调用（CLI 在提交写任务前拒绝）');
+
+    // 不带 mode 的显式 project 旧用法保留。
+    const legacy = await runCli(
+      ['create', '--host', 'zcode', '--prompt', 'P', '--project', 'other-project-id'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(legacy.code, 0);
+    assert.equal(createCalls, 1);
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票04 create --mode plan / 非法值：CLI 受控参数错，不建任务', async () => {
+  let createCalls = 0;
+  const env = await startCliEnv({
+    handlers: { create: () => { createCalls += 1; return MODE_CREATE_HANDLERS.create({ input: {} }); } },
+  });
+  try {
+    for (const m of ['plan', 'edit', 'YOLO', 'bogus']) {
+      const r = await runCli(['create', '--host', 'zcode', '--prompt', 'P', '--mode', m],
+        { dataDir: env.dataDir });
+      assert.equal(r.code, 1);
+      assert.equal(parseSingleJson(r).error.code, 'invalid-input');
+    }
+    assert.equal(createCalls, 0);
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票04 mode 命令：accepted / unchanged 透传 sessionId/mode/requestId 派生', async () => {
+  let seen = null;
+  const env = await startCliEnv({
+    handlers: {
+      mode: (task) => {
+        seen = task.input;
+        return { ok: true, result: { status: task.input.mode === 'build' ? 'unchanged' : 'accepted' } };
+      },
+    },
+  });
+  try {
+    const acc = await runCli(['mode', 'zcode:s1', 'guarded'], { dataDir: env.dataDir });
+    assert.equal(acc.code, 0);
+    const accJson = parseSingleJson(acc);
+    assert.equal(accJson.status, 'done');
+    assert.equal(accJson.result.status, 'accepted');
+    assert.equal(seen.session, 'zcode:s1');
+    assert.equal(seen.mode, 'guarded');
+
+    const unch = await runCli(['mode', 'zcode:s1', 'build'], { dataDir: env.dataDir });
+    assert.equal(unch.code, 0);
+    assert.equal(parseSingleJson(unch).result.status, 'unchanged');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票04 mode 非法 mode / 非法 session / 缺参：CLI 受控参数错，不建任务', async () => {
+  let modeCalls = 0;
+  const env = await startCliEnv({
+    handlers: { mode: () => { modeCalls += 1; return { ok: true, result: { status: 'accepted' } }; } },
+  });
+  try {
+    for (const args of [
+      ['mode', 'zcode:s1', 'plan'],
+      ['mode', 'zcode:s1', 'BOGUS'],
+      ['mode', 'nocolon', 'build'],
+      ['mode', 'zcode:s1'],
+    ]) {
+      const r = await runCli(args, { dataDir: env.dataDir });
+      assert.equal(r.code, 1);
+      assert.equal(parseSingleJson(r).error.code, 'invalid-input');
+    }
+    assert.equal(modeCalls, 0);
+  } finally {
+    await env.stop();
+  }
+});
+
+// 票04 的 yolo 授权错误码端到端断言见文件末尾「票04 接缝」用例：
+// 用正式桥（CLI→正式桥→假 ctx）隔离复现，覆盖 create --mode yolo 与 mode 的
+// not-declared/not-granted，避免假桥绕过对端导致漏网。
 
 test('02.2 宿主离线时 create 超时回 pending（exit 0），之后 task 可查', async () => {
   const env = await startCliEnv({ bridge: false }); // 无桥在线
@@ -844,4 +1017,95 @@ test('B1 接缝 CLI→正式桥→假ctx：send→wait 与 create→wait 端到�
     await bridge.stop();
     await env.stop();
   }
+});
+
+// ---- 票04 接缝：CLI → 正式桥 → 假ctx：yolo 授权错误码端到端 ------------------
+// 用正式桥而非假桥，覆盖 create --mode yolo 与 mode 两条 yolo 入口：
+// 上游抛 not-declared/not-granted，经 asSessionError→/bridge/result→hub→/api/call
+// → CLI 输出 errorCode 必须保留受控码，异常原文不得进入结果或日志。
+
+async function withSeamBridge(fn) {
+  const env = await startCliEnv({ bridge: false });
+  const fake = createFakeCtx();
+  const bridge = createBridge(fake, {
+    configPath: path.join(env.dataDir, 'hub.json'),
+    timings: SEAM_TIMINGS,
+  });
+  bridge.start();
+  try {
+    for (let i = 0; i < 100 && env.ctx.hub.getBridge('zcode-bridge')?.online !== true; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(env.ctx.hub.getBridge('zcode-bridge')?.online, true, 'real bridge online');
+    return await fn({ env, fake, bridge });
+  } finally {
+    await bridge.stop();
+    await env.stop();
+  }
+}
+
+function throwHostError(code) {
+  return () => {
+    const e = new Error(`ERRMSG-YOLO-SENTINEL-${code}-hidden-detail`);
+    e.code = code;
+    throw e;
+  };
+}
+
+test('票04 接缝 create --mode yolo：not-declared / not-granted 端到端保留为避免 bridge-error', async () => {
+  await withSeamBridge(async ({ env, fake }) => {
+    for (const code of ['not-declared', 'not-granted']) {
+      fake.setBehavior('createSession', throwHostError(code));
+      const r = await runCli(
+        ['create', '--host', 'zcode', '--prompt', 'yolo', '--mode', 'yolo'],
+        { dataDir: env.dataDir },
+      );
+      assert.equal(r.code, 0, r.stdout); // 拿到确定终态
+      const json = parseSingleJson(r);
+      assert.equal(json.status, 'failed', `${code}: ${r.stdout}`);
+      assert.equal(json.errorCode, code, `create --mode yolo ${code}`);
+      // 异常原文不进结果、不进 CLI 输出。
+      assert.ok(!JSON.stringify(json).includes('ERRMSG-YOLO-SENTINEL'), 'result 无异常原文');
+      assert.ok(!r.stdout.includes('ERRMSG-YOLO-SENTINEL'), 'stdout 无异常原文');
+      // 桥日志也只记受控码，不记异常原文。
+      const logs = fake.logs.map((l) => l.msg).join('\n');
+      assert.ok(logs.includes(`create failed code=${code}`), `log 含受控码 ${code}`);
+      assert.ok(!logs.includes('ERRMSG-YOLO-SENTINEL'), 'log 无异常原文');
+    }
+  });
+});
+
+test('票04 接缝 mode yolo：not-declared / not-granted / forbidden 端到端保留，异常原文不外泄', async () => {
+  await withSeamBridge(async ({ env, fake }) => {
+    for (const code of ['not-declared', 'not-granted', 'forbidden']) {
+      fake.setBehavior('setPermissionMode', throwHostError(code));
+      const r = await runCli(['mode', 'zcode:s1', 'yolo'], { dataDir: env.dataDir });
+      assert.equal(r.code, 0, r.stdout);
+      const json = parseSingleJson(r);
+      assert.equal(json.status, 'failed', `${code}: ${r.stdout}`);
+      assert.equal(json.errorCode, code, `mode yolo ${code}`);
+      assert.ok(!JSON.stringify(json).includes('ERRMSG-YOLO-SENTINEL'), 'result 无异常原文');
+      assert.ok(!r.stdout.includes('ERRMSG-YOLO-SENTINEL'), 'stdout 无异常原文');
+      const logs = fake.logs.map((l) => l.msg).join('\n');
+      assert.ok(logs.includes(`mode failed code=${code}`), `log 含受控码 ${code}`);
+      assert.ok(!logs.includes('ERRMSG-YOLO-SENTINEL'), 'log 无异常原文');
+    }
+  });
+});
+
+test('票04 接缝 不带 mode 的 create 与 send 失败仍为 bridge-error（语义不变）', async () => {
+  await withSeamBridge(async ({ env, fake }) => {
+    // create 不带 mode：即便上游抛 not-granted，也不保留码（只有 create+mode 才保留）。
+    fake.setBehavior('createSession', throwHostError('not-granted'));
+    const cr = await runCli(['create', '--host', 'zcode', '--prompt', 'plain'],
+      { dataDir: env.dataDir });
+    assert.equal(cr.code, 0, cr.stdout);
+    assert.equal(parseSingleJson(cr).errorCode, 'bridge-error');
+
+    // send 失败仍为 bridge-error。
+    fake.setBehavior('sendToSession', throwHostError('not-granted'));
+    const sd = await runCli(['send', 'zcode:s1', '--prompt', 'plain'], { dataDir: env.dataDir });
+    assert.equal(sd.code, 0, sd.stdout);
+    assert.equal(parseSingleJson(sd).errorCode, 'bridge-error');
+  });
 });

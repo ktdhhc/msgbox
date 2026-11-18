@@ -1,4 +1,4 @@
-// msgbox-bridge v0.2.0 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+// msgbox-bridge v0.2.1 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
 //
 // 与 0.1.0 测试桥的区别（票据 03）：
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
@@ -30,8 +30,10 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.2.0';
-const CAPABILITIES = ['sessions.read', 'sessions.write'];
+const PLUGIN_VERSION = '0.2.1';
+// hosts 输出报告的是「清单声明的能力」，不是已授权状态：
+// fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
+const CAPABILITIES = ['sessions.read', 'sessions.write', 'sessions.fullAccess'];
 
 // 事件类型：与 hub src/protocol.js 的 EVENTS 常量保持一致（hub 只接受表内类型）。
 const EVENT_TYPES = Object.freeze({
@@ -71,11 +73,12 @@ const TIMINGS = Object.freeze({
 
 const CONTROLLED_CODE_RE = /^[a-z][a-z0-9-]{0,63}$/;
 
-// ctx.sessions.* 异常的已知错误码（顺手修，复审建议）：能力模型观测值
-// 'not-granted'，其余为能力调用的常规词汇；未知码一律归 internal，
-// 宿主自由文本不进日志与回执。宿主新码出现时在此扩充。
+// ctx.sessions.* 异常的已知错误码：能力模型观测值与 session-control 的稳定码；
+// 未知码一律归 internal，宿主自由文本不进日志与回执。票04 补 yolo/插件项目
+// 相关码：not-declared / forbidden / incompatible / conflict / limit-exceeded。
 const HOST_SESSION_ERROR_CODES = Object.freeze(new Set([
   'not-granted',
+  'not-declared',
   'invalid-input',
   'not-found',
   'busy',
@@ -83,6 +86,10 @@ const HOST_SESSION_ERROR_CODES = Object.freeze(new Set([
   'timeout',
   'cancelled',
   'unsupported',
+  'forbidden',
+  'incompatible',
+  'conflict',
+  'limit-exceeded',
 ]));
 
 // 每个请求独立短连接（keepAlive=false）：避免持续复用的 keep-alive 连接
@@ -440,6 +447,9 @@ export function createBridge(ctx, options = {}) {
     };
     const model = optString(input.model);
     if (model !== undefined) out.model = model;
+    // 票04：create --mode 原样透传给 createSession.mode（CLI 已保证与 project 互斥）。
+    const mode = optString(input.mode);
+    if (mode !== undefined) out.mode = mode;
     if (input.project !== undefined && input.project !== null) {
       out.project = await resolveProject(input.project);
     }
@@ -459,6 +469,23 @@ export function createBridge(ctx, options = {}) {
     if (model !== undefined) out.model = model;
     const res = await callSession('sendToSession', out);
     return withSendStatus(withHostSessionRef(res));
+  }
+
+  // 票04：mode → ctx.sessions.setPermissionMode({sessionId, mode, requestId})。
+  // sessionId 沿用去 zcode: 前缀规则；requestId 用 hub 下发的当前 attempt；
+  // 回执 {status:'accepted'|'unchanged'} 附 requestId 原样回报。
+  async function runMode(task, input) {
+    const mode = reqString(input.mode);
+    if (!['build', 'guarded', 'yolo'].includes(mode)) throw controlled(CODE.INVALID_INPUT);
+    const out = {
+      sessionId: toSessionId(reqString(input.session)),
+      mode,
+      requestId: reqString(task.requestId),
+    };
+    const res = await callSession('setPermissionMode', out);
+    return res && typeof res === 'object' && typeof res.requestId !== 'string'
+      ? { ...res, requestId: task.requestId }
+      : res;
   }
 
   function waitOperationOf(op) {
@@ -508,6 +535,8 @@ export function createBridge(ctx, options = {}) {
         return runCreate(task, input);
       case 'send':
         return runSend(task, input);
+      case 'mode':
+        return runMode(task, input);
       case 'wait':
         return runWait(input);
       default:

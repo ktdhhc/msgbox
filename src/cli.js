@@ -23,6 +23,7 @@ import {
   clientErrorBody,
   isSafeSessionRef,
   isTerminalStatus,
+  isValidMode,
 } from './protocol.js';
 
 const USAGE =
@@ -30,8 +31,9 @@ const USAGE =
   'models --host <h> [--query <q>] | ' +
   'list --host <h> [--query <q>] [--project <id>] [--limit <n>] | ' +
   'read <session> [--messages] [--limit <n>] | ' +
-  'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] | ' +
+  'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] | ' +
   'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] | ' +
+  'mode <session> <build|guarded|yolo> | ' +
   'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | task <taskId> | ' +
   'watch <session> | unwatch <session> | events [--since <id>] | ' +
   'ask "<问题>" [--session <session>]';
@@ -42,7 +44,7 @@ const FLAG_WITH_VALUE = new Set([
 ]);
 
 const COMMANDS = Object.freeze([
-  'status', 'hosts', 'projects', 'models', 'list', 'read', 'create', 'send',
+  'status', 'hosts', 'projects', 'models', 'list', 'read', 'create', 'send', 'mode',
   'wait', 'task', 'watch', 'unwatch', 'events', 'ask',
 ]);
 
@@ -318,6 +320,15 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
     input.prompt = p.prompt;
   }
   if (action === 'create') {
+    // 票04：--mode 与显式 --project 互斥。带 mode 必须省略 --project，
+    // 否则 CLI 在提交写任务前拒绝（无法核实显式项目是否插件项目）。
+    if (flags.mode !== undefined) {
+      if (!isValidMode(flags.mode)) return emitError(ERRORS.INVALID_INPUT);
+      if (flags.project !== undefined) {
+        return emitError(CLIENT_ERRORS.MODE_REQUIRES_PLUGIN_PROJECT);
+      }
+      input.mode = flags.mode;
+    }
     if (flags.project !== undefined) input.project = flags.project;
     if (flags.model !== undefined) input.model = flags.model;
   }
@@ -378,6 +389,34 @@ function filterModels(body, flags) {
       && (String(m.providerName ?? '').includes(q) || String(m.modelId ?? '').includes(q)),
   );
   return { ...body, result: { ...body.result, models: hit } };
+}
+
+const MODE_HELP = [
+  'msgbox mode <session> <build|guarded|yolo> — 切换插件项目会话的权限模式。',
+  'build：默认，按规则询问、变更前确认。',
+  'guarded：自主执行，普通操作免确认，危险操作前单次确认。',
+  'yolo：完全访问，不再询问。',
+  '仅限插件项目内的会话；yolo 需插件清单声明 sessions.fullAccess 且用户已授权。',
+  '0.2.1 新增 sessions.fullAccess 后旧授权回到待授权状态，需在 ZCode 里重新授权后 yolo 才可用。',
+  'plan 是宿主单独开关，插件接口不开放。',
+].join(' ');
+
+/** 票04：mode <session> <mode> → /api/call action=mode；host 由会话前缀派生。 */
+async function cmdMode(conn, flags, positional) {
+  if (positional.length !== 2) return emitError(ERRORS.INVALID_INPUT);
+  const [session, mode] = positional;
+  if (!isSafeSessionRef(session) || !isValidMode(mode)) return emitError(ERRORS.INVALID_INPUT);
+  const i = session.indexOf(':');
+  const host = session.slice(0, i);
+  const waitMs = callWaitMs();
+  const r = await callHub(conn, {
+    method: 'POST',
+    route: '/api/call',
+    body: { host, action: 'mode', input: { session, mode }, waitMs },
+    timeoutMs: waitMs + 5_000,
+  });
+  emit(r.body);
+  return r.exitCode;
 }
 
 // ---- wait（主管裁定：taskId 只等 RPC 回执；operation 原样传桥）-------------
@@ -487,6 +526,12 @@ export async function run(args = []) {
     return serve(rest);
   }
 
+  // 票04：mode --help 不依赖 hub 在线（用法错误/帮助不校验连接）。
+  if (command === 'mode' && rest.length === 1 && (rest[0] === '--help' || rest[0] === '-h')) {
+    emit({ ok: true, usage: MODE_HELP });
+    return 0;
+  }
+
   const flags = {};
   const positional = [];
   for (let i = 0; i < rest.length; i++) {
@@ -530,6 +575,8 @@ export async function run(args = []) {
       return cmdCall(conn, flags, positional, 'create');
     case 'send':
       return cmdCall(conn, flags, positional, 'send');
+    case 'mode':
+      return cmdMode(conn, flags, positional);
     case 'wait':
       return cmdWait(conn, flags, positional);
     case 'task':
