@@ -557,48 +557,55 @@ test('02.6 hub 级 webhook 未配置时 pump 仍安全（不发送不报错）',
   }
 });
 
-// ---- 02.6 配置读取：环境优先、注册表回退（全部用桩）--------------------------
+// ---- 02.A 配置读取优先级：Windows 逐项注册表优先、非 Windows 只读环境（全用桩）------
 
-test('02.6 resolveWebhookConfig：进程环境优先，缺失项回退注册表桩', () => {
-  const regCalls = [];
-  const readRegistry = (name) => {
-    regCalls.push(name);
+test('02.A resolveWebhookConfig：Windows 注册表胜出、缺失回退环境；非 Windows 只读环境', () => {
+  const regBoth = (name) => {
     if (name === 'GROK_WEBHOOK_URL') return 'https://reg.example/hook';
     if (name === 'GROK_WEBHOOK_KEY') return 'reg-key-value';
     return null;
   };
+  const both = {
+    GROK_WEBHOOK_URL: 'https://env.example/hook',
+    GROK_WEBHOOK_KEY: 'env-key',
+  };
 
-  // 环境齐全：注册表不被调用。
-  regCalls.length = 0;
-  let cfg = resolveWebhookConfig({
-    env: { GROK_WEBHOOK_URL: 'https://env.example/hook', GROK_WEBHOOK_KEY: 'env-key' },
-    readRegistry,
-  });
-  assert.deepEqual(cfg, { url: 'https://env.example/hook', key: 'env-key' });
-  assert.deepEqual(regCalls, []);
-
-  // 环境只有 URL：key 回退注册表。
-  regCalls.length = 0;
-  cfg = resolveWebhookConfig({ env: { GROK_WEBHOOK_URL: 'https://env.example/hook' }, readRegistry });
-  assert.deepEqual(cfg, { url: 'https://env.example/hook', key: 'reg-key-value' });
-  assert.deepEqual(regCalls, ['GROK_WEBHOOK_KEY']);
-
-  // 环境为空：两项都回退注册表。
-  regCalls.length = 0;
-  cfg = resolveWebhookConfig({ env: {}, readRegistry });
+  // Windows：两处都有值 → 注册表胜出。
+  let cfg = resolveWebhookConfig({ platform: 'win32', env: both, readRegistry: regBoth });
   assert.deepEqual(cfg, { url: 'https://reg.example/hook', key: 'reg-key-value' });
-  assert.deepEqual(regCalls.sort(), ['GROK_WEBHOOK_KEY', 'GROK_WEBHOOK_URL']);
 
-  // 环境与注册表都不足：返回 null（不抛错）。
-  cfg = resolveWebhookConfig({ env: {}, readRegistry: () => null });
-  assert.equal(cfg, null);
-
-  // 环境空字符串视为缺失。
+  // Windows：注册表只有 URL → key 回退进程环境。
   cfg = resolveWebhookConfig({
-    env: { GROK_WEBHOOK_URL: '', GROK_WEBHOOK_KEY: '' },
-    readRegistry: () => null,
+    platform: 'win32', env: both,
+    readRegistry: (name) => (name === 'GROK_WEBHOOK_URL' ? 'https://reg.example/hook' : null),
   });
-  assert.equal(cfg, null);
+  assert.deepEqual(cfg, { url: 'https://reg.example/hook', key: 'env-key' });
+
+  // 非 Windows：绝不调用注册表，只读进程环境（解析为 {url, key}）。
+  let regCalled = false;
+  cfg = resolveWebhookConfig({
+    platform: 'linux', env: both,
+    readRegistry: () => { regCalled = true; return 'https://must-not-use/hook'; },
+  });
+  assert.equal(regCalled, false);
+  assert.deepEqual(cfg, { url: 'https://env.example/hook', key: 'env-key' });
+
+  // 注入值（测试用）逐项优先于注册表与环境。
+  cfg = resolveWebhookConfig({
+    platform: 'win32', url: 'https://injected.example/hook', key: 'injected-key',
+    env: both, readRegistry: regBoth,
+  });
+  assert.deepEqual(cfg, { url: 'https://injected.example/hook', key: 'injected-key' });
+
+  // 都不足 → null；空串视为缺失。
+  assert.equal(resolveWebhookConfig({ platform: 'win32', env: {}, readRegistry: () => null }), null);
+  assert.equal(
+    resolveWebhookConfig({
+      platform: 'win32', env: { GROK_WEBHOOK_URL: '', GROK_WEBHOOK_KEY: '' },
+      readRegistry: () => null,
+    }),
+    null,
+  );
 });
 
 test('02.6 注册表解析器：成功/缺失/异常均受控，输出不外泄', () => {
@@ -641,4 +648,247 @@ test('02.6 直接注入 url/key 时不读环境与注册表', async () => {
     assert.equal(r.reason, 'queued'); // FAKE_URL 端口 1 发送失败 → 入队
     assert.equal(env.wh.isConfigured(), true);
   } finally { await env.stop(); }
+});
+
+// ---- 02.A 配置可刷新：TTL、失败即失效、换地址、4xx 有限重试、脱敏 --------------
+
+/** 可变配置源 + 注册表桩：改 source 即模拟用户换地址/密钥，绝不读真实注册表。 */
+function mutableReader(source) {
+  return (name) => {
+    if (name === 'GROK_WEBHOOK_URL') return source.url;
+    if (name === 'GROK_WEBHOOK_KEY') return source.key;
+    return null;
+  };
+}
+
+test('02.A 缓存 TTL：窗口内仍用旧地址，到期后下一次发送用新地址/密钥', async () => {
+  const store = new Store({ dbPath: ':memory:' });
+  const log = makeLogCollector();
+  const clock = createClock(3_000_000);
+  const a = await startFakeWebhook();
+  const b = await startFakeWebhook();
+  const source = { url: a.url, key: 'key-A' };
+  const wh = createWebhook({
+    store, log, now: clock.now, platform: 'win32', env: {},
+    reader: mutableReader(source), configTtlMs: 60_000, debounceMs: 0,
+  });
+  try {
+    const r1 = await wh.onEvent({ type: 'agent.ask' });
+    assert.equal(r1.woke, true);
+    assert.equal(a.callCount, 1);
+    assert.equal(a.requests[0].authorization, 'Bearer key-A');
+
+    source.url = b.url;
+    source.key = 'key-B';
+    const r2 = await wh.onEvent({ type: 'agent.ask' }); // TTL 内：仍缓存 A
+    assert.equal(r2.woke, true);
+    assert.equal(a.callCount, 2);
+    assert.equal(b.callCount, 0);
+
+    clock.advance(60_000); // 到期
+    const r3 = await wh.onEvent({ type: 'agent.ask' });
+    assert.equal(r3.woke, true);
+    assert.equal(b.callCount, 1);
+    assert.equal(b.requests[0].authorization, 'Bearer key-B');
+  } finally { store.close(); await a.stop(); await b.stop(); }
+});
+
+test('02.A 首次未配置（null 缓存）到期后补齐配置可恢复', async () => {
+  const store = new Store({ dbPath: ':memory:' });
+  const log = makeLogCollector();
+  const clock = createClock(4_000_000);
+  const a = await startFakeWebhook();
+  const source = { url: null, key: null };
+  const wh = createWebhook({
+    store, log, now: clock.now, platform: 'win32', env: {},
+    reader: mutableReader(source), configTtlMs: 60_000, debounceMs: 0,
+  });
+  try {
+    const r1 = await wh.onEvent({ type: 'agent.ask' });
+    assert.equal(r1.reason, 'unconfigured');
+    assert.equal(log.entries.some((l) => l.code === 'webhook.unconfigured'), true);
+
+    source.url = a.url;
+    source.key = 'k';
+    const r2 = await wh.onEvent({ type: 'agent.ask' }); // TTL 内仍缓存 null
+    assert.equal(r2.reason, 'unconfigured');
+    assert.equal(a.callCount, 0);
+
+    clock.advance(60_000);
+    const r3 = await wh.onEvent({ type: 'agent.ask' });
+    assert.equal(r3.woke, true);
+    assert.equal(a.callCount, 1);
+  } finally { store.close(); await a.stop(); }
+});
+
+test('02.A 400 立即作废缓存：下一次重试用替换后的地址/密钥（不受 TTL 限制）', async () => {
+  const store = new Store({ dbPath: ':memory:' });
+  const log = makeLogCollector();
+  const clock = createClock(5_000_000);
+  const a = await startFakeWebhook({ respond: () => ({ status: 400 }) });
+  const b = await startFakeWebhook({ respond: () => ({ status: 200 }) });
+  const source = { url: a.url, key: 'key-A' };
+  const wh = createWebhook({
+    store, log, now: clock.now, platform: 'win32', env: {},
+    reader: mutableReader(source), configTtlMs: 600_000, debounceMs: 0,
+    backoffMs: () => 10,
+  });
+  try {
+    const r = await wh.onEvent({ type: 'agent.ask' });
+    assert.equal(r.reason, 'queued');
+    assert.equal(a.callCount, 1);
+
+    source.url = b.url;
+    source.key = 'key-B';
+    clock.advance(10); // 到重试时间，TTL 远未到
+    const out = await wh.pump();
+    assert.equal(out.sent, 1);
+    assert.equal(b.callCount, 1);
+    assert.equal(b.requests[0].authorization, 'Bearer key-B');
+  } finally { store.close(); await a.stop(); await b.stop(); }
+});
+
+test('02.A 400/401/403/404：首次失败后最多额外重试 3 次，仍失败则 gave-up 终态', async () => {
+  for (const status of [400, 401, 403, 404]) {
+    const store = new Store({ dbPath: ':memory:' });
+    const log = makeLogCollector();
+    const clock = createClock(6_000_000);
+    const fake = await startFakeWebhook({ respond: () => ({ status }) });
+    const wh = createWebhook({
+      store, log, url: fake.url, key: 'k', now: clock.now,
+      debounceMs: 0, backoffMs: () => 10, configTtlMs: 60_000,
+    });
+    try {
+      const r = await wh.onEvent({ type: 'agent.ask' });
+      assert.equal(r.reason, 'queued');
+      assert.equal(fake.callCount, 1);
+      for (let i = 0; i < 5; i++) { clock.advance(20); await wh.pump(); }
+
+      assert.equal(fake.callCount, 4, `status ${status}: 首次 + 3 次重试 = 4 次发送`);
+      const row = store.db.prepare('SELECT * FROM webhook_queue ORDER BY id DESC LIMIT 1').get();
+      assert.equal(row.status, 'gave-up');
+      const gave = log.entries.find((l) => l.code === 'webhook.gave-up');
+      assert.ok(gave, '记 webhook.gave-up');
+      assert.equal(gave.httpStatus, status);
+      assert.equal(gave.attempts, 4);
+      const calls = fake.callCount;
+      clock.advance(1000);
+      await wh.pump();
+      assert.equal(fake.callCount, calls, 'gave-up 后不再发送');
+    } finally { store.close(); await fake.stop(); }
+  }
+});
+
+test('02.A 同泵批次：前一条失败后，后一条发送重新取配置', async () => {
+  const store = new Store({ dbPath: ':memory:' });
+  const log = makeLogCollector();
+  const clock = createClock(7_000_000);
+  const a = await startFakeWebhook({ respond: () => ({ status: 400 }) });
+  const b = await startFakeWebhook({ respond: () => ({ status: 200 }) });
+  const source = { url: a.url, key: 'key-A' };
+  const wh = createWebhook({
+    store, log, now: clock.now, platform: 'win32', env: {},
+    reader: mutableReader(source), configTtlMs: 600_000, debounceMs: 0,
+    backoffMs: () => 10,
+  });
+  try {
+    for (const dk of ['k1', 'k2']) {
+      store.enqueueWebhook({
+        dedupeKey: dk, payload: { type: 'agent.ask' }, now: clock.now(),
+        dueAt: clock.now() + 1000, nextSendAt: clock.now(), attempts: 1,
+      });
+    }
+    a.setRespond(() => { source.url = b.url; source.key = 'key-B'; return { status: 400 }; });
+
+    const out = await wh.pump();
+    assert.equal(a.callCount, 1);
+    assert.equal(b.callCount, 1);
+    assert.equal(out.sent, 1);
+    assert.equal(out.failed, 1);
+    assert.equal(b.requests[0].authorization, 'Bearer key-B');
+  } finally { store.close(); await a.stop(); await b.stop(); }
+});
+
+test('02.A 5xx 与网络错误也使缓存失效；异常原文不进日志与队列', async () => {
+  const ERR_MARK = 'ERR-SENTINEL-02a-network';
+  // 网络错误：注入 fetchImpl 抛异常（原文含哨兵），换配置后成功。
+  {
+    const store = new Store({ dbPath: ':memory:' });
+    const log = makeLogCollector();
+    const clock = createClock(8_000_000);
+    const source = { url: 'http://old.invalid/hook', key: 'old-key' };
+    const used = [];
+    let failNext = true;
+    const fetchImpl = async (u) => {
+      if (failNext) { failNext = false; throw new Error(ERR_MARK); }
+      used.push(u);
+      return { status: 200, arrayBuffer: async () => new ArrayBuffer(0) };
+    };
+    const wh = createWebhook({
+      store, log, now: clock.now, platform: 'win32', env: {},
+      reader: mutableReader(source), configTtlMs: 600_000, debounceMs: 0,
+      backoffMs: () => 10, fetchImpl,
+    });
+    try {
+      const r = await wh.onEvent({ type: 'agent.ask' });
+      assert.equal(r.reason, 'queued'); // 网络错误入队
+      source.url = 'http://new.invalid/hook';
+      clock.advance(10);
+      const out = await wh.pump();
+      assert.equal(out.sent, 1);
+      assert.deepEqual(used, ['http://new.invalid/hook']);
+      const logText = JSON.stringify(log.entries);
+      assert.equal(logText.includes(ERR_MARK), false, '异常原文不进日志');
+      assert.equal(JSON.stringify(store.db.prepare('SELECT * FROM webhook_queue').all()).includes(ERR_MARK), false);
+    } finally { store.close(); }
+  }
+  // 5xx：换地址后下一次发送使用新配置。
+  {
+    const store = new Store({ dbPath: ':memory:' });
+    const log = makeLogCollector();
+    const clock = createClock(9_000_000);
+    const a = await startFakeWebhook({ respond: () => ({ status: 500 }) });
+    const b = await startFakeWebhook({ respond: () => ({ status: 200 }) });
+    const source = { url: a.url, key: 'key-A' };
+    const wh = createWebhook({
+      store, log, now: clock.now, platform: 'win32', env: {},
+      reader: mutableReader(source), configTtlMs: 600_000, debounceMs: 0,
+      backoffMs: () => 10,
+    });
+    try {
+      const r = await wh.onEvent({ type: 'agent.ask' });
+      assert.equal(r.reason, 'queued');
+      source.url = b.url;
+      clock.advance(10);
+      const out = await wh.pump();
+      assert.equal(out.sent, 1);
+      assert.equal(b.callCount, 1);
+    } finally { store.close(); await a.stop(); await b.stop(); }
+  }
+});
+
+test('02.A gave-up 日志与队列脱敏：URL/key 不出现，gave-up 仅含受控字段', async () => {
+  const URL_MARK = 'URL-SENTINEL-02a';
+  const KEY_MARK = 'KEY-SENTINEL-02a';
+  const store = new Store({ dbPath: ':memory:' });
+  const log = makeLogCollector();
+  const clock = createClock(10_000_000);
+  const fake = await startFakeWebhook({ respond: () => ({ status: 403 }) });
+  const wh = createWebhook({
+    store, log, url: `${fake.url}/${URL_MARK}`, key: KEY_MARK, now: clock.now,
+    debounceMs: 0, backoffMs: () => 10, configTtlMs: 60_000,
+  });
+  try {
+    await wh.onEvent({ type: 'agent.ask' });
+    for (let i = 0; i < 5; i++) { clock.advance(20); await wh.pump(); }
+    const gave = log.entries.find((l) => l.code === 'webhook.gave-up');
+    assert.ok(gave);
+    assert.deepEqual(Object.keys(gave).sort(), ['attempts', 'code', 'httpStatus']);
+    const logText = JSON.stringify(log.entries);
+    assert.equal(logText.includes(URL_MARK), false);
+    assert.equal(logText.includes(KEY_MARK), false);
+    const qText = JSON.stringify(store.db.prepare('SELECT * FROM webhook_queue').all());
+    assert.equal(qText.includes(URL_MARK), false);
+    assert.equal(qText.includes(KEY_MARK), false);
+  } finally { store.close(); await fake.stop(); }
 });

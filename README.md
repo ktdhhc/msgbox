@@ -65,7 +65,7 @@ msgbox ask "<问题>" [--session <session>]          宿主 agent 主动找 Grok
 | 冷启动重试 | 最多 3 次 | send 明确 rejected 才整次重试，间隔 5 秒 |
 | webhook 防抖 | 60 秒 | 键 = 会话引用 + 事件类型 |
 | webhook 重试退避 | 1s·2^(n-1)，封顶 5 分钟 | 24 小时自首次入队算起，到期放弃 |
-| webhook 配置读取 | 进程环境优先 | 缺失回退注册表 `HKCU\Environment` 的 `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY`；每进程读一次 |
+| webhook 配置读取 | Windows 逐项注册表优先 | `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY` 两处都有值时以注册表 `HKCU\Environment` 为准，缺失回退进程环境；非 Windows 只读进程环境。缓存最多 60 秒，任一次发送失败立即重读，改地址/密钥无需重启 hub |
 
 `read`/`send` 未给 `--host` 时从会话引用的 `<host>:` 前缀派生宿主。
 
@@ -128,7 +128,8 @@ msgbox wait '{"session":{…},"sessionId":"…","commandId":"…"}' --host zcode
 - create/send 成功回执后，hub 持久化该会话的 awaitingIdle；该会话后续 `idle` 或 `needs_attention` 事件**叫醒一次并清除其全部 awaitingIdle**（一次事件收尾多个排队任务）。wait/list/read/projects 不置位。
 - 防抖：同会话同类型 60 秒内合并为一次 POST；合并不删事件历史（`msgbox events` 完整保留）。
 - webhook 正文：`{"type","session","summary","suggestedAction","at"}`，`summary` 为受控短语，**不含会话全文**；Grok 需要细节时自己 `msgbox read` 或 `msgbox events --since <id>`。认证为 `Authorization: Bearer <GROK_WEBHOOK_KEY>`。
-- 发送失败（HTTP 非 2xx、超时、连接异常）入 SQLite 队列，指数退避重试，hub 重启后自动补发；自首次入队 24 小时后放弃并记受控日志。队列只存 POST 正文，不存 URL/key。
+- 配置在每次发送前解析：Windows 上 `GROK_WEBHOOK_URL`/`GROK_WEBHOOK_KEY` 以注册表 `HKCU\Environment` 为准、缺失回退进程环境（非 Windows 只读进程环境）；缓存最多 60 秒，任一次发送非 2xx 或网络错误立即作废缓存并重新读取。更换 webhook 地址/密钥后下一次发送即生效，无需重启 hub。
+- 发送失败（HTTP 非 2xx、超时、连接异常）入 SQLite 队列；5xx 与网络错误按指数退避重试，自首次入队 24 小时后放弃。400/401/403/404 每次重试前重读配置，最多额外重试 3 次，仍失败则结束该队列项（记受控日志 `webhook.gave-up`，带 httpStatus/attempts），后续补发（含重启后）不再发送。hub 重启后其余未决项自动补发。队列只存 POST 正文，不存 URL/key。
 - 未配置 `GROK_WEBHOOK_URL`/`GROK_WEBHOOK_KEY` 时：只记日志、不报错、不发 POST，事件与 ask 照常工作。
 
 ## 7. 隔离测试
@@ -212,5 +213,5 @@ node C:\1projects\message_box\msgbox\bin\msgbox.mjs status   # hub 是否在跑�
 ```
 
 - 运行文件在 `%USERPROFILE%\.msgbox\`（`hub.json` 令牌、`msgbox.sqlite`、`logs\`）。
-- 修改了 `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY` 后，先停止再重新启动 hub。
+- 修改了 `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY` 后无需重启 hub：配置缓存最多 60 秒，发送失败会立即重读（见 §6）。
 - hub 重启后，ZCode 桥会在 30 秒内自动重新连上，不用重启 ZCode。
