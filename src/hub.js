@@ -41,6 +41,7 @@ import {
   isControlledCode,
   parseWatchKinds,
   attentionKindOf,
+  HOST_COLD_START_REASONS,
 } from './protocol.js';
 
 const LOG_FIELDS = new Set([
@@ -294,7 +295,8 @@ export function createHub(options = {}) {
     pollIntervalMs: options.pollIntervalMs ?? 100,
     longPollMaxMs: options.longPollMaxMs ?? DEFAULTS.LONG_POLL_MAX_MS,
     maxBodyBytes: options.maxBodyBytes ?? DEFAULTS.MAX_BODY_BYTES,
-    coldStartReasons: options.coldStartReasons ?? ['*'],
+    // 默认按宿主：只有 zcode 做冷启动重试（Claude 的拒绝是确定性的）。
+    coldStartReasons: options.coldStartReasons ?? HOST_COLD_START_REASONS,
     // /api/call 等待（票02 02.1）：默认 30 秒、上限 60 秒，测试可注入缩短。
     callWaitDefaultMs: options.callWaitDefaultMs ?? DEFAULTS.CALL_WAIT_DEFAULT_MS,
     callWaitMaxMs: options.callWaitMaxMs ?? DEFAULTS.CALL_WAIT_MAX_MS,
@@ -471,6 +473,7 @@ export function createHub(options = {}) {
       const result = body.result && typeof body.result === 'object' ? body.result : null;
       const decision = classifyReceipt(task.action, result, {
         coldStartReasons: config.coldStartReasons,
+        host: task.host,
       });
       if (decision === RETRY.NEW_REQUEST_ID) {
         // B2（复审）：把最终结构化回执传入重试方法，耗尽终结时一并保存。

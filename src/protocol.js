@@ -243,11 +243,32 @@ export const RETRY = Object.freeze({
   NONE: 'none',
 });
 
-// 冷启动原因表：默认通配 `*`（主管裁定）。可配置精确码表以收紧。
+// 冷启动原因表：通配 `*` 或精确码表。hub 默认按宿主给表（见 HOST_COLD_START_REASONS）。
 export const COLD_START_REASONS = Object.freeze(['*']);
+
+// 默认只有 ZCode 有冷启动（冷会话首发被拒、数秒后重发成功，已实测）；Claude 桥
+// 的拒绝都是确定性的（如新建会话被桌面端拒绝），不重试。
+export const HOST_COLD_START_REASONS = Object.freeze({ zcode: Object.freeze(['*']) });
+
+// 明确不会自己恢复的原因：即使命中通配也不重试。
+export const NON_RETRYABLE_REASONS = Object.freeze([
+  'denied', 'forbidden', 'unsupported', 'not-found', 'not-granted', 'not-declared',
+  'invalid-input', 'unauthorized',
+]);
+
+/** 解析某宿主适用的原因表：数组＝对所有宿主；对象＝按宿主取，缺省为空（不重试）。 */
+export function coldStartTableFor(host, reasonTable = COLD_START_REASONS) {
+  if (Array.isArray(reasonTable) || typeof reasonTable === 'string') return reasonTable;
+  if (reasonTable && typeof reasonTable === 'object') {
+    const t = typeof host === 'string' ? reasonTable[host] : undefined;
+    return Array.isArray(t) ? t : [];
+  }
+  return [];
+}
 
 export function isColdStartReason(reason, reasonTable = COLD_START_REASONS) {
   const table = Array.isArray(reasonTable) ? reasonTable : [reasonTable];
+  if (typeof reason === 'string' && NON_RETRYABLE_REASONS.includes(reason)) return false;
   if (table.includes('*')) return true;
   return typeof reason === 'string' && table.includes(reason);
 }
@@ -273,7 +294,7 @@ function normalizeReceiptStatus(result) {
  * - 其他动作 → NONE。
  */
 export function classifyReceipt(action, result, options = {}) {
-  const coldStartReasons = options.coldStartReasons ?? COLD_START_REASONS;
+  const coldStartReasons = coldStartTableFor(options.host, options.coldStartReasons ?? COLD_START_REASONS);
   const r = result && typeof result === 'object' ? result : {};
   const reason = typeof r.reason === 'string' ? r.reason : undefined;
 

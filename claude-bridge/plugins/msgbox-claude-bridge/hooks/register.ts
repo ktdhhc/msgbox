@@ -220,6 +220,9 @@ async function pullOnce($: any) {
     const now = await $.clock.now()
     if (!helloed.has(DUTY_BRIDGE) || now - lastHelloAt > HEARTBEAT_EVERY_MS) {
       await hello($, DUTY_BRIDGE, ['sessions.read', 'sessions.send'])
+      // The duty session also keeps the shared event identity alive, so `msgbox status`
+      // shows claude-events online while Claude Code is running with a duty session.
+      await hello($, EVENT_BRIDGE, ['events'])
       lastHelloAt = now
     }
     const body = await hubPost($, '/bridge/pull', { bridgeId: DUTY_BRIDGE, waitMs: 0 })

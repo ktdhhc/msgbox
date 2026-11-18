@@ -75,7 +75,7 @@ msgbox notify "<内容>" [--session <session>]       宿主 agent 主动汇报/�
 | `list/read` limit | 1–200 | 与正式桥单页上限一致；缺省由宿主决定 |
 | 领取超时重派 | 60 秒 | 以原 requestId 重派 |
 | 任务总寿命 | 24 小时 | 到期 `expired` |
-| 冷启动重试 | 最多 3 次 | send 明确 rejected 才整次重试，间隔 5 秒 |
+| 冷启动重试 | 最多 3 次 | 仅 zcode：send/create 明确 rejected 才整次重试，间隔 5 秒；`denied`/`forbidden`/`unsupported`/`not-granted` 等确定性原因不重试；claude 宿主不重试 |
 | webhook 防抖 | 60 秒 | 键 = 会话引用 + 事件类型 |
 | webhook 重试退避 | 1s·2^(n-1)，封顶 5 分钟 | 24 小时自首次入队算起，到期放弃 |
 | webhook 配置读取 | Windows 逐项注册表优先 | `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY` 两处都有值时以注册表 `HKCU\Environment` 为准，缺失回退进程环境；非 Windows 只读进程环境。成功路径最多缓存 60 秒，任一次非 2xx 或网络错误立即作废缓存、下次发送前重读，无需重启 hub |

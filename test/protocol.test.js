@@ -20,6 +20,7 @@ import {
   EVENTS,
   SESSION_REF_FIELD,
   classifyReceipt,
+  HOST_COLD_START_REASONS,
   validateCallInput,
   sessionRefForAction,
   MODES,
@@ -145,6 +146,29 @@ test('send 回执分类：明确 rejected 才换新 ID，unknown 原 ID 对账',
   assert.equal(classifyReceipt('send', { status: 'unknown' }), RETRY.SAME_REQUEST_ID);
   assert.equal(classifyReceipt('send', { status: 'accepted', accepted: 'start_now' }), RETRY.NONE);
   assert.equal(classifyReceipt('send', {}), RETRY.NONE);
+});
+
+test('冷启动按宿主：默认只 zcode 重试；确定性原因即使通配也不重试', () => {
+  const byHost = HOST_COLD_START_REASONS;
+  assert.equal(
+    classifyReceipt('send', { status: 'rejected', reason: 'whatever' }, { coldStartReasons: byHost, host: 'zcode' }),
+    RETRY.NEW_REQUEST_ID,
+  );
+  assert.equal(
+    classifyReceipt('send', { status: 'rejected', reason: 'whatever' }, { coldStartReasons: byHost, host: 'claude' }),
+    RETRY.NONE,
+  );
+  assert.equal(
+    classifyReceipt('create', { creation: 'rejected', reason: 'denied' }, { coldStartReasons: byHost, host: 'claude' }),
+    RETRY.NONE,
+  );
+  for (const reason of ['denied', 'forbidden', 'unsupported', 'not-granted']) {
+    assert.equal(
+      classifyReceipt('send', { status: 'rejected', reason }, { coldStartReasons: ['*'], host: 'zcode' }),
+      RETRY.NONE,
+      reason,
+    );
+  }
 });
 
 test('create 回执分类：仅明确 creation=rejected 才换新 ID；已创建或部分成功保守不重试', () => {
