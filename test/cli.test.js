@@ -445,7 +445,9 @@ test('02.2 watch / unwatch / events / ask 输出契约正确', async () => {
 
 test('02.2 serve 就绪输出一条 JSON；运行日志不混入 stdout；SIGINT 优雅退出', async () => {
   const dir = tempDir('serve');
-  const child = spawn(process.execPath, [BIN, 'serve'], {
+  // --port 0：随机端口隔离，避免与真实 hub 占用的 47831 冲突；就绪 JSON 里的
+  // port 字段是 hub 用 server.address().port 得到的实际端口，供下方假桥交互使用。
+  const child = spawn(process.execPath, [BIN, 'serve', '--port', '0'], {
     cwd: path.dirname(BIN),
     env: { MSGBOX_DATA_DIR: dir },
     stdio: ['ignore', 'pipe', 'pipe'],
