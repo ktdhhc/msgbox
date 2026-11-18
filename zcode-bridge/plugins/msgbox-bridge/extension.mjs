@@ -31,7 +31,9 @@ import path from 'node:path';
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
 const PLUGIN_VERSION = '0.2.1';
-const CAPABILITIES = ['sessions.read', 'sessions.write'];
+// hosts 输出报告的是「清单声明的能力」，不是已授权状态：
+// fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
+const CAPABILITIES = ['sessions.read', 'sessions.write', 'sessions.fullAccess'];
 
 // 事件类型：与 hub src/protocol.js 的 EVENTS 常量保持一致（hub 只接受表内类型）。
 const EVENT_TYPES = Object.freeze({

@@ -84,7 +84,7 @@ msgbox send zcode:s1 --prompt "again" --model vendor/glm-4.5-air
 
 - `build`（默认）：按规则询问，变更前确认。
 - `guarded`：自主执行，普通操作免确认，危险操作前单次确认。
-- `yolo`：完全访问，不再询问。需要插件清单声明 `sessions.fullAccess` 并经用户授权；未声明报 `not-declared`，声明未授权报 `not-granted`。
+- `yolo`：完全访问，不再询问。需要插件清单声明 `sessions.fullAccess` 并经用户授权；未声明报 `not-declared`，声明未授权报 `not-granted`。清单声明不等于已授权：0.2.1 新增 `sessions.fullAccess` 后旧授权会回到待授权状态，用户需在 ZCode 里**重新授权**后 yolo 才可用（无论走 `create --mode yolo` 还是 `mode <session> yolo`）。
 
 `mode` 仅适用于插件项目内的会话（非插件项目报 `forbidden`）。`plan` 是宿主的单独开关，插件接口不开放；旧草稿回显值 `edit` 同样不可切换。`create --mode` 与 `--project` 互斥：带 `--mode` 时必须省略 `--project`，否则在提交前报 `mode-requires-plugin-project`（无法核实显式项目是否插件项目；省略 `--project` 即落在插件项目）；不带 `--mode` 的显式 `--project` 旧用法保留。
 

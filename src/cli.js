@@ -397,15 +397,12 @@ const MODE_HELP = [
   'guarded：自主执行，普通操作免确认，危险操作前单次确认。',
   'yolo：完全访问，不再询问。',
   '仅限插件项目内的会话；yolo 需插件清单声明 sessions.fullAccess 且用户已授权。',
+  '0.2.1 新增 sessions.fullAccess 后旧授权回到待授权状态，需在 ZCode 里重新授权后 yolo 才可用。',
   'plan 是宿主单独开关，插件接口不开放。',
 ].join(' ');
 
 /** 票04：mode <session> <mode> → /api/call action=mode；host 由会话前缀派生。 */
 async function cmdMode(conn, flags, positional) {
-  if (positional.length === 1 && (positional[0] === '--help' || positional[0] === '-h')) {
-    emit({ ok: true, usage: MODE_HELP });
-    return 0;
-  }
   if (positional.length !== 2) return emitError(ERRORS.INVALID_INPUT);
   const [session, mode] = positional;
   if (!isSafeSessionRef(session) || !isValidMode(mode)) return emitError(ERRORS.INVALID_INPUT);

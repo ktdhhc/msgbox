@@ -448,16 +448,28 @@ export function createHub(options = {}) {
       }
 
       const ok = body.ok === true;
-      // 票04：mode 动作失败时保留桥上报的受控错误码（not-declared/not-granted/
-      // forbidden/incompatible/unavailable 等），端到端可读；仅接受 kebab-case
-      // 形状，异常原文/自由文本一律不采信。其它动作仍沿用既有 bridge-error，
-      // 保持票01/02/03 的失败语义与断言不变。
+      // 票04：桥从 createSession/setPermissionMode 异常提取的授权错误码需端到端可读。
+      // 仅接受 kebab-case 形状，异常原文/自由文本一律不采信：
+      //  - mode 动作：保留所有受控码（既有逻辑不动）；
+      //  - create 动作且任务携带 mode（create --mode yolo 入口）：只保留
+      //    not-declared / not-granted 两个授权码，其余 create 失败仍 bridge-error；
+      //  - 其它动作（send/models 等）失败语义完全不变，仍 bridge-error。
       const reportedCode = body.error && typeof body.error === 'object' ? body.error.code : null;
-      const errorCode = ok
-        ? null
-        : (task.action === ACTIONS.MODE && isControlledCode(reportedCode)
-            ? reportedCode
-            : 'bridge-error');
+      const AUTH_CODES = ['not-declared', 'not-granted'];
+      const hasMode = task.input && typeof task.input === 'object' && task.input.mode != null;
+      let errorCode = null;
+      if (!ok) {
+        if (task.action === ACTIONS.MODE && isControlledCode(reportedCode)) {
+          errorCode = reportedCode;
+        } else if (
+          task.action === ACTIONS.CREATE && hasMode
+          && isControlledCode(reportedCode) && AUTH_CODES.includes(reportedCode)
+        ) {
+          errorCode = reportedCode;
+        } else {
+          errorCode = 'bridge-error';
+        }
+      }
       const completed = store.completeTask({
         taskId: task.taskId,
         ok,

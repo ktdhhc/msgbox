@@ -125,7 +125,8 @@ test('03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→r
     assert.equal(bridgeRow.online, true);
     assert.equal(bridgeRow.host, 'zcode');
     assert.equal(bridgeRow.version, '0.2.1');
-    assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write']);
+    // hosts 报告 = 清单声明的能力（非已授权状态）；fullAccess 声明后仍需重新授权。
+    assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
 
     const task = env.hub.hub.submitTask({
       host: 'zcode',

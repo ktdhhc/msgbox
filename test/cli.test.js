@@ -523,28 +523,9 @@ test('票04 mode 非法 mode / 非法 session / 缺参：CLI 受控参数错，�
   }
 });
 
-test('票04 yolo not-declared / not-granted / forbidden 经桥→hub→CLI 保留清楚受控码，异常原文不外泄', async () => {
-  // 假桥用受控 error.code 回报失败，验证 hub 端到端保留码（不压成 bridge-error/internal）。
-  const env = await startCliEnv({
-    handlers: {
-      mode: (task) => ({ ok: false, error: task.input.mode === 'yolo' ? 'not-granted' : 'forbidden' }),
-    },
-  });
-  try {
-    const ng = await runCli(['mode', 'zcode:s1', 'yolo'], { dataDir: env.dataDir });
-    assert.equal(ng.code, 0); // 拿到确定终态
-    const ngJson = parseSingleJson(ng);
-    assert.equal(ngJson.status, 'failed');
-    assert.equal(ngJson.errorCode, 'not-granted');
-    assert.ok(!JSON.stringify(ngJson).includes('not-granted:')); // 不含异常原文风格
-
-    const fb = await runCli(['mode', 'zcode:s1', 'build'], { dataDir: env.dataDir });
-    assert.equal(fb.code, 0);
-    assert.equal(parseSingleJson(fb).errorCode, 'forbidden');
-  } finally {
-    await env.stop();
-  }
-});
+// 票04 的 yolo 授权错误码端到端断言见文件末尾「票04 接缝」用例：
+// 用正式桥（CLI→正式桥→假 ctx）隔离复现，覆盖 create --mode yolo 与 mode 的
+// not-declared/not-granted，避免假桥绕过对端导致漏网。
 
 test('02.2 宿主离线时 create 超时回 pending（exit 0），之后 task 可查', async () => {
   const env = await startCliEnv({ bridge: false }); // 无桥在线
@@ -1036,4 +1017,95 @@ test('B1 接缝 CLI→正式桥→假ctx：send→wait 与 create→wait 端到�
     await bridge.stop();
     await env.stop();
   }
+});
+
+// ---- 票04 接缝：CLI → 正式桥 → 假ctx：yolo 授权错误码端到端 ------------------
+// 用正式桥而非假桥，覆盖 create --mode yolo 与 mode 两条 yolo 入口：
+// 上游抛 not-declared/not-granted，经 asSessionError→/bridge/result→hub→/api/call
+// → CLI 输出 errorCode 必须保留受控码，异常原文不得进入结果或日志。
+
+async function withSeamBridge(fn) {
+  const env = await startCliEnv({ bridge: false });
+  const fake = createFakeCtx();
+  const bridge = createBridge(fake, {
+    configPath: path.join(env.dataDir, 'hub.json'),
+    timings: SEAM_TIMINGS,
+  });
+  bridge.start();
+  try {
+    for (let i = 0; i < 100 && env.ctx.hub.getBridge('zcode-bridge')?.online !== true; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(env.ctx.hub.getBridge('zcode-bridge')?.online, true, 'real bridge online');
+    return await fn({ env, fake, bridge });
+  } finally {
+    await bridge.stop();
+    await env.stop();
+  }
+}
+
+function throwHostError(code) {
+  return () => {
+    const e = new Error(`ERRMSG-YOLO-SENTINEL-${code}-hidden-detail`);
+    e.code = code;
+    throw e;
+  };
+}
+
+test('票04 接缝 create --mode yolo：not-declared / not-granted 端到端保留为避免 bridge-error', async () => {
+  await withSeamBridge(async ({ env, fake }) => {
+    for (const code of ['not-declared', 'not-granted']) {
+      fake.setBehavior('createSession', throwHostError(code));
+      const r = await runCli(
+        ['create', '--host', 'zcode', '--prompt', 'yolo', '--mode', 'yolo'],
+        { dataDir: env.dataDir },
+      );
+      assert.equal(r.code, 0, r.stdout); // 拿到确定终态
+      const json = parseSingleJson(r);
+      assert.equal(json.status, 'failed', `${code}: ${r.stdout}`);
+      assert.equal(json.errorCode, code, `create --mode yolo ${code}`);
+      // 异常原文不进结果、不进 CLI 输出。
+      assert.ok(!JSON.stringify(json).includes('ERRMSG-YOLO-SENTINEL'), 'result 无异常原文');
+      assert.ok(!r.stdout.includes('ERRMSG-YOLO-SENTINEL'), 'stdout 无异常原文');
+      // 桥日志也只记受控码，不记异常原文。
+      const logs = fake.logs.map((l) => l.msg).join('\n');
+      assert.ok(logs.includes(`create failed code=${code}`), `log 含受控码 ${code}`);
+      assert.ok(!logs.includes('ERRMSG-YOLO-SENTINEL'), 'log 无异常原文');
+    }
+  });
+});
+
+test('票04 接缝 mode yolo：not-declared / not-granted / forbidden 端到端保留，异常原文不外泄', async () => {
+  await withSeamBridge(async ({ env, fake }) => {
+    for (const code of ['not-declared', 'not-granted', 'forbidden']) {
+      fake.setBehavior('setPermissionMode', throwHostError(code));
+      const r = await runCli(['mode', 'zcode:s1', 'yolo'], { dataDir: env.dataDir });
+      assert.equal(r.code, 0, r.stdout);
+      const json = parseSingleJson(r);
+      assert.equal(json.status, 'failed', `${code}: ${r.stdout}`);
+      assert.equal(json.errorCode, code, `mode yolo ${code}`);
+      assert.ok(!JSON.stringify(json).includes('ERRMSG-YOLO-SENTINEL'), 'result 无异常原文');
+      assert.ok(!r.stdout.includes('ERRMSG-YOLO-SENTINEL'), 'stdout 无异常原文');
+      const logs = fake.logs.map((l) => l.msg).join('\n');
+      assert.ok(logs.includes(`mode failed code=${code}`), `log 含受控码 ${code}`);
+      assert.ok(!logs.includes('ERRMSG-YOLO-SENTINEL'), 'log 无异常原文');
+    }
+  });
+});
+
+test('票04 接缝 不带 mode 的 create 与 send 失败仍为 bridge-error（语义不变）', async () => {
+  await withSeamBridge(async ({ env, fake }) => {
+    // create 不带 mode：即便上游抛 not-granted，也不保留码（只有 create+mode 才保留）。
+    fake.setBehavior('createSession', throwHostError('not-granted'));
+    const cr = await runCli(['create', '--host', 'zcode', '--prompt', 'plain'],
+      { dataDir: env.dataDir });
+    assert.equal(cr.code, 0, cr.stdout);
+    assert.equal(parseSingleJson(cr).errorCode, 'bridge-error');
+
+    // send 失败仍为 bridge-error。
+    fake.setBehavior('sendToSession', throwHostError('not-granted'));
+    const sd = await runCli(['send', 'zcode:s1', '--prompt', 'plain'], { dataDir: env.dataDir });
+    assert.equal(sd.code, 0, sd.stdout);
+    assert.equal(parseSingleJson(sd).errorCode, 'bridge-error');
+  });
 });
