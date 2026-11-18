@@ -71,33 +71,44 @@ function hostOperationOf(result) {
 }
 
 /**
- * 票05：在 /api/call 回执构造处统一生成可复制的下一条 wait 命令（字段 next.wait）。
+ * 票05（返工 05-1）：在 /api/call 回执构造处统一生成可复制的下一条 wait 命令。
  * 审定三分支：
  *  1. 成功（done）且含可等待 operation → `msgbox wait <session> --command <commandId> --timeout 60000`；
- *     session 用 operation 带 host 前缀的会话引用，commandId 用宿主返回的 commandId，绝不编造。
+ *     commandId 用宿主返回值，绝不编造。真实桥的 operation.sessionId 是裸 id
+ *     （桥只规范化顶层 result.session），故裸 id 用任务 host 补 `<host>:` 前缀，
+ *     已有前缀原样保留，保证复制出的命令能通过 isSafeSessionRef 校验。
  *  2. pending → `msgbox wait <taskId> --timeout 60000`（只等 RPC 回执）。
  *  3. 失败/拒绝且无可等待 operation → 返回 null，调用方省略 next 字段（不制造空壳）。
  * taskId 等 RPC 回执 vs session+command 等宿主操作，两种等待语义不同。
  */
 const NEXT_WAIT_TIMEOUT_MS = 60_000;
-function nextWaitOf(status, result, taskId) {
+function withHostPrefix(session, host) {
+  if (typeof session !== 'string' || session.length === 0) return null;
+  if (session.includes(':') || typeof host !== 'string' || host.length === 0) return session;
+  return `${host}:${session}`;
+}
+function nextWaitOf({ status, result, taskId, action, host }) {
+  // 返工 05-2：仅 create/send 有 next.wait；其他 action 回执保持原契约。
+  if (action !== 'create' && action !== 'send') return null;
   if (status === 'pending') {
     return taskId ? `msgbox wait ${taskId} --timeout ${NEXT_WAIT_TIMEOUT_MS}` : null;
   }
   if (status !== 'done') return null;
   const op = hostOperationOf(result);
   if (!op || typeof op.commandId !== 'string' || op.commandId.length === 0) return null;
-  const session =
+  const session = withHostPrefix(
     (typeof op.sessionId === 'string' && op.sessionId) ||
     (typeof op.session === 'string' && op.session) ||
-    (op.session && typeof op.session === 'object' && op.session.sessionId);
-  if (typeof session !== 'string' || session.length === 0) return null;
+    (op.session && typeof op.session === 'object' && op.session.sessionId),
+    host,
+  );
+  if (!session) return null;
   return `msgbox wait ${session} --command ${op.commandId} --timeout ${NEXT_WAIT_TIMEOUT_MS}`;
 }
 
 /** 仅当存在 next.wait 时附加 next 字段，否则原样返回回执。 */
-function withNextWait(body, status, result, taskId) {
-  const wait = nextWaitOf(status, result, taskId);
+function withNextWait(body, ctx) {
+  const wait = nextWaitOf(ctx);
   if (!wait) return body;
   return { ...body, next: { wait } };
 }
@@ -618,7 +629,7 @@ export function createHub(options = {}) {
           // pending：宿主回执未到，尚无 operation 引用。
           return sendJson(res, 200, withNextWait(
             { ok: true, status: 'pending', taskId: task.taskId, operation: null },
-            'pending', null, task.taskId,
+            { status: 'pending', result: null, taskId: task.taskId, action: body.action, host: task.host },
           ));
         }
         await sleep(Math.min(config.pollIntervalMs, Math.max(1, deadline - Date.now())));
@@ -634,7 +645,10 @@ export function createHub(options = {}) {
         status: current.status,
         result: current.result ?? null,
         errorCode: current.errorCode ?? null,
-      }, current.status, current.result, task.taskId));
+      }, {
+        status: current.status, result: current.result, taskId: task.taskId,
+        action: body.action, host: current.host,
+      }));
     }
 
     if (pathname.startsWith('/api/task/')) {

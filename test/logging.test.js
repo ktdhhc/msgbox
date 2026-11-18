@@ -17,12 +17,16 @@ const MARKERS = {
   url: 'URL-SENTINEL-d44f',
   key: 'KEY-SENTINEL-e55a',
   askMessage: 'ASK-SENTINEL-f66b',
+  notifyMessage: 'NOTIFY-SENTINEL-g77c',
+  // 摘要哨兵：notify 摘要取调用方文本（去 Cc + 截 200），仍不得进日志。
+  notifySummary: 'NOTIFY-SUMMARY-SENTINEL-h88d',
 };
 
 const SESSION_A = 'zcode:SELFTEST-log-a'; // webhook 成功
 const SESSION_B = 'zcode:SELFTEST-log-b'; // webhook HTTP 500
 const SESSION_C = 'zcode:SELFTEST-log-c'; // webhook 超时（abort）
 const SESSION_D = 'zcode:SELFTEST-log-d'; // webhook 连接异常（服务已停）
+const SESSION_E = 'zcode:SELFTEST-log-e'; // 票06 notify 连接异常（服务已停）
 
 async function readAllLogs(dir) {
   const logsDir = path.join(dir, 'logs');
@@ -102,6 +106,11 @@ test('02.7 日志哨兵扫描：prompt/正文/令牌/URL/密钥零命中，动�
     // 4) ask：问题正文只进事件数据。
     await ctx.post('/api/ask', { message: MARKERS.askMessage, session: SESSION_A });
 
+    // 4b) 票06 notify：原文与摘要（含 Cc 控制字符、超长）只进事件/webhook 正文，绝不进日志。
+    const notifyText = `${MARKERS.notifyMessage}\u0000${MARKERS.notifySummary}-${'长'.repeat(250)}`;
+    await ctx.post('/api/notify', { message: notifyText, session: SESSION_A });
+    // 停服后 notify 走网络异常路径，异常原文同样不进日志（见 step 7 之后）。
+
     // 5) 参数错误（受控错误码路径）。
     await ctx.post('/api/call', { host: 'zcode', action: 'bogus', input: {} });
     await ctx.post('/api/call', { host: 'zcode', action: 'send', input: { session: 'bad ref', prompt: 'x' } });
@@ -118,6 +127,8 @@ test('02.7 日志哨兵扫描：prompt/正文/令牌/URL/密钥零命中，动�
     // 7) 连接异常：先停假服务，再上报 D 的 idle。
     await fake.stop();
     bridge.postEvent([{ type: 'session.idle', session: SESSION_D }]);
+    // 票06 异常路径：停服后 notify 走网络错误 → 入队重试，异常原文/正文不进日志。
+    await ctx.post('/api/notify', { message: `${MARKERS.notifyMessage}-NETERR`, session: SESSION_E });
     await new Promise((r) => setTimeout(r, 300));
 
     // ---- 扫描日志 ----
@@ -129,7 +140,7 @@ test('02.7 日志哨兵扫描：prompt/正文/令牌/URL/密钥零命中，动�
 
     // ---- 日志仍保留动作、引用与受控错误码 ----
     for (const code of [
-      'api.call.submitted', 'api.call.completed', 'api.ask', 'api.watch',
+      'api.call.submitted', 'api.call.completed', 'api.ask', 'api.notify', 'api.watch',
       'webhook.sent', 'webhook.queued', 'unknown-action', 'invalid-input',
       'bridge.event',
     ]) {
@@ -142,10 +153,11 @@ test('02.7 日志哨兵扫描：prompt/正文/令牌/URL/密钥零命中，动�
     const queueRows = ctx.hub.store.db
       .prepare('SELECT dedupeKey, payload FROM webhook_queue WHERE status = ?')
       .all('queued');
-    assert.equal(queueRows.length, 3); // B(HTTP失败)、C(超时)、D(连接异常)
+    assert.equal(queueRows.length, 4); // B(HTTP失败)、C(超时)、D(连接异常)、notify(连接异常)
     const queuedPayloads = queueRows.map((r) => r.payload).join('\n');
     assert.equal(queuedPayloads.includes(MARKERS.key), false);
     assert.equal(queuedPayloads.includes(MARKERS.url), false);
+    assert.equal(queuedPayloads.includes(MARKERS.token), false);
   } finally {
     bridge.stop();
     await ctx.stop();

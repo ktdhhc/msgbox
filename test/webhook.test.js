@@ -1011,12 +1011,27 @@ test('票06 agent.notify 失败补发使用截断后正文，重试规则同票0
   try {
     const r = await wh.onEvent({ type: 'agent.notify', summary: long });
     assert.equal(r.reason, 'queued');
+    await fake.waitFor(1);
     const queued = store.findQueuedWebhookByKey('|agent.notify');
     assert.ok(queued);
+    const cleaned = '通'.repeat(200);
+    assert.equal(queued.payload.summary, cleaned);
     assert.equal([...queued.payload.summary].length, 200);
     assert.equal(queued.payload.type, 'agent.notify');
     // 队列不含 URL/key。
     assert.equal(JSON.stringify(queued.payload).includes(fake.url), false);
+
+    // 固化为真实补发：推进到 backoff(1)=10ms，改成功响应后 pump。
+    fake.setRespond(() => ({ status: 200 }));
+    clock.advance(10);
+    const out = await wh.pump();
+    assert.equal(out.sent, 1);
+    await fake.waitFor(2);
+    const retried = fake.requests[1].body;
+    assert.equal(retried.type, 'agent.notify');
+    assert.equal(retried.summary, cleaned, '补发正文＝首次清洗后正文');
+    assert.equal([...retried.summary].length, 200);
+    assert.equal(store.findQueuedWebhookByKey('|agent.notify'), null); // 已发出
   } finally { store.close(); await fake.stop(); }
 });
 

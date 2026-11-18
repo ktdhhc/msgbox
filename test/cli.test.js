@@ -703,7 +703,7 @@ test('02.2 wait operation 分支：带 <host>: 前缀字符串会话自动推导
 
 // ---- 票05：wait --command 无 JSON 写法 --------------------------------------
 
-test('票05 wait <session> --command <id>：无需 JSON 到达 waitSessions，不误走 taskId', async () => {
+test('票05 wait <session> --command <id>：无需 JSON 构造 {sessionId,commandId} 交桥 wait', async () => {
   let seenInput = null;
   const env = await startCliEnv({
     handlers: {
@@ -1066,6 +1066,40 @@ test('B1 接缝 CLI→正式桥→假ctx：send→wait 与 create→wait 端到�
   }
 });
 
+test('票05返工 接缝：真实桥裸 operation → next.wait 补 host → 复制执行到达同一 waitSessions', async () => {
+  await withSeamBridge(async ({ env, fake }) => {
+    // 真实桥 createSession 默认回执：operation.sessionId = 裸 sess_created_1。
+    const cr = await runCli(['create', '--host', 'zcode', '--prompt', 'SEAM-NEXT-WAIT'],
+      { dataDir: env.dataDir });
+    assert.equal(cr.code, 0, cr.stdout);
+    const json = parseSingleJson(cr);
+    assert.equal(json.status, 'done');
+    assert.equal(json.operation.sessionId, 'sess_created_1'); // 桥原样裸 id
+    // hub 补 zcode: 前缀，命令可复制执行。
+    assert.equal(json.next.wait,
+      'msgbox wait zcode:sess_created_1 --command cmd_create_1 --timeout 60000');
+
+    // 把 next.wait 当真复制执行：解析出 session 与 commandId，用 --command 新写法。
+    const m = /^msgbox wait (\S+) --command (\S+) --timeout 60000$/.exec(json.next.wait);
+    assert.ok(m, `next.wait 形状正确: ${json.next.wait}`);
+    const [, session, commandId] = m;
+    fake.setBehavior('waitSessions', (input) => ({
+      status: 'completed',
+      operations: input.operations.map((o) => ({ ...o, status: 'completed' })),
+    }));
+    const w = await runCli(['wait', session, '--command', commandId, '--timeout', '1500'],
+      { dataDir: env.dataDir });
+    assert.equal(w.code, 0, `复制执行应成功: ${w.stdout} ${w.stderr}`);
+    assert.equal(parseSingleJson(w).status, 'done');
+    // 到达同一 waitSessions 操作：桥还原为裸 sessionId + 同一 commandId。
+    const waitCall = fake.calls.filter((c) => c.method === 'waitSessions')[0];
+    assert.ok(waitCall, 'waitSessions called by real bridge');
+    assert.deepEqual(waitCall.input.operations, [
+      { sessionId: 'sess_created_1', commandId: 'cmd_create_1' },
+    ]);
+  });
+});
+
 // ---- 票04 接缝：CLI → 正式桥 → 假ctx：yolo 授权错误码端到端 ------------------
 // 用正式桥而非假桥，覆盖 create --mode yolo 与 mode 两条 yolo 入口：
 // 上游抛 not-declared/not-granted，经 asSessionError→/bridge/result→hub→/api/call
@@ -1159,14 +1193,15 @@ test('票04 接缝 不带 mode 的 create 与 send 失败仍为 bridge-error（�
 
 // ---- 票05：create/send 回执 next.wait 三分支 ---------------------------------
 
-test('票05 create 成功且有 operation：next.wait 为可复制的 --command 等待命令', async () => {
+test('票05 create 成功且有 operation（真实桥裸 sessionId）：next.wait 补 host 前缀后可复制执行', async () => {
   const env = await startCliEnv({
     handlers: {
       create: () => ({
         ok: true,
         result: {
           creation: 'created', session: 'zcode:new1',
-          operation: { sessionId: 'zcode:new1', commandId: 'cmd_create_nw', requestId: 'r1' },
+          // 真实桥：顶层 session 带前缀，operation.sessionId 是裸 id（桥不规范化 operation）。
+          operation: { session: { sessionId: 'new1' }, sessionId: 'new1', commandId: 'cmd_create_nw' },
         },
       }),
     },
@@ -1175,7 +1210,9 @@ test('票05 create 成功且有 operation：next.wait 为可复制的 --command 
     const r = await runCli(['create', '--host', 'zcode', '--prompt', 'NW1'], { dataDir: env.dataDir });
     const json = parseSingleJson(r);
     assert.equal(json.status, 'done');
-    assert.equal(json.operation.commandId, 'cmd_create_nw'); // 原 operation 保留
+    assert.equal(json.operation.commandId, 'cmd_create_nw'); // 原 operation 保留（裸 id 不改）
+    assert.equal(json.operation.sessionId, 'new1');
+    // hub 侧用任务 host 补前缀，命令可复制执行通过 isSafeSessionRef。
     assert.equal(json.next.wait,
       'msgbox wait zcode:new1 --command cmd_create_nw --timeout 60000');
   } finally {
@@ -1183,14 +1220,14 @@ test('票05 create 成功且有 operation：next.wait 为可复制的 --command 
   }
 });
 
-test('票05 send 成功且有 operation：next.wait 用会话与 host commandId', async () => {
+test('票05 send 成功且有 operation（裸 sessionId）：next.wait 补 host 前缀', async () => {
   const env = await startCliEnv({
     handlers: {
       send: () => ({
         ok: true,
         result: {
           status: 'accepted', accepted: 'start_now',
-          operation: { sessionId: 'zcode:s1', commandId: 'cmd_send_nw' },
+          operation: { sessionId: 's1', commandId: 'cmd_send_nw' },
         },
       }),
     },
@@ -1213,6 +1250,27 @@ test('票05 pending：next.wait 为 taskId 等待字符串（只等 RPC 回执�
     assert.equal(json.status, 'pending');
     assert.ok(json.taskId);
     assert.equal(json.next.wait, `msgbox wait ${json.taskId} --timeout 60000`);
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票05返工 非 create/send 的 pending 回执不带 next.wait', async () => {
+  const env = await startCliEnv({ bridge: false }); // 无桥 → 提交后 pending
+  try {
+    // 查询类三种 + wait 的 pending 均不应被附加 next.wait（保持原契约）。
+    const cases = [
+      ['projects', '--host', 'zcode'],
+      ['list', '--host', 'zcode'],
+      ['models', '--host', 'zcode'],
+      ['wait', 'zcode:s1', '--command', 'cmd_x', '--timeout', '300'],
+    ];
+    for (const args of cases) {
+      const r = await runCli(args, { dataDir: env.dataDir });
+      const json = parseSingleJson(r);
+      assert.equal(json.status, 'pending', `${JSON.stringify(args)}: ${r.stdout}`);
+      assert.equal(json.next, undefined, `${JSON.stringify(args)} pending 不应有 next.wait`);
+    }
   } finally {
     await env.stop();
   }
