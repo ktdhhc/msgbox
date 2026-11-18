@@ -88,7 +88,7 @@ function rowOf(sessionId, status, extra = {}) {
 
 // ---- 03.1 清单 ----------------------------------------------------------------
 
-test('03.1+票04 清单与本地市场：0.2.1、fullAccess、rows:1，三处版本一致', () => {
+test('03.1+票04 清单与本地市场：0.2.1、fullAccess、rows:4，三处版本一致', () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8'),
   );
@@ -96,7 +96,10 @@ test('03.1+票04 清单与本地市场：0.2.1、fullAccess、rows:1，三处版
   assert.equal(manifest.version, '0.2.1');
   assert.equal(manifest.extension.main, 'extension.mjs');
   assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
-  assert.deepEqual(manifest.extension.protocols, { sessions: 1, rows: 1 });
+  // 依据：上游 EXTENSION_PROTOCOL_VERSIONS = { sessions:1, rows:4 }；isProtocolCompatible
+  // 要求清单声明等于当前版本（或缺省），声明 rows:1 会在真机网关报 incompatible，
+  // 使走 rows 协议的 sessions.setPermissionMode（msgbox mode）失败。故 rows 必须为 4。
+  assert.deepEqual(manifest.extension.protocols, { sessions: 1, rows: 4 });
   assert.equal(manifest.extension.engines.zcode, '^1.4.0');
   assert.deepEqual(manifest.extension.activationEvents, ['onAvailable']);
   assert.ok(fs.existsSync(path.join(PLUGIN_DIR, 'extension.mjs')));

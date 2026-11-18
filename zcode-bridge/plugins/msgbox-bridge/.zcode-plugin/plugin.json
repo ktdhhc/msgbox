@@ -8,6 +8,6 @@
     "main": "extension.mjs",
     "activationEvents": ["onAvailable"],
     "grants": ["sessions.read", "sessions.write", "sessions.fullAccess"],
-    "protocols": { "sessions": 1, "rows": 1 }
+    "protocols": { "sessions": 1, "rows": 4 }
   }
 }
