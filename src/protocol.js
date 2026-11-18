@@ -138,6 +138,7 @@ export const EVENTS = Object.freeze({
   SESSION_IDLE: 'session.idle',
   SESSION_NEEDS_ATTENTION: 'session.needs_attention',
   AGENT_ASK: 'agent.ask',
+  AGENT_NOTIFY: 'agent.notify',
   BRIDGE_ONLINE: 'bridge.online',
   BRIDGE_OFFLINE: 'bridge.offline',
 });
@@ -150,11 +151,12 @@ export function isValidEventType(type) {
 
 // ---- 叫醒类型（票02 02.4，主管裁定的叫醒口径）------------------------------
 // session.idle 有门槛（queued/claimed ∨ awaitingIdle ∨ watch 任一）；
-// needs_attention 与 agent.ask 一律叫醒；bridge.* 不叫醒（补发与 hosts 可见即可）。
+// needs_attention、agent.ask、agent.notify 一律叫醒；bridge.* 不叫醒。
 export const WAKE_TYPES = Object.freeze({
   SESSION_IDLE: EVENTS.SESSION_IDLE,
   SESSION_NEEDS_ATTENTION: EVENTS.SESSION_NEEDS_ATTENTION,
   AGENT_ASK: EVENTS.AGENT_ASK,
+  AGENT_NOTIFY: EVENTS.AGENT_NOTIFY,
 });
 const WAKE_TYPE_SET = new Set(Object.values(WAKE_TYPES));
 
@@ -167,7 +169,22 @@ export const WAKE_SUMMARY = Object.freeze({
   [EVENTS.SESSION_IDLE]: 'session is idle',
   [EVENTS.SESSION_NEEDS_ATTENTION]: 'session needs attention',
   [EVENTS.AGENT_ASK]: 'host agent asks a question',
+  [EVENTS.AGENT_NOTIFY]: 'host agent reports a notification',
 });
+
+/**
+ * 票06：notify 短摘要口径——先去除 Unicode Cc 类控制字符，再按码点迭代截取
+ * 前 200 个码点。用 Array.from 按码点切分，代理对（补充平面字符）不会被切开。
+ * 只用于 agent.notify 的调用方文本；其他事件不使用。
+ */
+export const NOTIFY_SUMMARY_MAX_CODEPOINTS = 200;
+export function sanitizeNotifySummary(text) {
+  if (typeof text !== 'string') return null;
+  const noCc = Array.from(text).filter((ch) => !/\p{Cc}/u.test(ch)).join('');
+  const cps = Array.from(noCc);
+  if (cps.length <= NOTIFY_SUMMARY_MAX_CODEPOINTS) return noCc;
+  return cps.slice(0, NOTIFY_SUMMARY_MAX_CODEPOINTS).join('');
+}
 
 // ---- 回执字段契约 ---------------------------------------------------------
 // 契约定死：桥在 create 成功回执里用 `session` 字段回传会话引用

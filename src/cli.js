@@ -37,7 +37,8 @@ const USAGE =
   'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | ' +
   'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
   'watch <session> | unwatch <session> | events [--since <id>] | ' +
-  'ask "<问题>" [--session <session>]';
+  'ask "<问题>" [--session <session>] | ' +
+  'notify "<内容>" [--session <session>]';
 
 const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
@@ -46,7 +47,7 @@ const FLAG_WITH_VALUE = new Set([
 
 const COMMANDS = Object.freeze([
   'status', 'hosts', 'projects', 'models', 'list', 'read', 'create', 'send', 'mode',
-  'wait', 'task', 'watch', 'unwatch', 'events', 'ask',
+  'wait', 'task', 'watch', 'unwatch', 'events', 'ask', 'notify',
 ]);
 
 function emit(obj) {
@@ -293,6 +294,21 @@ async function cmdAsk(conn, flags, positional) {
   const body = { message: positional[0] };
   if (flags.session !== undefined) body.session = flags.session;
   const r = await callHub(conn, { method: 'POST', route: '/api/ask', body, timeoutMs: 10_000 });
+  emit(r.body);
+  return r.exitCode;
+}
+
+/** 票06：notify 主动汇报，复用 ask 的校验；内容必填非空，session 可选。 */
+async function cmdNotify(conn, flags, positional) {
+  if (positional.length !== 1 || typeof positional[0] !== 'string' || positional[0].length === 0) {
+    return emitError(ERRORS.INVALID_INPUT);
+  }
+  if (flags.session !== undefined && !isSafeSessionRef(flags.session)) {
+    return emitError(ERRORS.INVALID_INPUT);
+  }
+  const body = { message: positional[0] };
+  if (flags.session !== undefined) body.session = flags.session;
+  const r = await callHub(conn, { method: 'POST', route: '/api/notify', body, timeoutMs: 10_000 });
   emit(r.body);
   return r.exitCode;
 }
@@ -605,6 +621,8 @@ export async function run(args = []) {
       return cmdEvents(conn, flags);
     case 'ask':
       return cmdAsk(conn, flags, positional);
+    case 'notify':
+      return cmdNotify(conn, flags, positional);
     default:
       return emitError(CLIENT_ERRORS.UNKNOWN_COMMAND);
   }

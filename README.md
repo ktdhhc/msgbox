@@ -55,8 +55,11 @@ msgbox wait <session> --command <commandId> [--timeout <ms>]  无需 JSON 等宿
 msgbox task <taskId>                               查单个任务当前状态
 msgbox watch <session> | unwatch <session>         关注列表增删
 msgbox events [--since <id>]                       事件历史（持久化递增 ID）
-msgbox ask "<问题>" [--session <session>]          宿主 agent 主动找 Grok
+msgbox ask "<问题>" [--session <session>]          宿主 agent 主动提问，等 Grok 决定
+msgbox notify "<内容>" [--session <session>]       宿主 agent 主动汇报/定时回调，不要求决定
 ```
+
+`ask` 与 `notify` 都叫醒 Grok（无需 watch 或活跃任务），区别是：`ask` 提问等 Grok 决定，摘要为受控短语；`notify` 汇报状态/定时回调，摘要取调用方内容（先去 Unicode 控制字符，再按码点截前 200 字），内容必填但不会写入日志。两者的 `suggestedAction` 都能用 `msgbox events --since <id-1>` 取回本事件。
 
 默认值一览：
 

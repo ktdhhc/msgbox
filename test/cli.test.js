@@ -1235,3 +1235,49 @@ test('票05 失败/拒绝且无可等待 operation：省略 next.wait，不编�
     await env.stop();
   }
 });
+
+// ---- 票06：notify 命令 --------------------------------------------------------
+
+test('票06 notify 无 session 仍成功入库 agent.notify；带 --session 正文引用正确', async () => {
+  const env = await startCliEnv();
+  try {
+    const noSession = await runCli(['notify', 'STATUS-REPORT-06'], { dataDir: env.dataDir });
+    assert.equal(noSession.code, 0, noSession.stdout);
+    const j1 = parseSingleJson(noSession);
+    assert.equal(j1.ok, true);
+    assert.ok(Number.isInteger(j1.eventId));
+    const ev1 = env.ctx.hub.listEvents().find((e) => e.id === j1.eventId);
+    assert.equal(ev1.type, 'agent.notify');
+    assert.equal(ev1.sessionRef, null);
+
+    const withSession = await runCli(['notify', 'REPORT-06', '--session', 'zcode:s1'],
+      { dataDir: env.dataDir });
+    assert.equal(withSession.code, 0, withSession.stdout);
+    const j2 = parseSingleJson(withSession);
+    const ev2 = env.ctx.hub.listEvents().find((e) => e.id === j2.eventId);
+    assert.equal(ev2.type, 'agent.notify');
+    assert.equal(ev2.sessionRef, 'zcode:s1');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票06 notify 缺内容/空内容/非法 session：受控 JSON 且不建事件', async () => {
+  const env = await startCliEnv();
+  try {
+    const before = env.ctx.hub.listEvents().length;
+    const cases = [
+      ['notify'],                                             // 缺内容
+      ['notify', ''],                                         // 空内容
+      ['notify', 'x', '--session', 'bad ref'],               // 非法 session
+    ];
+    for (const args of cases) {
+      const r = await runCli(args, { dataDir: env.dataDir });
+      assert.equal(r.code, 1, `args=${JSON.stringify(args)} stdout=${r.stdout}`);
+      assert.equal(parseSingleJson(r).error.code, 'invalid-input');
+    }
+    assert.equal(env.ctx.hub.listEvents().length, before);
+  } finally {
+    await env.stop();
+  }
+});

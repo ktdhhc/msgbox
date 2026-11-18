@@ -717,6 +717,39 @@ export function createHub(options = {}) {
       return sendJson(res, 200, { ok: true, eventId });
     }
 
+    // 票06：agent 主动汇报（notify）。复用 ask 的校验与事件入库模式；
+    // 与 ask 的区别：一律叫醒、summary 允许调用方文本（由 webhook 侧去 Cc + 截 200）。
+    if (pathname === '/api/notify') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-notify' });
+      const message = typeof body.message === 'string' ? body.message : '';
+      if (message.length === 0 || message.length > ASK_MESSAGE_MAX) {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-notify' });
+      }
+      let sessionRef = null;
+      if (body.session !== undefined && body.session !== null) {
+        if (!isSafeSessionRef(body.session)) {
+          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-notify' });
+        }
+        sessionRef = body.session;
+      }
+      const eventId = store.appendEvent({
+        type: EVENTS.AGENT_NOTIFY,
+        sessionRef,
+        at: config.now(),
+        data: { message },
+      });
+      log('api.notify', { action: 'notify', eventCount: 1 });
+      // 叫醒不阻塞响应；未配置 webhook 时 onEvent 只记受控日志。
+      if (webhook) {
+        void webhook
+          .onEvent({
+            type: EVENTS.AGENT_NOTIFY, sessionRef, eventId, at: config.now(), summary: message,
+          })
+          .catch(() => {});
+      }
+      return sendJson(res, 200, { ok: true, eventId });
+    }
+
     if (pathname === '/api/watch' || pathname === '/api/unwatch') {
       if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
       if (!isSafeSessionRef(body.session)) {
@@ -756,6 +789,7 @@ export function createHub(options = {}) {
         pathname === '/api/hosts' ||
         pathname === '/api/events' ||
         pathname === '/api/ask' ||
+        pathname === '/api/notify' ||
         pathname === '/api/watch' ||
         pathname === '/api/unwatch' ||
         pathname.startsWith('/api/task/');

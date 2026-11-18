@@ -22,6 +22,7 @@ import {
   DEFAULTS,
   EVENTS,
   WAKE_SUMMARY,
+  sanitizeNotifySummary,
   isWakeType,
   exponentialBackoffMs,
 } from './protocol.js';
@@ -106,9 +107,9 @@ function isClientErrorStatus(status) {
 }
 
 function suggestedActionFor(type, sessionRef, eventId) {
-  if (type === EVENTS.AGENT_ASK) {
-    // B3（复审）：events 查询为排他游标（只返回 id > since），建议游标取
-    // eventId-1，让 Grok 执行建议命令时能取回该问题事件本身。
+  if (type === EVENTS.AGENT_ASK || type === EVENTS.AGENT_NOTIFY) {
+    // B3（复审）/票06：events 查询为排他游标（只返回 id > since），
+    // 建议游标取 eventId-1，让 Grok 执行建议命令时能取回该事件本身。
     return Number.isInteger(eventId) && eventId > 0
       ? `msgbox events --since ${eventId - 1}`
       : 'msgbox events';
@@ -202,7 +203,7 @@ export function createWebhook({
    * 事件到达时的叫醒决策。返回 { woke, reason? }；永不抛错、永不阻塞调用方
    * 的业务响应（hub 以 fire-and-forget 调用，测试可直接 await）。
    */
-  async function onEvent({ type, sessionRef = null, eventId = null, at = null } = {}) {
+  async function onEvent({ type, sessionRef = null, eventId = null, at = null, summary = null } = {}) {
     try {
       if (!isWakeType(type)) return { woke: false, reason: 'type-not-wake' };
       const config = resolveConfig();
@@ -237,10 +238,13 @@ export function createWebhook({
       }
       lastAttemptAt.set(key, current);
 
+      // 票06：仅 agent.notify 允许调用方自由文本摘要（去 Cc + 码点截 200）；
+      // 未提供/无效时回退受控默认短语。其他事件一律用 WAKE_SUMMARY[type]。
+      const cleanSummary = type === EVENTS.AGENT_NOTIFY ? sanitizeNotifySummary(summary) : null;
       const payload = {
         type,
         session: sessionRef ?? null,
-        summary: WAKE_SUMMARY[type],
+        summary: cleanSummary || WAKE_SUMMARY[type],
         suggestedAction: suggestedActionFor(type, sessionRef, eventId),
         at: at ?? current,
       };
