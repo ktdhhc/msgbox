@@ -630,6 +630,26 @@ export class Store {
       .run(nextSendAt ?? now, id, 'queued');
   }
 
+  /**
+   * 指定 4xx 有限重试耗尽 → 受控终态 gave-up。仅从此前 queued 迁移；
+   * listDueWebhooks / expireDueWebhooks 只认 queued，故后续 pump（含重启后）跳过。
+   * attempts 由调用方给出最终发送次数（不含 URL/key/异常原文）。
+   */
+  markWebhookGaveUp(id, { now = Date.now(), attempts } = {}) {
+    return this.db
+      .prepare(
+        `UPDATE webhook_queue SET status = ?, attempts = ?, nextSendAt = ?
+          WHERE id = ? AND status = ?`,
+      )
+      .run(
+        'gave-up',
+        Number.isInteger(attempts) ? attempts : 0,
+        now,
+        id,
+        'queued',
+      ).changes;
+  }
+
   // ---- watched_sessions（票02 02.4 关注列表）------------------------------
   watchSession({ sessionRef, now = Date.now() }) {
     this.db

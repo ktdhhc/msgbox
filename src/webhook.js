@@ -1,8 +1,11 @@
 // webhook.js — 事件叫醒 Grok：配置读取、唤醒门槛、防抖、发送与持久化重试。
 //
 // 安全约束（票02 02.6/02.7 与共同约束）：
-//  - 配置仅运行时读取：进程环境优先，缺失回退 HKCU\Environment（reg query）；
+//  - 配置仅运行时读取：Windows 逐项以 HKCU\Environment（reg query）为准，
+//    缺失回退进程环境；非 Windows 只读进程环境。注入值（测试）逐项最优先。
 //    URL/key 绝不打印、绝不写日志、绝不入发送队列（队列只存 POST 正文）。
+//  - 配置缓存寿命 ≤60 秒；任一次发送非 2xx 或网络错误立即作废缓存，
+//    下一次发送（含重试/同批后条）重新读取，使换地址/换密钥能生效。
 //  - 日志只有动作、受控事件类型、次数、HTTP 状态码；异常原文一律不落日志。
 //  - 未配置时只记受控日志，不报错、不发 POST，事件照常入库。
 //
@@ -64,28 +67,42 @@ export function createRegistryReader({ execFile = execFileSync } = {}) {
   };
 }
 
-function pickValue(env, name, readRegistry) {
-  const fromEnv = env && typeof env[name] === 'string' && env[name].length > 0 ? env[name] : null;
-  if (fromEnv) return fromEnv;
-  try {
-    return readRegistry(name) || null;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * 配置解析（票02 02.6）：每项进程环境优先、缺失回退注册表。
- * 两项齐备返回 { url, key }；任一缺失返回 null（不报错）。
- * 只做读取与比较，不打印任何值。
+ * 配置解析（补充单 A）：注入值逐项最优先；Windows 上逐项以 HKCU\Environment
+ * 为准、缺失回退进程环境；非 Windows 只读进程环境（绝不调用 readRegistry）。
+ * 两项齐备返回 { url, key }；任一缺失返回 null（不报错）。只读取比较，不打印值。
+ * platform 显式可注入，便于测试覆盖两条分支而不依赖真实平台/注册表/环境变量。
  */
 export function resolveWebhookConfig({
   env = process.env,
   readRegistry = createRegistryReader(),
+  platform = process.platform,
+  url = null,
+  key = null,
 } = {}) {
-  const url = pickValue(env, WEBHOOK_ENV_NAMES.url, readRegistry);
-  const key = pickValue(env, WEBHOOK_ENV_NAMES.key, readRegistry);
-  return url && key ? { url, key } : null;
+  const isWin = platform === 'win32';
+  const pick = (name, injected) => {
+    if (typeof injected === 'string' && injected.length > 0) return injected;
+    if (isWin && typeof readRegistry === 'function') {
+      let reg = null;
+      try {
+        reg = readRegistry(name) || null;
+      } catch {
+        reg = null;
+      }
+      if (reg) return reg;
+    }
+    return env && typeof env[name] === 'string' && env[name].length > 0 ? env[name] : null;
+  };
+  const resolvedUrl = pick(WEBHOOK_ENV_NAMES.url, url);
+  const resolvedKey = pick(WEBHOOK_ENV_NAMES.key, key);
+  return resolvedUrl && resolvedKey ? { url: resolvedUrl, key: resolvedKey } : null;
+}
+
+// 指定 4xx：不按指数退避重试 24 小时，有限重试后进入受控终态。
+const CLIENT_ERROR_STATUSES = new Set([400, 401, 403, 404]);
+function isClientErrorStatus(status) {
+  return Number.isInteger(status) && CLIENT_ERROR_STATUSES.has(status);
 }
 
 function suggestedActionFor(type, sessionRef, eventId) {
@@ -110,10 +127,13 @@ export function createWebhook({
   key = null,
   reader = null,
   env = process.env,
+  platform = process.platform,
   now = Date.now,
   debounceMs = DEFAULTS.WARMUP_DEBOUNCE_MS,
   backoffMs = (attempts) => exponentialBackoffMs(attempts),
   giveUpMs = DEFAULTS.WEBHOOK_GIVE_UP_MS,
+  configTtlMs = DEFAULTS.WEBHOOK_CONFIG_TTL_MS,
+  clientMaxAttempts = DEFAULTS.WEBHOOK_CLIENT_MAX_ATTEMPTS,
   sendTimeoutMs = DEFAULTS.WEBHOOK_SEND_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
 } = {}) {
@@ -121,24 +141,21 @@ export function createWebhook({
     throw new TypeError('store and log are required');
   }
 
-  let cachedConfig;
+  // 缓存项含 null（首次未配置也按时效过期，便于补齐配置后恢复）。
+  let cache = undefined; // { config, at }
   const lastAttemptAt = new Map(); // 防抖键 -> 上次发送/入队时刻（内存态，重启即清）
 
   function resolveConfig() {
-    if (cachedConfig !== undefined) return cachedConfig;
-    if (typeof url === 'string' && url.length > 0 && typeof key === 'string' && key.length > 0) {
-      cachedConfig = { url, key };
-      return cachedConfig;
-    }
+    const t = now();
+    if (cache !== undefined && t - cache.at < configTtlMs) return cache.config;
     const read = reader || createRegistryReader();
-    const resolved = resolveWebhookConfig({ env, readRegistry: read });
-    // 直接注入值与读取值可互补（如注入 url、环境补 key）。
-    const merged = {
-      url: (typeof url === 'string' && url) || resolved?.url || null,
-      key: (typeof key === 'string' && key) || resolved?.key || null,
-    };
-    cachedConfig = merged.url && merged.key ? merged : null;
-    return cachedConfig;
+    const config = resolveWebhookConfig({ env, readRegistry: read, platform, url, key });
+    cache = { config, at: t };
+    return config;
+  }
+
+  function invalidateConfig() {
+    cache = undefined;
   }
 
   async function attemptSend(payload, config) {
@@ -158,9 +175,11 @@ export function createWebhook({
         /* 忽略 */
       }
       if (res.status >= 200 && res.status < 300) return { ok: true, httpStatus: res.status };
+      invalidateConfig(); // 非 2xx：立即作废缓存，下次重读取当前配置
       return { ok: false, httpStatus: res.status };
     } catch {
       // 网络异常/超时：不取 err.message（可能含 URL），只按失败处理。
+      invalidateConfig(); // 网络错误同样作废缓存
       return { ok: false, httpStatus: undefined };
     }
   }
@@ -252,13 +271,23 @@ export function createWebhook({
       for (const item of abandoned) {
         log('webhook.abandoned', { attempt: item.attempts, eventCount: 1 });
       }
-      const config = resolveConfig();
-      if (!config) return { abandoned: abandoned.length, sent: 0, failed: 0, skipped: 'unconfigured' };
+      const initial = resolveConfig();
+      if (!initial) return { abandoned: abandoned.length, sent: 0, failed: 0, skipped: 'unconfigured' };
 
       const due = store.listDueWebhooks({ now: t, limit: 20 });
       let sent = 0;
       let failed = 0;
       for (const item of due) {
+        // 每条发送前重新取配置：前一条失败已作废缓存，使换地址/换密钥在同批内生效。
+        const config = resolveConfig();
+        if (!config) {
+          // 批次进行中变为未配置：推迟该条，保持受控日志，不发送。
+          store.markWebhookFailed(item.id, {
+            now: now(), nextSendAt: now() + backoffMs(item.attempts + 1),
+          });
+          failed += 1;
+          continue;
+        }
         const payload = item.payload && typeof item.payload === 'object' ? item.payload : null;
         if (!payload) {
           // 队列项正文缺失（不应发生）：按失败推迟，保持受控日志。
@@ -268,16 +297,23 @@ export function createWebhook({
         }
         const result = await attemptSend(payload, config);
         const t2 = now();
+        const attempted = item.attempts + 1; // 本次是第几次发送（首次在 onEvent 计为 1）
         if (result.ok) {
           store.markWebhookSent(item.id, { now: t2 });
-          log('webhook.sent', { attempt: item.attempts + 1 });
+          log('webhook.sent', { attempt: attempted });
           sent += 1;
+        } else if (isClientErrorStatus(result.httpStatus) && attempted >= clientMaxAttempts) {
+          // 指定 4xx：有限重试耗尽 → 受控终态，后续 pump（含重启后）不再发送。
+          store.markWebhookGaveUp(item.id, { now: t2, attempts: attempted });
+          log('webhook.gave-up', { httpStatus: result.httpStatus, attempts: attempted });
+          failed += 1;
         } else {
+          // 5xx / 网络错误 / 未耗尽 4xx：维持指数退避，24h 上限不变。
           store.markWebhookFailed(item.id, {
             now: t2,
             nextSendAt: t2 + backoffMs(item.attempts + 1),
           });
-          log('webhook.retry-failed', { attempt: item.attempts + 1, httpStatus: result.httpStatus });
+          log('webhook.retry-failed', { attempt: attempted, httpStatus: result.httpStatus });
           failed += 1;
         }
       }

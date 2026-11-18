@@ -259,6 +259,9 @@ export const DEFAULTS = Object.freeze({
   WEBHOOK_BACKOFF_MAX_MS: 5 * 60_000,
   WEBHOOK_GIVE_UP_MS: 24 * 60 * 60 * 1000,
   WEBHOOK_SEND_TIMEOUT_MS: 10_000,
+  // 补充单 A：配置缓存寿命上限 60 秒；指定 4xx 最多发送次数（首次 + 3 次重试）。
+  WEBHOOK_CONFIG_TTL_MS: 60_000,
+  WEBHOOK_CLIENT_MAX_ATTEMPTS: 4,
 });
 
 // ---- 校验助手 -------------------------------------------------------------
