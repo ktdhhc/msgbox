@@ -1,0 +1,90 @@
+# Grok 速查：msgbox 命令
+
+给 Grok 用的命令速查，与 `README.md` 和 `--help` 保持一致。本机 hub 必须一直运行；命令输出**单行 JSON**，错误也是 JSON 且退出码 1——**业务结果看 JSON 的 `status`/`result`，不要只看退出码**（拿到确定终态含 `pending` 时退出码为 0）。
+
+命令可用 `msgbox` 短名（需已把 `bin` 加入用户 PATH，可选），或用完整路径（不依赖 PATH）：
+
+```
+node C:\1projects\message_box\msgbox\bin\msgbox.mjs <命令> ...
+```
+
+下面示例用短名 `msgbox`；换成完整路径同样有效。
+
+## 查状态
+
+```
+msgbox status                         # hub 端口 + 各桥在线情况
+msgbox hosts                          # 桥能力/版本/在线
+msgbox task <taskId>                  # 查单个任务状态
+msgbox events --since <id>            # 事件历史（只返回 id > since）；lastId 供续读
+```
+
+## 查模型并指定模型（票03）
+
+```
+msgbox models --host zcode [--query <q>]   # --query 按 providerName/modelId 子串过滤
+msgbox create --host zcode --prompt "..." --model <id>
+msgbox send zcode:s1 --prompt "..." --model <id>
+```
+
+`--model <id>` 取自 `models` 返回的 `id` 字段，**原样填入**（形如 `<providerId>/<modelId>`，modelId 内可能含 `/`，不要拆）。桥调无参模型列表，`--query` 只是 CLI 侧过滤。
+
+## 建会话与权限模式（票04）
+
+```
+msgbox create --host zcode --prompt "..." [--project <id>] [--model <id>] [--mode <build|guarded|yolo>]
+msgbox mode <session> <build|guarded|yolo>
+```
+
+三档：`build`（默认：按规则询问，变更前确认）、`guarded`（自主执行：普通操作免确认，危险操作前单次确认）、`yolo`（完全访问：不再询问）。
+
+- `mode` 仅适用于插件项目内的会话，非插件项目报 `forbidden`。
+- `plan` 是宿主单独开关，插件接口不开放；旧值 `edit` 也不可切换。
+- `yolo` 需要插件清单声明 `sessions.fullAccess` 并经用户授权；未声明 `not-declared`、声明未授权 `not-granted`。0.2.1 新增 fullAccess 后旧授权回到待授权状态，需在 ZCode 里**重新授权**后 yolo 才可用。
+- **`create --mode` 与 `--project` 互斥**：带 `--mode` 必须省略 `--project`，否则报 `mode-requires-plugin-project`（省略 `--project` 即落在插件项目）。不带 `--mode` 的显式 `--project` 旧用法保留。
+- 已知限制：切换模式不改写已提交的输入；宿主/手机输入框不跟随插件切换，用户从界面再发消息会把会话模式改回输入框显示的模式。
+
+## 等待：三种写法（票05）
+
+`create`/`send` 成功回执带可复制的 `next.wait`，按状态：
+- 成功且有 operation → `msgbox wait <session> --command <commandId> --timeout 60000`（等宿主侧完成）；
+- `pending` → `msgbox wait <taskId> --timeout 60000`（只等 RPC 回执）；
+- 失败/拒绝且无可等待 operation → 无 `next` 字段。
+
+三种 wait 写法：
+
+```
+msgbox wait <taskId> [--timeout <ms>]                         # 等任务 RPC 终态
+msgbox wait <operation-json...> [--host <h>] [--timeout <ms>] [--mode any]  # 旧 JSON 写法
+msgbox wait <session> --command <commandId> [--timeout <ms>]  # 无 JSON（解决 PowerShell 吞引号）
+```
+
+无 JSON 写法里 `<session>` 带 `<host>:` 前缀原样，宿主从前缀派生；`--mode` 仅表示等待策略（`all` 默认 / `any`），与 `create --mode` 权限档位无关。旧 JSON 写法继续可用。
+
+## notify 与 ask（票06）
+
+两者都叫醒 Grok，区别在「要不要对方做决定」：
+
+```
+msgbox notify "<内容>" [--session <session>]   # 汇报/定时回调/完成说明，不要求决定
+msgbox ask "<问题>" [--session <session>]      # 提问，等 Grok 决定
+```
+
+- `notify` 正文必填，取调用方内容（先去 Unicode 控制字符，再按码点截前 200 字）；正文不进日志。
+- `ask` 摘要为受控短语。
+- `--session` 可选，格式 `zcode:<会话 id>`；省略也会叫醒 Grok，只是不带会话归属。
+- 回执 `{"ok":true,"eventId":N}`；webhook 正文 `suggestedAction` 给出 `msgbox events --since <N-1>`，可据此取回本事件。
+
+## 叫醒规则速览
+
+- 一律叫醒：`session.needs_attention`、`agent.ask`、`agent.notify`（notify/ask 无需 watch 或活跃任务）。
+- `session.idle` 有门槛：该会话有排队/在办任务、awaitingIdle 标记，或在关注列表（`msgbox watch`）——三者任一才叫醒。
+- `bridge.online/offline` 不叫醒。
+- 防抖：同会话同类型 60 秒内合并一次 POST，但事件历史完整保留。
+- 未配置 webhook URL/key 时：只记日志、不 POST，事件与 ask/notify 照常入库。
+
+## 错误码（受控）
+
+`unauthorized`、`bad-host`、`bad-json`、`body-too-large`、`invalid-input`、`unknown-action`、`task-not-found`、`bridge-not-found`、`task-expired`、`internal`，以及 CLI 侧 `hub-unreachable`、`wait-timeout`、`prompt-file-unreadable`、`unknown-command`、`mode-requires-plugin-project`。失败任务回执的 `errorCode` 会保留桥上报的受控码（如 `not-declared`/`not-granted`/`forbidden`）。message 均受控，不回显秘密或正文。
+
+完整说明见 `msgbox/README.md`；插件回调技能见 `zcode-bridge/plugins/msgbox-bridge/skills/msgbox-callback/SKILL.md`。

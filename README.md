@@ -3,7 +3,7 @@
 msgbox 在单台 Windows 机器上提供：
 
 - **hub**（`msgbox serve`）：本机 HTTP 服务，持久化任务、事件、桥与 webhook 发送队列；
-- **CLI**（`msgbox <命令>`）：Grok 或宿主 agent 通过它向宿主（当前为 zcode）提交调用、查询任务、读取会话、关注会话、主动提问；
+- **CLI**（`msgbox <命令>`）：Grok 或宿主 agent 通过它向宿主（当前为 zcode）提交调用、查询任务、读取会话、关注会话、主动提问（`ask`）或主动汇报/定时回调（`notify`）；
 - **叫醒**：会话事件符合条件时通过 webhook POST 叫醒 Grok，失败后持久化重试。
 
 零第三方依赖（Node ≥ 24 内置 `node:http` / `node:sqlite` / `node:test`），ESM 纯 JS。
@@ -110,7 +110,7 @@ msgbox mode zcode:s1 yolo
 ```
 
 - `operation` 是 create/send 成功回执里**宿主返回的可等待操作引用**（桥回执 `result.operation` 原样透传，形如 `{sessionId, commandId, …}`，字段名与宿主一致）。查询类动作、失败回执与 `pending` 时该字段为 `null`；hub 内部的派发对象（taskId/requestId/action/input）不经此字段暴露。
-- 查询类命令：`task` → `{"ok":true,"task":{…}}`；`hosts` → `{"ok":true,"hosts":[…]}`；`events` → `{"ok":true,"events":[…],"lastId":N}`；`watch/unwatch` → `{"ok":true,"session":"…","watched":true|false}`；`ask` → `{"ok":true,"eventId":N}`。
+- 查询类命令：`task` → `{"ok":true,"task":{…}}`；`hosts` → `{"ok":true,"hosts":[…]}`；`events` → `{"ok":true,"events":[…],"lastId":N}`；`watch/unwatch` → `{"ok":true,"session":"…","watched":true|false}`；`ask`/`notify` → `{"ok":true,"eventId":N}`。
 
 **wait 的两种分支**（按参数形态自动区分，语义不同）：
 
@@ -160,15 +160,15 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 
 ## 6. watch 规则与叫醒
 
-- 唤醒事件类型：`session.idle`、`session.needs_attention`、`agent.ask`；`bridge.online/offline` 不叫醒（补发任务、`msgbox hosts` 可见即可）。
+- 唤醒事件类型：`session.idle`、`session.needs_attention`、`agent.ask`、`agent.notify`；`bridge.online/offline` 不叫醒（补发任务、`msgbox hosts` 可见即可）。
 - `session.idle` 有门槛：该会话存在 queued/claimed 任务、存在 awaitingIdle 标记、或在关注列表（`msgbox watch`）——三者任一即叫醒，全部没有则不叫醒。
-- `session.needs_attention` 与 `agent.ask` **一律**叫醒。
+- `session.needs_attention`、`agent.ask`、`agent.notify` **一律**叫醒（ask/notify 无需 watch 或活跃任务）。
 - create/send 成功回执后，hub 持久化该会话的 awaitingIdle；该会话后续 `idle` 或 `needs_attention` 事件**叫醒一次并清除其全部 awaitingIdle**（一次事件收尾多个排队任务）。wait/list/read/projects 不置位。
 - 防抖：同会话同类型 60 秒内合并为一次 POST；合并不删事件历史（`msgbox events` 完整保留）。
-- webhook 正文：`{"type","session","summary","suggestedAction","at"}`，`summary` 为受控短语，**不含会话全文**；Grok 需要细节时自己 `msgbox read` 或 `msgbox events --since <id>`。认证为 `Authorization: Bearer <GROK_WEBHOOK_KEY>`。
+- webhook 正文：`{"type","session","summary","suggestedAction","at"}`。`summary` 对 `session.idle`/`needs_attention`/`agent.ask` 为受控短语；仅 `agent.notify` 取调用方文本（先去 Unicode 控制字符、再按码点截前 200 字）。正文都不含会话全文，不进日志；Grok 需要细节时自己 `msgbox read` 或 `msgbox events --since <id>`。认证为 `Authorization: Bearer <GROK_WEBHOOK_KEY>`。
 - 配置在每次发送前解析：Windows 上 `GROK_WEBHOOK_URL`/`GROK_WEBHOOK_KEY` 以注册表 `HKCU\Environment` 为准、缺失回退进程环境（非 Windows 只读进程环境）。成功路径上配置最多缓存 60 秒，故更换地址/密钥后最长 60 秒内仍用旧配置；任一次非 2xx 或网络错误立即作废缓存，下一次发送前（含重试）重新读取配置，无需重启 hub。
 - 发送失败（HTTP 非 2xx、超时、连接异常）入 SQLite 队列；5xx 与网络错误按指数退避重试，自首次入队 24 小时后放弃。400/401/403/404 每次重试前重读配置，最多额外重试 3 次，仍失败则结束该队列项（记受控日志 `webhook.gave-up`，带 httpStatus/attempts），后续补发（含重启后）不再发送。hub 重启后其余未决项自动补发。队列只存 POST 正文，不存 URL/key。
-- 未配置 `GROK_WEBHOOK_URL`/`GROK_WEBHOOK_KEY` 时：只记日志、不报错、不发 POST，事件与 ask 照常工作。
+- 未配置 `GROK_WEBHOOK_URL`/`GROK_WEBHOOK_KEY` 时：只记日志、不报错、不发 POST，事件与 ask/notify 照常工作。
 
 ## 7. 隔离测试
 
@@ -193,7 +193,7 @@ node --test "test/*.test.js"
 
 ## 9. 联调入口（正式桥）
 
-正式 ZCode 桥插件位于 `msgbox/zcode-bridge/`（票03）：读 `%USERPROFILE%\.msgbox\hub.json` 连 hub，`hello` 后长轮询领取任务，事件订阅 `ctx.sessions.onDidChangeList`。安装目录、插件市场位置、授权（`sessions.read`/`sessions.write`）、重启 ZCode 与 SELFTEST 会话的操作步骤由主管提供，用户执行。
+正式 ZCode 桥插件位于 `msgbox/zcode-bridge/`（票03）：读 `%USERPROFILE%\.msgbox\hub.json` 连 hub，`hello` 后长轮询领取任务，事件订阅 `ctx.sessions.onDidChangeList`。插件清单声明 `sessions.read`/`sessions.write`/`sessions.fullAccess`（0.2.1 起；`fullAccess` 为 yolo 所需且需用户重新授权；hosts 报告的是清单声明而非已授权状态）。安装目录、插件市场位置、重启 ZCode 与 SELFTEST 会话的操作步骤由主管提供，用户执行。
 
 联调时常用的 hub 侧命令序列：
 
