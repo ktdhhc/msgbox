@@ -11,7 +11,7 @@ description: 让 ZCode 里的宿主 agent 用 msgbox 主动通知 Grok。汇报�
 node C:\1projects\message_box\msgbox\bin\msgbox.mjs <命令> ...
 ```
 
-前提：本机 hub 正在运行（`node C:\1projects\message_box\msgbox\bin\msgbox.mjs status` 可查）。hub 不在时通知会排队，Grok 收不到，所以先确认 hub 在线。
+前提：本机 hub 进程需在跑（`node C:\1projects\message_box\msgbox\bin\msgbox.mjs status` 可查）。hub 运行中时，通知/提问在 hub 内排队，webhook 暂不可达也会在恢复投递后补发；但 hub **进程未运行**时 `msgbox` 命令会立即失败（退出码 1，`hub-unreachable`），此时不会替你排队——稍后重启 hub 再重试即可。不要在 hub 停着时以为消息已经送出。
 
 ## 何时用 notify，何时用 ask
 
