@@ -34,13 +34,14 @@ const USAGE =
   'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] | ' +
   'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] | ' +
   'mode <session> <build|guarded|yolo> | ' +
-  'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | task <taskId> | ' +
+  'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | ' +
+  'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
   'watch <session> | unwatch <session> | events [--since <id>] | ' +
   'ask "<问题>" [--session <session>]';
 
 const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
-  'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session',
+  'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session', 'command',
 ]);
 
 const COMMANDS = Object.freeze([
@@ -421,7 +422,22 @@ async function cmdMode(conn, flags, positional) {
 
 // ---- wait（主管裁定：taskId 只等 RPC 回执；operation 原样传桥）-------------
 
-function parseWaitArgs(positional) {
+/**
+ * 解析 wait 位置参数。
+ * 票05：--command 在分类前识别，`wait <session> --command <id>` 构造现有
+ * 宿主可等待操作引用 {sessionId, commandId}，复用 operation 分支；session
+ * 带 `<host>:` 前缀原样，host 由 deriveHostFromOperations 从前缀派生。
+ * 旧写法（taskId / 单/多 operation JSON）不变。
+ */
+function parseWaitArgs(positional, commandId = undefined) {
+  if (commandId !== undefined) {
+    // 新写法：恰好一个位置参数 = session；commandId 非空；不与 JSON 混用。
+    if (positional.length !== 1 || typeof commandId !== 'string' || commandId.length === 0
+        || !isSafeSessionRef(positional[0])) {
+      return { error: ERRORS.INVALID_INPUT };
+    }
+    return { operations: [{ sessionId: positional[0], commandId }], taskId: null };
+  }
   const operations = [];
   const taskIds = [];
   for (const arg of positional) {
@@ -459,7 +475,7 @@ function deriveHostFromOperations(operations) {
 }
 
 async function cmdWait(conn, flags, positional) {
-  const parsedArgs = parseWaitArgs(positional);
+  const parsedArgs = parseWaitArgs(positional, flags.command);
   if (parsedArgs.error) return emitError(parsedArgs.error);
   const timeout = parseTimeoutMs(flags, callWaitMs());
   if (timeout.error) return emitError(timeout.error);

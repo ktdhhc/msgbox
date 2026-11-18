@@ -51,6 +51,7 @@ msgbox send <session> (--prompt <t> | --prompt-file <p> | --prompt -)
             [--model <id>]                         续发到已有会话
 msgbox mode <session> <build|guarded|yolo>          切换插件项目会话的权限模式
 msgbox wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any]
+msgbox wait <session> --command <commandId> [--timeout <ms>]  无需 JSON 等宿主操作
 msgbox task <taskId>                               查单个任务当前状态
 msgbox watch <session> | unwatch <session>         关注列表增删
 msgbox events [--since <id>]                       事件历史（持久化递增 ID）
@@ -114,17 +115,25 @@ msgbox mode zcode:s1 yolo
 |---|---|---|
 | taskId | `msgbox wait <taskId> [--timeout <ms>]` | 轮询该任务的 RPC 回执终态 `done` / `failed` / `expired`（桥是否回了话），不代表宿主执行完成 |
 | operation | `msgbox wait <operation...> [--host <h>] [--timeout <ms>] [--mode any]` | 把 create/send 成功回执的 `operation` **原样**交桥执行宿主 wait（单次上限 60 秒），等宿主侧操作到位；逐操作状态在回执 `result` |
+| operation（无 JSON） | `msgbox wait <session> --command <commandId> [--timeout <ms>]` | 等价于把 `{sessionId:<session>,commandId:<id>}` 作为单个 operation；解决 PowerShell 5.1 吞 JSON 双引号问题，会话带 `<host>:` 前缀原样、宿主从前缀派生 |
 
-operation 分支的宿主必须可确定：显式 `--host <h>`，或引用内含 `<host>:` 前缀的字符串会话（如 `"sessionId":"zcode:s1"`）时自动推导；推不出报 `invalid-input`。多个 operation 默认 `mode=all`（全部到位才算完成），`--mode any` 任一即完成。
+operation 分支的宿主必须可确定：显式 `--host <h>`，或引用内含 `<host>:` 前缀的字符串会话（如 `"sessionId":"zcode:s1"`）时自动推导；推不出报 `invalid-input`。多个 operation 默认 `mode=all`（全部到位才算完成），`--mode any` 任一即完成。`--mode` 仅在此分支表示等待策略，与 `create --mode` 的权限档位无关。
+
+**create/send 回执的 `next.wait`**（可复制的下一条等待命令，按回执状态给）：
+- 成功且有可等待 operation：`msgbox wait <session> --command <commandId> --timeout 60000`（等宿主侧操作完成）；
+- pending（等 RPC 回执）：`msgbox wait <taskId> --timeout 60000`；
+- 失败/拒绝且无可等待 operation：不给出 `next` 字段，不编造 commandId。
 
 示例：
 
 ```
 msgbox send zcode:s1 --prompt "run the tests"
-# {"ok":true,"taskId":"…","operation":{"session":{…},"sessionId":"…","commandId":"…"},"status":"done","result":{…}}
+# {"ok":true,"taskId":"…","operation":{"session":{…},"sessionId":"…","commandId":"…"},
+#  "next":{"wait":"msgbox wait zcode:s1 --command … --timeout 60000"},"status":"done",…}
 
-msgbox wait '{"session":{…},"sessionId":"…","commandId":"…"}' --host zcode --timeout 30000
-# {"ok":true,"taskId":"…","operation":null,"status":"done","result":{"status":"completed","operations":[…]}}
+msgbox wait zcode:s1 --command <commandId> --timeout 30000
+# {"ok":true,"taskId":"…","operation":null,"status":"done","result":{"operations":[…]}}
+# 旧 JSON 写法继续可用：msgbox wait '{"session":{…},"sessionId":"…","commandId":"…"}' --host zcode --timeout 30000
 ```
 
 **错误响应**：`{"ok":false,"error":{"code":"<受控码>","message":"<受控文案>"}}`，退出码 1。message 受控，不回显秘密或正文。受控码包括：`unauthorized`、`bad-host`、`bad-json`、`body-too-large`、`invalid-input`、`unknown-action`、`task-not-found`、`bridge-not-found`、`task-expired`、`internal`，以及 CLI 侧的 `hub-unreachable`、`wait-timeout`、`prompt-file-unreadable`、`unknown-command`、`mode-requires-plugin-project`（`create --mode` 与 `--project` 互斥）。失败任务在 `/api/call` 回执的 `errorCode` 保留桥上报的受控码（如 `not-declared`/`not-granted`/`forbidden`）；业务结果看 JSON 而非退出码。

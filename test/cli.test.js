@@ -701,6 +701,53 @@ test('02.2 wait operation 分支：带 <host>: 前缀字符串会话自动推导
   }
 });
 
+// ---- 票05：wait --command 无 JSON 写法 --------------------------------------
+
+test('票05 wait <session> --command <id>：无需 JSON 到达 waitSessions，不误走 taskId', async () => {
+  let seenInput = null;
+  const env = await startCliEnv({
+    handlers: {
+      wait: (task) => {
+        seenInput = task.input;
+        return { ok: true, result: { operations: task.input.operations.map((op) => ({ ...op, status: 'done' })) } };
+      },
+    },
+  });
+  try {
+    // session 带 host: 前缀 → 从前缀派生 host；构造 {sessionId, commandId}。
+    const w = await runCli(
+      ['wait', 'zcode:s1', '--command', 'cmd_05_1', '--timeout', '2000'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(w.code, 0, `stdout=${w.stdout} stderr=${w.stderr}`);
+    const json = parseSingleJson(w);
+    assert.equal(json.status, 'done');
+    assert.deepEqual(seenInput.operations, [{ sessionId: 'zcode:s1', commandId: 'cmd_05_1' }]);
+    assert.equal(seenInput.mode, 'all');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票05 wait --command 错误路径：缺 session / 缺 command / 非法 session / 非法 timeout 均为受控 JSON', async () => {
+  const env = await startCliEnv();
+  try {
+    const cases = [
+      ['--command', 'c1'],                                  // 缺 session（无位置参数）
+      ['zcode:s1', '--command'],                            // 缺 command 值
+      ['bad ref', '--command', 'c1'],                       // 非法 session（含空格）
+      ['zcode:s1', '--command', 'c1', '--timeout', 'nope'], // 非法 timeout
+    ];
+    for (const args of cases) {
+      const r = await runCli(['wait', ...args], { dataDir: env.dataDir });
+      assert.equal(r.code, 1, `args=${JSON.stringify(args)} stdout=${r.stdout}`);
+      assert.equal(parseSingleJson(r).error.code, 'invalid-input');
+    }
+  } finally {
+    await env.stop();
+  }
+});
+
 test('02.2 watch / unwatch / events / ask 输出契约正确', async () => {
   const env = await startCliEnv();
   try {
@@ -1108,4 +1155,83 @@ test('票04 接缝 不带 mode 的 create 与 send 失败仍为 bridge-error（�
     assert.equal(sd.code, 0, sd.stdout);
     assert.equal(parseSingleJson(sd).errorCode, 'bridge-error');
   });
+});
+
+// ---- 票05：create/send 回执 next.wait 三分支 ---------------------------------
+
+test('票05 create 成功且有 operation：next.wait 为可复制的 --command 等待命令', async () => {
+  const env = await startCliEnv({
+    handlers: {
+      create: () => ({
+        ok: true,
+        result: {
+          creation: 'created', session: 'zcode:new1',
+          operation: { sessionId: 'zcode:new1', commandId: 'cmd_create_nw', requestId: 'r1' },
+        },
+      }),
+    },
+  });
+  try {
+    const r = await runCli(['create', '--host', 'zcode', '--prompt', 'NW1'], { dataDir: env.dataDir });
+    const json = parseSingleJson(r);
+    assert.equal(json.status, 'done');
+    assert.equal(json.operation.commandId, 'cmd_create_nw'); // 原 operation 保留
+    assert.equal(json.next.wait,
+      'msgbox wait zcode:new1 --command cmd_create_nw --timeout 60000');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票05 send 成功且有 operation：next.wait 用会话与 host commandId', async () => {
+  const env = await startCliEnv({
+    handlers: {
+      send: () => ({
+        ok: true,
+        result: {
+          status: 'accepted', accepted: 'start_now',
+          operation: { sessionId: 'zcode:s1', commandId: 'cmd_send_nw' },
+        },
+      }),
+    },
+  });
+  try {
+    const r = await runCli(['send', 'zcode:s1', '--prompt', 'NW2'], { dataDir: env.dataDir });
+    const json = parseSingleJson(r);
+    assert.equal(json.next.wait, 'msgbox wait zcode:s1 --command cmd_send_nw --timeout 60000');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票05 pending：next.wait 为 taskId 等待字符串（只等 RPC 回执）', async () => {
+  const env = await startCliEnv({ bridge: false }); // 宿主离线 → 提交后超时 pending
+  try {
+    const r = await runCli(['create', '--host', 'zcode', '--prompt', 'NW-PENDING'],
+      { dataDir: env.dataDir });
+    const json = parseSingleJson(r);
+    assert.equal(json.status, 'pending');
+    assert.ok(json.taskId);
+    assert.equal(json.next.wait, `msgbox wait ${json.taskId} --timeout 60000`);
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票05 失败/拒绝且无可等待 operation：省略 next.wait，不编造 commandId', async () => {
+  const env = await startCliEnv({
+    handlers: {
+      create: () => ({ ok: false, errorCode: 'rejected' }),
+    },
+  });
+  try {
+    const r = await runCli(['create', '--host', 'zcode', '--prompt', 'NW-FAIL'],
+      { dataDir: env.dataDir });
+    const json = parseSingleJson(r);
+    assert.equal(json.status, 'failed');
+    assert.equal(json.operation, null);
+    assert.equal(json.next, undefined, '失败且无 operation 不生成 next 空壳');
+  } finally {
+    await env.stop();
+  }
 });
