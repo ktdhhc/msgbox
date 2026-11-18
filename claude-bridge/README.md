@@ -1,0 +1,49 @@
+# msgbox Claude Code 桥
+
+Claude Code 桌面端插件（hooks 模块），把 Claude 会话接到本机 msgbox hub。设计见 `docs/bot-bridge-design.md` §8、§11。
+
+## 它做什么
+
+每个打开的 Claude 会话里各运行一份：
+
+- **事件**：主线程每一轮结束报 `session.idle`；权限审批框弹出时报 `session.needs_attention`（以 `claude-events` 身份上报，会话引用为 `claude:local_…`）。
+- **给 agent 的工具**：`msgbox_notify`（汇报，叫醒 Grok）、`msgbox_ask`（提问，叫醒 Grok，答复以后作为新消息回到本会话）。hub 还没有 `/api/notify` 时，notify 自动走 ask。
+
+**值班会话**（在某个会话里输入 `/msgbox-duty` 指定，`/msgbox-duty off` 取消）额外以 `claude-bridge` 身份领取 hub 里 `host=claude` 的任务，用桌面端自带的会话工具执行：
+
+| hub 动作 | 实现 | 说明 |
+|---|---|---|
+| `list` | `list_sessions` | 按标题子串（`--query`）、工作目录（`--project`）过滤 |
+| `projects` | `list_sessions` | Claude 没有项目，返回会话用过的工作目录 |
+| `read` | `get_session` / `list_events` | `--messages` 返回对话文本 |
+| `send` | `send_message` | 会话忙时排队；未打开的会话也能送达；对方看到“来自 <值班会话标题>” |
+| `create` | 不支持 | 见下 |
+
+## 已知限制
+
+- **不能新建会话**：Claude 桌面端拒绝插件代码调用 `start_session`；在开着远程控制的会话里，由插件触发的那一轮里 agent 也不能新建会话（2026-11-18 实测）。需要新会话时请在桌面端手动建，再用 `msgbox send` 派活。
+- **不能切换已有会话的权限模式**：提高权限一定弹确认卡片，无法无人值守。
+- 值班会话必须开着；它没开时 `host=claude` 的任务在 hub 排队。建议单独开一个会话当值班，起个明确的名字（例如“msgbox 值班”），平时保持空闲。
+- hub 停着时，这期间的事件丢失（任务不受影响）。
+
+## 安装（在终端里执行）
+
+```powershell
+claude plugin marketplace add C:\1projects\message_box\msgbox\claude-bridge
+claude plugin install msgbox-claude-bridge@msgbox-claude --scope user
+```
+
+本地目录市场直接读这个文件夹：改了代码后，在会话里执行 `/reload-plugins` 即生效，无需重装。新开的会话自动加载；已开的会话执行一次 `/reload-plugins`。
+
+卸载：
+
+```powershell
+claude plugin uninstall msgbox-claude-bridge@msgbox-claude
+claude plugin marketplace remove msgbox-claude
+```
+
+## 校验
+
+```powershell
+claude plugin validate C:\1projects\message_box\msgbox\claude-bridge\plugins\msgbox-claude-bridge
+```

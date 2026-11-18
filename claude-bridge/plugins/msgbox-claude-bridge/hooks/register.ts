@@ -1,0 +1,319 @@
+import type { Register } from 'claude-code'
+
+// msgbox Claude Code bridge (docs/bot-bridge-design.md §8).
+//
+// Every open session runs one copy of this module:
+//   - reports `session.idle` at the end of each main-thread turn, and `session.needs_attention`
+//     when a permission dialog is about to be shown;
+//   - gives the model two tools, msgbox_notify / msgbox_ask, that wake the Grok bot through the hub.
+// The duty session (chosen with /msgbox-duty) also pulls hub tasks for host `claude` and runs them
+// with the desktop's own session tools: list / projects / read / send. Only one copy pulls, so a
+// host-level task never runs in a random session.
+//
+// `create` is not supported: Claude Desktop refuses start_session when a plugin's code calls it,
+// and also in a plugin-started turn of a session under Remote Control (tested 2026-11-18).
+//
+// Never logs prompts, transcripts or the hub token.
+
+const VERSION = '0.1.0'
+const HOST = 'claude'
+const DUTY_BRIDGE = 'claude-bridge'
+const EVENT_BRIDGE = 'claude-events'
+const DUTY_KEY = 'dutyEngineSessionId'
+const PULL_EVERY_MS = 2000
+const HEARTBEAT_EVERY_MS = 15000
+
+// Module state (starts over on reload).
+let hub: { port: number; token: string } | null = null
+let localId: string | null = null
+let engineId: string | null = null
+let pulling = false
+let lastHelloAt = 0
+const helloed = new Set<string>()
+
+function message(e: unknown): string {
+  return (e instanceof Error ? e.message : String(e)).replace(/Bearer\s+\S+/g, 'Bearer <token>').slice(0, 300)
+}
+
+function cleanText(value: unknown): string {
+  // Prompt files written by Windows PowerShell start with a BOM.
+  return String(value ?? '').replace(/^﻿/, '').trim()
+}
+
+/** Text of a $.tool.call result, whatever shape the tool answered in. */
+function toolText(res: any): string {
+  if (!res) return ''
+  if (typeof res.text === 'string') return res.text
+  const r = res.result
+  if (typeof r === 'string') return r
+  if (Array.isArray(r)) return r.map((b: any) => (typeof b === 'string' ? b : b?.text ?? '')).join('\n')
+  return JSON.stringify(r ?? '')
+}
+
+/** hub.json lives in MSGBOX_DATA_DIR, else %USERPROFILE%\.msgbox (same rule as the hub). */
+async function hubJsonPath($: any): Promise<string> {
+  const dataDir = await $.env.get('MSGBOX_DATA_DIR')
+  if (dataDir) return `${dataDir}/hub.json`
+  const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME')) ?? ''
+  return `${home}/.msgbox/hub.json`
+}
+
+async function loadHub($: any, force = false) {
+  if (hub && !force) return hub
+  try {
+    const parsed = JSON.parse(await $.fs.read(await hubJsonPath($)))
+    hub = Number.isInteger(parsed.port) && typeof parsed.token === 'string' ? { port: parsed.port, token: parsed.token } : null
+  } catch {
+    hub = null
+  }
+  return hub
+}
+
+/** POST to the hub; re-reads hub.json once on 401 (the token changes when the hub restarts fresh). */
+async function hubPost($: any, path: string, body: unknown): Promise<any> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cfg = await loadHub($, attempt > 0)
+    if (!cfg) throw new Error('hub-config-missing')
+    const res = await $.http.fetch(`http://127.0.0.1:${cfg.port}${path}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${cfg.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    if (res.status === 401 && attempt === 0) continue
+    let parsed: any = null
+    try { parsed = JSON.parse(res.text) } catch { /* keep null */ }
+    if (!res.ok) throw new Error(`hub-http-${res.status}${parsed?.error ? `:${typeof parsed.error === 'string' ? parsed.error : parsed.error.code}` : ''}`)
+    return parsed
+  }
+  throw new Error('hub-unauthorized')
+}
+
+async function myLocalId($: any): Promise<string | null> {
+  if (localId) return localId
+  try {
+    const info = JSON.parse(toolText(await $.tool.call({ tool: 'mcp__ccd_session_mgmt__get_session', session_id: 'self' })))
+    if (typeof info.sessionId === 'string') localId = info.sessionId
+  } catch { /* desktop tools unavailable (terminal session): events go without a session ref */ }
+  return localId
+}
+
+async function isDuty($: any): Promise<boolean> {
+  try {
+    engineId = engineId ?? (await $.session.id())
+    return (await $.store.get(DUTY_KEY)) === engineId
+  } catch {
+    return false
+  }
+}
+
+async function hello($: any, bridgeId: string, capabilities: string[]) {
+  await hubPost($, '/bridge/hello', { host: HOST, bridgeId, version: VERSION, capabilities })
+  helloed.add(bridgeId)
+}
+
+async function postEvent($: any, type: string) {
+  const id = await myLocalId($)
+  const event = { type, session: id ? `${HOST}:${id}` : undefined, at: await $.clock.now() }
+  try {
+    if (!helloed.has(EVENT_BRIDGE)) await hello($, EVENT_BRIDGE, ['events'])
+    await hubPost($, '/bridge/event', { bridgeId: EVENT_BRIDGE, events: [event] })
+  } catch (e) {
+    if (message(e).includes('bridge-not-found')) helloed.delete(EVENT_BRIDGE)
+    // The hub may be down; an event lost here is not retried (same as the ZCode bridge).
+  }
+}
+
+// ---- duty: run hub tasks with the desktop session tools ----------------------------------
+
+function stripHost(ref: unknown): string {
+  const s = String(ref ?? '')
+  return s.startsWith(`${HOST}:`) ? s.slice(HOST.length + 1) : s
+}
+
+async function runList($: any, input: any) {
+  const limit = Number.isInteger(input?.limit) ? input.limit : 20
+  const raw = JSON.parse(toolText(await $.tool.call({ tool: 'mcp__ccd_session_mgmt__list_sessions', limit: Math.min(200, limit * 3) })))
+  const q = typeof input?.query === 'string' ? input.query.toLowerCase() : ''
+  const rows = (Array.isArray(raw) ? raw : [])
+    .filter((s: any) => !q || String(s.title ?? '').toLowerCase().includes(q))
+    .filter((s: any) => !input?.project || String(s.cwd ?? '').toLowerCase() === String(input.project).toLowerCase())
+    .slice(0, limit)
+    .map((s: any) => ({
+      session: `${HOST}:${s.sessionId}`,
+      title: s.title,
+      status: s.isRunning ? 'running' : 'idle',
+      project: s.cwd,
+      updatedAt: s.lastActivityAt,
+      archived: s.isArchived === true,
+    }))
+  return { sessions: rows }
+}
+
+async function runProjects($: any, input: any) {
+  // Claude Code has no projects; a project is a working folder.
+  const raw = JSON.parse(toolText(await $.tool.call({ tool: 'mcp__ccd_session_mgmt__list_sessions', limit: 200 })))
+  const q = typeof input?.query === 'string' ? input.query.toLowerCase() : ''
+  const folders = [...new Set((Array.isArray(raw) ? raw : []).map((s: any) => String(s.cwd ?? '')).filter(Boolean))]
+    .filter(f => !q || f.toLowerCase().includes(q))
+  return { projects: folders.map(f => ({ project: f, title: f })) }
+}
+
+async function runRead($: any, input: any) {
+  const id = stripHost(input.session)
+  if (input.view === 'messages') {
+    const text = toolText(await $.tool.call({ tool: 'mcp__ccd_session_mgmt__list_events', session_id: id, limit: Number.isInteger(input.limit) ? input.limit : 10 }))
+    return { view: 'messages', session: `${HOST}:${id}`, text }
+  }
+  const info = JSON.parse(toolText(await $.tool.call({ tool: 'mcp__ccd_session_mgmt__get_session', session_id: id })))
+  return {
+    view: 'summary',
+    session: `${HOST}:${id}`,
+    summary: {
+      title: info.title,
+      status: info.isRunning ? 'running' : 'idle',
+      project: info.cwd,
+      model: info.model,
+      updatedAt: info.lastActivityAt,
+      archived: info.isArchived === true,
+    },
+  }
+}
+
+async function runSend($: any, input: any) {
+  const id = stripHost(input.session)
+  const res = await $.tool.call({ tool: 'mcp__ccd_session_mgmt__send_message', session_id: id, message: cleanText(input.prompt) })
+  // status 'failed' (not 'rejected'): the hub retries every 'rejected' as a cold start, which a
+  // refusal or a closed target is not.
+  if (res?.deny !== undefined) return { status: 'failed', reason: 'denied', detail: String(res.deny).slice(0, 200) }
+  const text = toolText(res)
+  const delivery = (text.match(/delivery:\s*([a-z_]+)/i) ?? [])[1]
+  if (delivery === 'delivered') return { status: 'accepted', admission: 'accepted', delivery: 'start_now', session: `${HOST}:${id}` }
+  if (delivery === 'queued') return { status: 'accepted', admission: 'accepted', delivery: 'queued', session: `${HOST}:${id}` }
+  return { status: 'failed', reason: 'not-delivered', detail: text.slice(0, 200) }
+}
+
+async function runTask($: any, task: any): Promise<{ ok: boolean; result: unknown }> {
+  const input = task.input ?? {}
+  switch (task.action) {
+    case 'list': return { ok: true, result: await runList($, input) }
+    case 'projects': return { ok: true, result: await runProjects($, input) }
+    case 'read': return { ok: true, result: await runRead($, input) }
+    case 'send': { const r = await runSend($, input); return { ok: r.status === 'accepted', result: r } }
+    case 'create':
+      return {
+        ok: false,
+        result: {
+          creation: 'failed',
+          reason: 'unsupported',
+          detail: 'Claude Code sessions cannot be created through msgbox; create it in the desktop app, then use send.',
+        },
+      }
+    default: return { ok: false, result: { error: 'unsupported-action', action: task.action } }
+  }
+}
+
+async function pullOnce($: any) {
+  if (pulling) return
+  pulling = true
+  try {
+    if (!(await isDuty($))) return
+    const now = await $.clock.now()
+    if (!helloed.has(DUTY_BRIDGE) || now - lastHelloAt > HEARTBEAT_EVERY_MS) {
+      await hello($, DUTY_BRIDGE, ['sessions.read', 'sessions.send'])
+      lastHelloAt = now
+    }
+    const body = await hubPost($, '/bridge/pull', { bridgeId: DUTY_BRIDGE, waitMs: 0 })
+    for (const task of body?.tasks ?? []) {
+      let outcome: { ok: boolean; result: unknown }
+      try {
+        outcome = await runTask($, task)
+      } catch (e) {
+        outcome = { ok: false, result: { error: 'bridge-exception', detail: message(e) } }
+      }
+      await hubPost($, '/bridge/result', { bridgeId: DUTY_BRIDGE, taskId: task.taskId, requestId: task.requestId, ...outcome })
+    }
+  } catch (e) {
+    if (message(e).includes('bridge-not-found')) helloed.delete(DUTY_BRIDGE)
+  } finally {
+    pulling = false
+  }
+}
+
+// ---- agent tools ------------------------------------------------------------------------
+
+async function askOrNotify($: any, kind: 'ask' | 'notify', text: string): Promise<string> {
+  const id = await myLocalId($)
+  const session = id ? `${HOST}:${id}` : undefined
+  try {
+    if (kind === 'notify') {
+      try {
+        await hubPost($, '/api/notify', { message: text, session })
+        return 'Sent to the Grok bot.'
+      } catch (e) {
+        // A hub without /api/notify answers 404 or 400 invalid-input for the unknown route;
+        // fall back to ask, which also wakes the bot.
+        if (!/^hub-http-(404|400)/.test(message(e))) throw e
+      }
+    }
+    const r = await hubPost($, '/api/ask', { message: text, session })
+    return `Sent to the Grok bot (event ${r?.eventId ?? '?'}). Its answer, if any, arrives later as a new message in this session.`
+  } catch (e) {
+    return `Could not reach the msgbox hub (${message(e)}). Is "msgbox serve" running?`
+  }
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    try { engineId = await $.session.id() } catch { /* keep null */ }
+    await $.tool.register({
+      name: 'msgbox_notify',
+      description:
+        "Send a short report to the user's Grok bot through the local msgbox hub, waking the bot so it tells the user in chat. Use when the user asked you to report back to Grok, or for a scheduled/periodic check-in. Keep it under 200 characters; put details in this session.",
+      inputSchema: { type: 'object', properties: { message: { type: 'string', description: 'Short report, under 200 characters.' } }, required: ['message'] },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'msgbox_ask',
+      description:
+        'Ask the user a question through their Grok bot (via the local msgbox hub) when you need a decision and the user is not watching this session. Returns at once; the answer arrives later as a new message here.',
+      inputSchema: { type: 'object', properties: { question: { type: 'string' } }, required: ['question'] },
+      isDeferred: false,
+    })
+    await $.command.register({ name: 'msgbox-duty', description: 'Make this session the msgbox duty session (runs hub tasks for Claude Code). "/msgbox-duty off" to stop.' })
+    $.clock.every(PULL_EVERY_MS, () => { void pullOnce($) })
+    return started
+  })
+
+  on('command.run', { command: 'msgbox-duty' }, async ($, e) => {
+    const id = engineId ?? (await $.session.id())
+    if (e.args.trim() === 'off') {
+      if ((await $.store.get(DUTY_KEY)) === id) await $.store.delete(DUTY_KEY)
+      return { text: 'msgbox: this session is no longer the duty session.' }
+    }
+    await $.store.set(DUTY_KEY, id)
+    helloed.delete(DUTY_BRIDGE)
+    return { text: 'msgbox: this session is now the duty session; it runs hub tasks for host "claude". Keep it open.' }
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    if (!(e as { agentId?: string }).agentId) void postEvent($, 'session.idle')
+    return done
+  })
+
+  // Only when the permission dialog is really about to be shown (tool.check also fires for asks
+  // that auto mode settles by itself, which gave false alarms).
+  on('classic.PermissionRequest', async ($, e, next) => {
+    void postEvent($, 'session.needs_attention')
+    return next(e)
+  })
+
+  on('tool.call', { tool: 'mcp__msgbox-claude-bridge__msgbox_notify' }, async ($, e) => ({
+    result: await askOrNotify($, 'notify', cleanText((e as { message?: unknown }).message).slice(0, 2000)),
+  }))
+
+  on('tool.call', { tool: 'mcp__msgbox-claude-bridge__msgbox_ask' }, async ($, e) => ({
+    result: await askOrNotify($, 'ask', cleanText((e as { question?: unknown }).question).slice(0, 2000)),
+  }))
+}

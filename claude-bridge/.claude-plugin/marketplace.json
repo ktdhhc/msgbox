@@ -1,0 +1,11 @@
+{
+  "name": "msgbox-claude",
+  "owner": { "name": "local" },
+  "plugins": [
+    {
+      "name": "msgbox-claude-bridge",
+      "source": "./plugins/msgbox-claude-bridge",
+      "description": "Connects Claude Code desktop sessions to the local msgbox hub."
+    }
+  ]
+}
