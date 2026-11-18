@@ -165,3 +165,52 @@ msgbox create --host zcode --prompt-file prompt.txt
 msgbox task <taskId>                # 查回执与结果
 msgbox hosts / list / read / events
 ```
+
+## 启动与常驻（Windows）
+
+hub 必须一直运行：它停着时，任务会排队等它，但宿主报来的“做完了”等事件会丢，Grok 也就收不到通知。同一时间只能有一个 hub（占用 47831 端口，第二个会启动失败）。
+
+**不要让 AI 助手在它自己的会话里启动 hub**：会话结束时后台进程会被一起停掉。请用下面任一种方式自己启动。
+
+### 方式一：前台运行（调试用）
+
+打开普通终端（Windows Terminal / PowerShell）：
+
+```powershell
+node C:\1projects\message_box\msgbox\bin\msgbox.mjs serve
+```
+
+输出 `{"ok":true,"command":"serve","port":47831,"state":"listening"}` 即启动成功。窗口要一直开着，关窗或 Ctrl+C 即停止。
+
+### 方式二：后台运行（不占窗口）
+
+```powershell
+# 启动
+Start-Process node -ArgumentList 'C:\1projects\message_box\msgbox\bin\msgbox.mjs','serve' -WindowStyle Hidden
+
+# 停止
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'msgbox\.mjs.+serve' } | ForEach-Object { Stop-Process -Id $_.ProcessId }
+```
+
+### 方式三：登录 Windows 时自动启动（推荐长期使用）
+
+```powershell
+# 创建：登录时以当前用户、普通权限在后台启动
+schtasks /create /tn "msgbox-hub" /sc onlogon /rl limited /f /tr "powershell -NoProfile -WindowStyle Hidden -Command node C:\1projects\message_box\msgbox\bin\msgbox.mjs serve"
+
+# 不等重新登录，立即运行一次
+schtasks /run /tn "msgbox-hub"
+
+# 删除
+schtasks /delete /tn "msgbox-hub" /f
+```
+
+### 检查与重启
+
+```powershell
+node C:\1projects\message_box\msgbox\bin\msgbox.mjs status   # hub 是否在跑、各桥是否在线
+```
+
+- 运行文件在 `%USERPROFILE%\.msgbox\`（`hub.json` 令牌、`msgbox.sqlite`、`logs\`）。
+- 修改了 `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY` 后，先停止再重新启动 hub。
+- hub 重启后，ZCode 桥会在 30 秒内自动重新连上，不用重启 ZCode。
