@@ -70,6 +70,49 @@ function hostOperationOf(result) {
   return op;
 }
 
+/**
+ * 票05（返工 05-1）：在 /api/call 回执构造处统一生成可复制的下一条 wait 命令。
+ * 审定三分支：
+ *  1. 成功（done）且含可等待 operation → `msgbox wait <session> --command <commandId> --timeout 60000`；
+ *     commandId 用宿主返回值，绝不编造。真实桥的 operation.sessionId 是裸 id
+ *     （桥只规范化顶层 result.session），故裸 id 用任务 host 补 `<host>:` 前缀，
+ *     已有前缀原样保留，保证复制出的命令能通过 isSafeSessionRef 校验。
+ *  2. pending → `msgbox wait <taskId> --timeout 60000`（只等 RPC 回执）。
+ *  3. 失败/拒绝且无可等待 operation → 返回 null，调用方省略 next 字段（不制造空壳）。
+ * taskId 等 RPC 回执 vs session+command 等宿主操作，两种等待语义不同。
+ */
+const NEXT_WAIT_TIMEOUT_MS = 60_000;
+function withHostPrefix(session, host) {
+  if (typeof session !== 'string' || session.length === 0) return null;
+  if (session.includes(':') || typeof host !== 'string' || host.length === 0) return session;
+  return `${host}:${session}`;
+}
+function nextWaitOf({ status, result, taskId, action, host }) {
+  // 返工 05-2：仅 create/send 有 next.wait；其他 action 回执保持原契约。
+  if (action !== 'create' && action !== 'send') return null;
+  if (status === 'pending') {
+    return taskId ? `msgbox wait ${taskId} --timeout ${NEXT_WAIT_TIMEOUT_MS}` : null;
+  }
+  if (status !== 'done') return null;
+  const op = hostOperationOf(result);
+  if (!op || typeof op.commandId !== 'string' || op.commandId.length === 0) return null;
+  const session = withHostPrefix(
+    (typeof op.sessionId === 'string' && op.sessionId) ||
+    (typeof op.session === 'string' && op.session) ||
+    (op.session && typeof op.session === 'object' && op.session.sessionId),
+    host,
+  );
+  if (!session) return null;
+  return `msgbox wait ${session} --command ${op.commandId} --timeout ${NEXT_WAIT_TIMEOUT_MS}`;
+}
+
+/** 仅当存在 next.wait 时附加 next 字段，否则原样返回回执。 */
+function withNextWait(body, ctx) {
+  const wait = nextWaitOf(ctx);
+  if (!wait) return body;
+  return { ...body, next: { wait } };
+}
+
 function defaultDataDir() {
   if (process.env.MSGBOX_DATA_DIR) return process.env.MSGBOX_DATA_DIR;
   // %USERPROFILE%\.msgbox：不在 AppData 下，避免 MSIX 打包应用（如 Claude 桌面端）启动的进程被重定向到私有目录。
@@ -584,21 +627,28 @@ export function createHub(options = {}) {
         if (Date.now() >= deadline) {
           log('api.call.pending', { action: 'call', taskId: task.taskId });
           // pending：宿主回执未到，尚无 operation 引用。
-          return sendJson(res, 200, { ok: true, status: 'pending', taskId: task.taskId, operation: null });
+          return sendJson(res, 200, withNextWait(
+            { ok: true, status: 'pending', taskId: task.taskId, operation: null },
+            { status: 'pending', result: null, taskId: task.taskId, action: body.action, host: task.host },
+          ));
         }
         await sleep(Math.min(config.pollIntervalMs, Math.max(1, deadline - Date.now())));
         current = store.getTask(task.taskId, { now: config.now() });
       }
       log('api.call.completed', { action: 'call', taskId: task.taskId, status: current.status });
-      return sendJson(res, 200, {
+      const op = hostOperationOf(current.result);
+      return sendJson(res, 200, withNextWait({
         ok: true,
         taskId: task.taskId,
         // B1（复审裁定）：宿主 operation 引用（回执里原样），无则 null。
-        operation: hostOperationOf(current.result),
+        operation: op,
         status: current.status,
         result: current.result ?? null,
         errorCode: current.errorCode ?? null,
-      });
+      }, {
+        status: current.status, result: current.result, taskId: task.taskId,
+        action: body.action, host: current.host,
+      }));
     }
 
     if (pathname.startsWith('/api/task/')) {
@@ -681,6 +731,39 @@ export function createHub(options = {}) {
       return sendJson(res, 200, { ok: true, eventId });
     }
 
+    // 票06：agent 主动汇报（notify）。复用 ask 的校验与事件入库模式；
+    // 与 ask 的区别：一律叫醒、summary 允许调用方文本（由 webhook 侧去 Cc + 截 200）。
+    if (pathname === '/api/notify') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-notify' });
+      const message = typeof body.message === 'string' ? body.message : '';
+      if (message.length === 0 || message.length > ASK_MESSAGE_MAX) {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-notify' });
+      }
+      let sessionRef = null;
+      if (body.session !== undefined && body.session !== null) {
+        if (!isSafeSessionRef(body.session)) {
+          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-notify' });
+        }
+        sessionRef = body.session;
+      }
+      const eventId = store.appendEvent({
+        type: EVENTS.AGENT_NOTIFY,
+        sessionRef,
+        at: config.now(),
+        data: { message },
+      });
+      log('api.notify', { action: 'notify', eventCount: 1 });
+      // 叫醒不阻塞响应；未配置 webhook 时 onEvent 只记受控日志。
+      if (webhook) {
+        void webhook
+          .onEvent({
+            type: EVENTS.AGENT_NOTIFY, sessionRef, eventId, at: config.now(), summary: message,
+          })
+          .catch(() => {});
+      }
+      return sendJson(res, 200, { ok: true, eventId });
+    }
+
     if (pathname === '/api/watch' || pathname === '/api/unwatch') {
       if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
       if (!isSafeSessionRef(body.session)) {
@@ -720,6 +803,7 @@ export function createHub(options = {}) {
         pathname === '/api/hosts' ||
         pathname === '/api/events' ||
         pathname === '/api/ask' ||
+        pathname === '/api/notify' ||
         pathname === '/api/watch' ||
         pathname === '/api/unwatch' ||
         pathname.startsWith('/api/task/');

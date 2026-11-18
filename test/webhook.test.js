@@ -892,3 +892,178 @@ test('02.A gave-up 日志与队列脱敏：URL/key 不出现，gave-up 仅含受
     assert.equal(qText.includes(KEY_MARK), false);
   } finally { store.close(); await fake.stop(); }
 });
+
+// ---- 票06：agent.notify 叫醒与受限短摘要 -------------------------------------
+
+test('票06 agent.notify 一律叫醒（无 watch/活跃任务），summary 为截断后调用方文本', async () => {
+  const env = await makeWebhookEnv();
+  try {
+    const eventId = env.store.appendEvent({
+      type: 'agent.notify', sessionRef: null, at: env.clock.now(),
+      data: { message: 'NOTIFY-MARKER-06' },
+    });
+    const r = await env.wh.onEvent({
+      type: 'agent.notify', eventId, at: env.clock.now(),
+      summary: '  汇报进度 \u0007 你好  ',
+    });
+    assert.equal(r.woke, true); // 无 session、无 watch 也叫醒
+    await env.fake.waitFor(1);
+    const body = env.fake.requests[0].body;
+    assert.equal(body.type, 'agent.notify');
+    assert.equal(body.session, null);
+    // Cc 控制字符 \u0007 被去除；两端空格保留还是去除取决于实现（本票只要求去 Cc + 码点截断）。
+    assert.equal(body.summary.includes('\u0007'), false);
+    assert.equal(body.summary, '  汇报进度  你好  ');
+    // 正文不含事件里的 message 原文摘要标记（只有 summary 是被允许的计算结果）。
+    assert.equal(JSON.stringify(body).includes('NOTIFY-MARKER-06'), false);
+  } finally { await env.stop(); }
+});
+
+test('票06 summary 先去 Unicode Cc 再按码点截前 200，不切代理对', async () => {
+  const env = await makeWebhookEnv();
+  try {
+    // 100 个补充平面码点（😀 = 代理对）+ Cc 控制字符 + 伯数字。
+    const emoji = '\u{1F600}'.repeat(120); // 120 个码点，>200 时截断
+    const withCc = `A\u0000B${emoji}\u001F`;
+    await env.wh.onEvent({ type: 'agent.notify', summary: withCc, at: env.clock.now() });
+    await env.fake.waitFor(1);
+    const summary = env.fake.requests[0].body.summary;
+    // Cc 去除后应为 AB + 120 emoji = 122 码点（未超 200，不截断）。
+    assert.equal([...summary].length, 122);
+    assert.equal(summary.startsWith('AB'), true);
+    assert.equal(/[\u0000-\u001F\u007F-\u009F]/.test(summary), false);
+    // 超长：300 个中文码点 → 截前 200，且不切代理对。
+    const env2 = await makeWebhookEnv();
+    try {
+      await env2.wh.onEvent({ type: 'agent.notify', summary: '中'.repeat(300), at: env2.clock.now() });
+      await env2.fake.waitFor(1);
+      const s2 = env2.fake.requests[0].body.summary;
+      assert.equal([...s2].length, 200);
+      assert.equal(s2, '中'.repeat(200));
+    } finally { await env2.stop(); }
+    // 代理对边界：201 个 emoji → 前 200 个码点，仍是完整 emoji（不切代理对）。
+    const env3 = await makeWebhookEnv();
+    try {
+      await env3.wh.onEvent({ type: 'agent.notify', summary: '\u{1F600}'.repeat(201), at: env3.clock.now() });
+      await env3.fake.waitFor(1);
+      const s3 = env3.fake.requests[0].body.summary;
+      assert.equal([...s3].length, 200);
+      assert.equal(s3, '\u{1F600}'.repeat(200));
+    } finally { await env3.stop(); }
+  } finally { await env.stop(); }
+});
+
+test('票06 管线未提供 summary 时回退 WAKE_SUMMARY 默认短语；suggestedAction 用 eventId-1', async () => {
+  const env = await makeWebhookEnv();
+  try {
+    const eventId = env.store.appendEvent({
+      type: 'agent.notify', sessionRef: 'zcode:s9', at: env.clock.now(), data: { message: 'x' },
+    });
+    const r = await env.wh.onEvent({ type: 'agent.notify', sessionRef: 'zcode:s9', eventId });
+    assert.equal(r.woke, true);
+    await env.fake.waitFor(1);
+    const body = env.fake.requests[0].body;
+    assert.equal(body.summary, 'host agent reports a notification');
+    assert.equal(body.suggestedAction, `msgbox events --since ${eventId - 1}`);
+    const fetched = env.store.listEvents({ since: eventId - 1 });
+    assert.ok(fetched.find((e) => e.id === eventId && e.type === 'agent.notify'));
+  } finally { await env.stop(); }
+});
+
+test('票06 agent.notify 无 eventId 时 suggestedAction 回退 msgbox events；与 ask 防抖互不合并', async () => {
+  const env = await makeWebhookEnv();
+  try {
+    await env.wh.onEvent({ type: 'agent.notify', sessionRef: 'zcode:s1', summary: 'n1' });
+    await env.fake.waitFor(1);
+    assert.equal(env.fake.requests[0].body.suggestedAction, 'msgbox events');
+    // 同会话同类型防抖：紧接的第二条 notify 被合并。
+    const r2 = await env.wh.onEvent({ type: 'agent.notify', sessionRef: 'zcode:s1', summary: 'n2' });
+    assert.equal(r2.reason, 'debounced');
+    // 不同类型（ask）不被 notify 防抖合并。
+    const r3 = await env.wh.onEvent({ type: 'agent.ask', sessionRef: 'zcode:s1' });
+    assert.equal(r3.woke, true);
+    assert.equal(env.fake.callCount, 2);
+    assert.deepEqual(env.fake.requests.map((r) => r.body.type), ['agent.notify', 'agent.ask']);
+  } finally { await env.stop(); }
+});
+
+test('票06 其他事件 summary 仍受控：即使传入自由文本也不带入', async () => {
+  const env = await makeWebhookEnv();
+  try {
+    await env.wh.onEvent({ type: 'agent.ask', summary: 'FREE-TEXT-SHOULD-NOT-LEAK-06' });
+    await env.fake.waitFor(1);
+    const body = env.fake.requests[0].body;
+    assert.equal(body.summary, 'host agent asks a question');
+    assert.equal(JSON.stringify(body).includes('FREE-TEXT-SHOULD-NOT-LEAK-06'), false);
+  } finally { await env.stop(); }
+});
+
+test('票06 agent.notify 失败补发使用截断后正文，重试规则同票02', async () => {
+  const store = new Store({ dbPath: ':memory:' });
+  const log = makeLogCollector();
+  const clock = createClock(11_000_000);
+  const fake = await startFakeWebhook({ respond: () => ({ status: 500 }) });
+  const long = '通'.repeat(300);
+  const wh = createWebhook({
+    store, log, url: fake.url, key: 'k', now: clock.now,
+    debounceMs: 0, backoffMs: () => 10, configTtlMs: 60_000,
+  });
+  try {
+    const r = await wh.onEvent({ type: 'agent.notify', summary: long });
+    assert.equal(r.reason, 'queued');
+    await fake.waitFor(1);
+    const queued = store.findQueuedWebhookByKey('|agent.notify');
+    assert.ok(queued);
+    const cleaned = '通'.repeat(200);
+    assert.equal(queued.payload.summary, cleaned);
+    assert.equal([...queued.payload.summary].length, 200);
+    assert.equal(queued.payload.type, 'agent.notify');
+    // 队列不含 URL/key。
+    assert.equal(JSON.stringify(queued.payload).includes(fake.url), false);
+
+    // 固化为真实补发：推进到 backoff(1)=10ms，改成功响应后 pump。
+    fake.setRespond(() => ({ status: 200 }));
+    clock.advance(10);
+    const out = await wh.pump();
+    assert.equal(out.sent, 1);
+    await fake.waitFor(2);
+    const retried = fake.requests[1].body;
+    assert.equal(retried.type, 'agent.notify');
+    assert.equal(retried.summary, cleaned, '补发正文＝首次清洗后正文');
+    assert.equal([...retried.summary].length, 200);
+    assert.equal(store.findQueuedWebhookByKey('|agent.notify'), null); // 已发出
+  } finally { store.close(); await fake.stop(); }
+});
+
+test('票06 hub /api/notify → 入库 agent.notify → 假 webhook POST 截断后摘要', async () => {
+  const fake = await startFakeWebhook();
+  const ctx = await startHub({
+    webhook: {
+      url: fake.url, key: 'notify-key', debounceMs: 60_000,
+      backoffMs: (n) => 50 * 2 ** (n - 1),
+    },
+  });
+  try {
+    const message = '汇报：' + '进'.repeat(300) + '\u0000尾';
+    const res = await ctx.post('/api/notify', { message, session: 'zcode:s1' });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.ok, true);
+    const evs = ctx.hub.listEvents();
+    const notify = evs.find((e) => e.type === 'agent.notify');
+    assert.ok(notify);
+    assert.equal(notify.sessionRef, 'zcode:s1');
+    // 原始 message（含 Cc 与超长）完整入库；webhook 侧才截断。
+    assert.equal(notify.data.message, message);
+
+    await fake.waitFor(1, { timeoutMs: 3000 });
+    const body = fake.requests[0].body;
+    assert.equal(body.type, 'agent.notify');
+    // 去 Cc（\u0000）→ '汇报：'+'进'×300+'尾' → 码点截前 200 = '汇报：'+'进'×197。
+    assert.equal(body.summary, '汇报：' + '进'.repeat(197));
+    assert.equal([...body.summary].length, 200);
+    assert.equal(body.suggestedAction, `msgbox events --since ${notify.id - 1}`);
+  } finally {
+    await ctx.stop();
+    await fake.stop();
+  }
+});

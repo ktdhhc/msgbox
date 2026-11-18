@@ -34,18 +34,20 @@ const USAGE =
   'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] | ' +
   'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] | ' +
   'mode <session> <build|guarded|yolo> | ' +
-  'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | task <taskId> | ' +
+  'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | ' +
+  'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
   'watch <session> | unwatch <session> | events [--since <id>] | ' +
-  'ask "<问题>" [--session <session>]';
+  'ask "<问题>" [--session <session>] | ' +
+  'notify "<内容>" [--session <session>]';
 
 const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
-  'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session',
+  'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session', 'command',
 ]);
 
 const COMMANDS = Object.freeze([
   'status', 'hosts', 'projects', 'models', 'list', 'read', 'create', 'send', 'mode',
-  'wait', 'task', 'watch', 'unwatch', 'events', 'ask',
+  'wait', 'task', 'watch', 'unwatch', 'events', 'ask', 'notify',
 ]);
 
 function emit(obj) {
@@ -296,6 +298,21 @@ async function cmdAsk(conn, flags, positional) {
   return r.exitCode;
 }
 
+/** 票06：notify 主动汇报，复用 ask 的校验；内容必填非空，session 可选。 */
+async function cmdNotify(conn, flags, positional) {
+  if (positional.length !== 1 || typeof positional[0] !== 'string' || positional[0].length === 0) {
+    return emitError(ERRORS.INVALID_INPUT);
+  }
+  if (flags.session !== undefined && !isSafeSessionRef(flags.session)) {
+    return emitError(ERRORS.INVALID_INPUT);
+  }
+  const body = { message: positional[0] };
+  if (flags.session !== undefined) body.session = flags.session;
+  const r = await callHub(conn, { method: 'POST', route: '/api/notify', body, timeoutMs: 10_000 });
+  emit(r.body);
+  return r.exitCode;
+}
+
 /** projects/list/read/create/send/models 全部走 /api/call，输出即 hub 回执。
  *  transform 可选：在 emit 前变换回执（models 的 --query 子串过滤在此执行）。 */
 async function cmdCall(conn, flags, positional, action, transform = null) {
@@ -421,7 +438,22 @@ async function cmdMode(conn, flags, positional) {
 
 // ---- wait（主管裁定：taskId 只等 RPC 回执；operation 原样传桥）-------------
 
-function parseWaitArgs(positional) {
+/**
+ * 解析 wait 位置参数。
+ * 票05：--command 在分类前识别，`wait <session> --command <id>` 构造现有
+ * 宿主可等待操作引用 {sessionId, commandId}，复用 operation 分支；session
+ * 带 `<host>:` 前缀原样，host 由 deriveHostFromOperations 从前缀派生。
+ * 旧写法（taskId / 单/多 operation JSON）不变。
+ */
+function parseWaitArgs(positional, commandId = undefined) {
+  if (commandId !== undefined) {
+    // 新写法：恰好一个位置参数 = session；commandId 非空；不与 JSON 混用。
+    if (positional.length !== 1 || typeof commandId !== 'string' || commandId.length === 0
+        || !isSafeSessionRef(positional[0])) {
+      return { error: ERRORS.INVALID_INPUT };
+    }
+    return { operations: [{ sessionId: positional[0], commandId }], taskId: null };
+  }
   const operations = [];
   const taskIds = [];
   for (const arg of positional) {
@@ -459,7 +491,7 @@ function deriveHostFromOperations(operations) {
 }
 
 async function cmdWait(conn, flags, positional) {
-  const parsedArgs = parseWaitArgs(positional);
+  const parsedArgs = parseWaitArgs(positional, flags.command);
   if (parsedArgs.error) return emitError(parsedArgs.error);
   const timeout = parseTimeoutMs(flags, callWaitMs());
   if (timeout.error) return emitError(timeout.error);
@@ -589,6 +621,8 @@ export async function run(args = []) {
       return cmdEvents(conn, flags);
     case 'ask':
       return cmdAsk(conn, flags, positional);
+    case 'notify':
+      return cmdNotify(conn, flags, positional);
     default:
       return emitError(CLIENT_ERRORS.UNKNOWN_COMMAND);
   }
