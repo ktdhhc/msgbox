@@ -1,4 +1,4 @@
-// msgbox-bridge v0.2.1 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+// msgbox-bridge v0.2.2 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
 //
 // 与 0.1.0 测试桥的区别（票据 03）：
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
@@ -30,7 +30,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.2.1';
+const PLUGIN_VERSION = '0.2.2';
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
 const CAPABILITIES = ['sessions.read', 'sessions.write', 'sessions.fullAccess'];

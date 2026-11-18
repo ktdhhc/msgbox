@@ -343,12 +343,19 @@ test('02.1 /api/watch 与 /api/unwatch 增删关注列表', async () => {
   try {
     const w = await api(ctx, '/api/watch', { body: { session: 'zcode:s1' } });
     assert.equal(w.body.ok, true);
-    assert.deepEqual(w.body, { ok: true, session: 'zcode:s1', watched: true });
+    assert.deepEqual(w.body, { ok: true, session: 'zcode:s1', watched: true, on: ['done'], once: false });
     assert.equal(ctx.hub.store.isSessionWatched('zcode:s1'), true);
 
-    const again = await api(ctx, '/api/watch', { body: { session: 'zcode:s1' } });
-    assert.equal(again.body.watched, true);
-    assert.equal(ctx.hub.store.listWatchedSessions().length, 1); // 幂等不重复
+    // 再次 watch 覆盖订阅内容（不重复建行）。
+    const again = await api(ctx, '/api/watch', { body: { session: 'zcode:s1', on: ['done', 'attention'], once: true } });
+    assert.deepEqual(again.body, { ok: true, session: 'zcode:s1', watched: true, on: ['done', 'attention'], once: true });
+    assert.equal(ctx.hub.store.listWatchedSessions().length, 1);
+    const list = await api(ctx, '/api/watches', { method: 'GET' });
+    assert.deepEqual(list.body.watches.map((w2) => [w2.sessionRef, w2.on, w2.once]),
+      [['zcode:s1', ['done', 'attention'], true]]);
+
+    const badOn = await api(ctx, '/api/watch', { body: { session: 'zcode:s1', on: ['later'] } });
+    assert.equal(badOn.status, 400);
 
     const uw = await api(ctx, '/api/unwatch', { body: { session: 'zcode:s1' } });
     assert.deepEqual(uw.body, { ok: true, session: 'zcode:s1', watched: false });

@@ -39,6 +39,8 @@ import {
   validateCallInput,
   sessionRefForAction,
   isControlledCode,
+  parseWatchKinds,
+  attentionKindOf,
 } from './protocol.js';
 
 const LOG_FIELDS = new Set([
@@ -574,7 +576,7 @@ export function createHub(options = {}) {
         // 票02：叫醒决策不阻塞桥响应；onEvent 内部自捕获异常。
         if (webhook) {
           void webhook
-            .onEvent({ type: ev.type, sessionRef, eventId, at })
+            .onEvent({ type: ev.type, sessionRef, eventId, at, kind: attentionKindOf(ev.data) })
             .catch(() => {});
         }
       }
@@ -605,6 +607,14 @@ export function createHub(options = {}) {
       }
       const invalid = validateCallInput(body.action, body.input);
       if (invalid) return apiFail(res, invalid, { action: 'api-call', host: hostName });
+      // 派活时附带的一次性订阅（只限 create/send）：做完/等处理时叫醒 Grok。
+      let notifyOn = null;
+      if (body.notifyOn !== undefined && body.notifyOn !== null) {
+        notifyOn = parseWatchKinds(body.notifyOn);
+        if (!notifyOn || (body.action !== 'create' && body.action !== 'send')) {
+          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-call', host: hostName });
+        }
+      }
 
       // 离线宿主的调用照常入队，bridge.online 后补发（主规格 §5）；
       // bridge-not-found 不适用于提交路径。
@@ -616,6 +626,7 @@ export function createHub(options = {}) {
         action: body.action,
         input: body.input,
         sessionRef,
+        notifyOn,
         now: config.now(),
       });
       log('api.call.submitted', { action: 'call', host: hostName, taskId: task.taskId });
@@ -770,10 +781,28 @@ export function createHub(options = {}) {
         return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
       }
       const watching = pathname === '/api/watch';
-      if (watching) store.watchSession({ sessionRef: body.session, now: config.now() });
-      else store.unwatchSession({ sessionRef: body.session });
-      log(watching ? 'api.watch' : 'api.unwatch', { action: 'watch' });
-      return sendJson(res, 200, { ok: true, session: body.session, watched: watching });
+      if (watching) {
+        // on 缺省 done（与旧关注列表同义）；once 仅接受布尔。
+        const on = body.on === undefined || body.on === null ? ['done'] : parseWatchKinds(body.on);
+        if (!on || (body.once !== undefined && typeof body.once !== 'boolean')) {
+          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
+        }
+        const sub = store.watchSession({
+          sessionRef: body.session, on, once: body.once === true, now: config.now(),
+        });
+        log('api.watch', { action: 'watch' });
+        return sendJson(res, 200, {
+          ok: true, session: body.session, watched: true, on: sub.on, once: sub.once,
+        });
+      }
+      store.unwatchSession({ sessionRef: body.session });
+      log('api.unwatch', { action: 'watch' });
+      return sendJson(res, 200, { ok: true, session: body.session, watched: false });
+    }
+
+    if (pathname === '/api/watches') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watches' });
+      return sendJson(res, 200, { ok: true, watches: store.listWatchedSessions() });
     }
 
     return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-route' });
@@ -806,6 +835,7 @@ export function createHub(options = {}) {
         pathname === '/api/notify' ||
         pathname === '/api/watch' ||
         pathname === '/api/unwatch' ||
+        pathname === '/api/watches' ||
         pathname.startsWith('/api/task/');
       // /api/* 用客户端契约错误体 {ok:false,error:{code,message}}；
       // /bridge/* 维持票01 的 {ok:false,error:<code>}。

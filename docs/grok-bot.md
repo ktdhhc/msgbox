@@ -72,13 +72,29 @@ msgbox ask "<问题>" [--session <session>]      # 提问，等 Grok 决定
 
 - `notify` 正文必填，取调用方内容（先去 Unicode 控制字符，再按码点截前 200 字）；正文不进日志。
 - `ask` 摘要为受控短语。
-- `--session` 可选，格式 `zcode:<会话 id>`；省略也会叫醒 Grok，只是不带会话归属。
+- `--session` 可选，格式 `zcode:<会话 id>`；在 ZCode 会话里运行时省略即可，CLI 会用 `ZCODE_SESSION_ID` 自动补上。
 - 回执 `{"ok":true,"eventId":N}`；webhook 正文 `suggestedAction` 给出 `msgbox events --since <N-1>`，可据此取回本事件。
+
+## 订阅：按用户要求叫醒
+
+```
+msgbox watch <session> [--on <done,attention>] [--once]   # done=做完，attention=等审批或提问
+msgbox unwatch <session>
+msgbox watches                                            # 查看全部订阅
+msgbox create ... --notify-on <done,attention>            # 派活时顺带挂一次性订阅
+msgbox send <session> ... --notify-on <done,attention>
+```
+
+- 用户说“做完叫我” → `--on done --once`（或派活时 `--notify-on done`）；“卡住/要审批时叫我” → 加上 `attention`；“一直盯着” → 不加 `--once`。
+- `--once`：含 `done` 时第一次做完后结束；只有 `attention` 时第一次叫醒后结束。
+- 再次 `watch` 同一会话覆盖原订阅；`watch` 不带 `--on` 等于 `--on done`。
 
 ## 叫醒规则速览
 
-- 一律叫醒：`session.needs_attention`、`agent.ask`、`agent.notify`（notify/ask 无需 watch 或活跃任务）。
-- `session.idle` 有门槛：该会话有排队/在办任务、awaitingIdle 标记，或在关注列表（`msgbox watch`）——三者任一才叫醒。
+- 一律叫醒：`agent.ask`、`agent.notify`（宿主里的 agent 按用户要求主动调用）。
+- `session.idle` / `session.needs_attention`：**只在有订阅时**叫醒（分别要求订阅了 `done` / `attention`）。没订阅不叫醒，事件仍可 `msgbox events` 查到。
+- 去重：同一会话这一轮 agent 已经 notify/ask 过，这一轮的“做完”不再叫醒。
+- `needs_attention` 摘要：`session is waiting for approval`（等审批）、`session is asking the user a question`（在提问，Claude 会话才分得清）、`session needs attention`（ZCode，分不清）。
 - `bridge.online/offline` 不叫醒。
 - 防抖：同会话同类型 60 秒内合并一次 POST，但事件历史完整保留。
 - 未配置 webhook URL/key 时：只记日志、不 POST，事件与 ask/notify 照常入库。

@@ -111,9 +111,9 @@ async function hello($: any, bridgeId: string, capabilities: string[]) {
   helloed.add(bridgeId)
 }
 
-async function postEvent($: any, type: string) {
+async function postEvent($: any, type: string, data?: { kind: string }) {
   const id = await myLocalId($)
-  const event = { type, session: id ? `${HOST}:${id}` : undefined, at: await $.clock.now() }
+  const event = { type, session: id ? `${HOST}:${id}` : undefined, at: await $.clock.now(), data }
   try {
     if (!helloed.has(EVENT_BRIDGE)) await hello($, EVENT_BRIDGE, ['events'])
     await hubPost($, '/bridge/event', { bridgeId: EVENT_BRIDGE, events: [event] })
@@ -305,7 +305,9 @@ export const register: Register = on => {
   // Only when the permission dialog is really about to be shown (tool.check also fires for asks
   // that auto mode settles by itself, which gave false alarms).
   on('classic.PermissionRequest', async ($, e, next) => {
-    void postEvent($, 'session.needs_attention')
+    // AskUserQuestion shows its dialog through the same path: report it as a question.
+    const tool = String((e as { tool_name?: unknown }).tool_name ?? '')
+    void postEvent($, 'session.needs_attention', { kind: tool === 'AskUserQuestion' ? 'question' : 'approval' })
     return next(e)
   })
 

@@ -46,75 +46,139 @@ async function makeWebhookEnv({
 
 // ---- 02.4 唤醒门槛 -----------------------------------------------------------
 
-test('02.4 idle 门槛：queued/claimed 任务、awaitingIdle、watch 任一即叫醒', async () => {
-  // watched（门槛一）
-  {
-    const env = await makeWebhookEnv();
-    try {
-      env.store.watchSession({ sessionRef: 'zcode:a', now: env.clock.now() });
-      const r = await env.wh.onEvent({ type: 'session.idle', sessionRef: 'zcode:a' });
-      assert.equal(r.woke, true);
-      assert.equal(env.fake.callCount, 1);
-    } finally { await env.stop(); }
-  }
-  // queued 任务（门槛二）
-  {
-    const env = await makeWebhookEnv();
-    try {
-      env.store.submitTask({
-        host: 'zcode', action: 'send',
-        input: { session: 'zcode:b', prompt: 'x' }, sessionRef: 'zcode:b',
-        now: env.clock.now(),
-      });
-      const r = await env.wh.onEvent({ type: 'session.idle', sessionRef: 'zcode:b' });
-      assert.equal(r.woke, true);
-    } finally { await env.stop(); }
-  }
-  // claimed 任务（门槛二，另一种状态）
-  {
-    const env = await makeWebhookEnv();
-    try {
-      const t = env.store.submitTask({
-        host: 'zcode', action: 'send',
-        input: { session: 'zcode:c', prompt: 'x' }, sessionRef: 'zcode:c',
-        now: env.clock.now(),
-      });
-      env.store.claimTasks({ bridgeId: 'br', host: 'zcode', now: env.clock.now() });
-      assert.equal(env.store.getTask(t.taskId).status, 'claimed');
-      const r = await env.wh.onEvent({ type: 'session.idle', sessionRef: 'zcode:c' });
-      assert.equal(r.woke, true);
-    } finally { await env.stop(); }
-  }
-  // awaitingIdle（门槛三）
-  {
-    const env = await makeWebhookEnv();
-    try {
-      const t = env.store.submitTask({
-        host: 'zcode', action: 'send',
-        input: { session: 'zcode:d', prompt: 'x' }, sessionRef: 'zcode:d',
-        now: env.clock.now(),
-      });
-      env.store.completeTask({ taskId: t.taskId, ok: true, result: { status: 'accepted' }, now: env.clock.now() });
-      assert.equal(env.store.getTask(t.taskId).awaitingIdle, true);
-      const r = await env.wh.onEvent({ type: 'session.idle', sessionRef: 'zcode:d' });
-      assert.equal(r.woke, true);
-    } finally { await env.stop(); }
-  }
+test('订阅 done：idle 叫醒；派活（queued/claimed/awaitingIdle）本身不再叫醒', async () => {
+  const env = await makeWebhookEnv();
+  try {
+    env.store.watchSession({ sessionRef: 'zcode:a', now: env.clock.now() }); // 缺省 on=done
+    const r = await env.wh.onEvent({ type: 'session.idle', sessionRef: 'zcode:a' });
+    assert.equal(r.woke, true);
+
+    // 有排队任务、有 awaitingIdle 但无订阅：不叫醒。
+    env.store.submitTask({
+      host: 'zcode', action: 'send', input: { session: 'zcode:b', prompt: 'x' }, sessionRef: 'zcode:b',
+      now: env.clock.now(),
+    });
+    const t = env.store.submitTask({
+      host: 'zcode', action: 'send', input: { session: 'zcode:d', prompt: 'x' }, sessionRef: 'zcode:d',
+      now: env.clock.now(),
+    });
+    env.store.completeTask({ taskId: t.taskId, ok: true, result: { status: 'accepted' }, now: env.clock.now() });
+    for (const s of ['zcode:b', 'zcode:d']) {
+      const x = await env.wh.onEvent({ type: 'session.idle', sessionRef: s });
+      assert.equal(x.woke, false);
+      assert.equal(x.reason, 'no-interest');
+    }
+    assert.equal(env.fake.callCount, 1);
+  } finally { await env.stop(); }
 });
 
-test('02.4 三者皆无不叫醒；needs_attention 与 agent.ask 一律叫醒', async () => {
+test('needs_attention 只在订阅 attention 时叫醒；agent.ask/notify 一律叫醒', async () => {
   const env = await makeWebhookEnv();
   try {
     const idle = await env.wh.onEvent({ type: 'session.idle', sessionRef: 'zcode:nobody' });
-    assert.equal(idle.woke, false);
     assert.equal(idle.reason, 'no-interest');
-    assert.equal(env.fake.callCount, 0);
-
     const na = await env.wh.onEvent({ type: 'session.needs_attention', sessionRef: 'zcode:nobody' });
-    assert.equal(na.woke, true);
+    assert.equal(na.woke, false);
+    assert.equal(na.reason, 'no-interest');
+
+    env.store.watchSession({ sessionRef: 'zcode:done-only', now: env.clock.now() });
+    const na2 = await env.wh.onEvent({ type: 'session.needs_attention', sessionRef: 'zcode:done-only' });
+    assert.equal(na2.reason, 'no-interest'); // 只订了 done
+
+    env.store.watchSession({ sessionRef: 'zcode:att', on: ['attention'], now: env.clock.now() });
+    const na3 = await env.wh.onEvent({
+      type: 'session.needs_attention', sessionRef: 'zcode:att', kind: 'question',
+    });
+    assert.equal(na3.woke, true);
+    const idle3 = await env.wh.onEvent({ type: 'session.idle', sessionRef: 'zcode:att' });
+    assert.equal(idle3.reason, 'no-interest'); // 只订了 attention
+
     const ask = await env.wh.onEvent({ type: 'agent.ask', sessionRef: null });
     assert.equal(ask.woke, true);
-    assert.equal(env.fake.callCount, 2);
+    const notify = await env.wh.onEvent({ type: 'agent.notify', sessionRef: 'zcode:nobody', summary: 'hi' });
+    assert.equal(notify.woke, true);
+    assert.equal(env.fake.callCount, 3);
+    // attention 细分进摘要（受控短语）。
+    assert.equal(env.fake.requests[0].body.summary, 'session is asking the user a question');
+  } finally { await env.stop(); }
+});
+
+test('once：含 done 的订阅在第一次做完后结束，期间的 attention 不结束它', async () => {
+  const env = await makeWebhookEnv();
+  try {
+    env.store.watchSession({ sessionRef: 'zcode:o', on: ['done', 'attention'], once: true, now: env.clock.now() });
+    const a = await env.wh.onEvent({ type: 'session.needs_attention', sessionRef: 'zcode:o', kind: 'approval' });
+    assert.equal(a.woke, true);
+    assert.equal(env.store.isSessionWatched('zcode:o'), true);
+    const d = await env.wh.onEvent({ type: 'session.idle', sessionRef: 'zcode:o' });
+    assert.equal(d.woke, true);
+    assert.equal(env.store.isSessionWatched('zcode:o'), false);
+    env.clock.advance(120_000);
+    const d2 = await env.wh.onEvent({ type: 'session.idle', sessionRef: 'zcode:o' });
+    assert.equal(d2.reason, 'no-interest');
+
+    // 只订 attention 的 once：第一次叫醒后结束。
+    env.store.watchSession({ sessionRef: 'zcode:p', on: ['attention'], once: true, now: env.clock.now() });
+    await env.wh.onEvent({ type: 'session.needs_attention', sessionRef: 'zcode:p' });
+    assert.equal(env.store.isSessionWatched('zcode:p'), false);
+  } finally { await env.stop(); }
+});
+
+test('去重：本轮 agent 已 notify/ask，同会话订阅的「做完」不再叫醒；下一轮照常', async () => {
+  const env = await makeWebhookEnv();
+  try {
+    const s = 'claude:local_x';
+    env.store.watchSession({ sessionRef: s, now: env.clock.now() });
+    // 上一轮做完（作为本轮起点）。
+    const i0 = env.store.appendEvent({ type: 'session.idle', sessionRef: s, at: env.clock.now() });
+    assert.equal((await env.wh.onEvent({ type: 'session.idle', sessionRef: s, eventId: i0 })).woke, true);
+
+    env.clock.advance(120_000);
+    const n = env.store.appendEvent({ type: 'agent.notify', sessionRef: s, at: env.clock.now(), data: { message: 'm' } });
+    assert.equal((await env.wh.onEvent({ type: 'agent.notify', sessionRef: s, eventId: n, summary: 'm' })).woke, true);
+    env.clock.advance(5_000);
+    const i1 = env.store.appendEvent({ type: 'session.idle', sessionRef: s, at: env.clock.now() });
+    const r1 = await env.wh.onEvent({ type: 'session.idle', sessionRef: s, eventId: i1 });
+    assert.equal(r1.woke, false);
+    assert.equal(r1.reason, 'absorbed');
+    assert.ok(env.log.entries.some((l) => l.code === 'webhook.absorbed'));
+
+    // 下一轮没有主动汇报：照常叫醒。
+    env.clock.advance(120_000);
+    const i2 = env.store.appendEvent({ type: 'session.idle', sessionRef: s, at: env.clock.now() });
+    assert.equal((await env.wh.onEvent({ type: 'session.idle', sessionRef: s, eventId: i2 })).woke, true);
+
+    // 别的会话的 notify 不影响本会话。
+    env.clock.advance(120_000);
+    env.store.appendEvent({ type: 'agent.notify', sessionRef: 'claude:local_other', at: env.clock.now() });
+    const i3 = env.store.appendEvent({ type: 'session.idle', sessionRef: s, at: env.clock.now() });
+    assert.equal((await env.wh.onEvent({ type: 'session.idle', sessionRef: s, eventId: i3 })).woke, true);
+    assert.equal(env.fake.callCount, 4); // i0、notify、i2、i3
+  } finally { await env.stop(); }
+});
+
+test('notifyOn：send 提交即挂一次性订阅；create 成功拿到会话后挂上', async () => {
+  const env = await makeWebhookEnv();
+  try {
+    env.store.submitTask({
+      host: 'zcode', action: 'send', input: { session: 'zcode:s', prompt: 'x' }, sessionRef: 'zcode:s',
+      notifyOn: ['done'], now: env.clock.now(),
+    });
+    assert.deepEqual(env.store.getSubscription('zcode:s').on, ['done']);
+    assert.equal(env.store.getSubscription('zcode:s').once, true);
+
+    const c = env.store.submitTask({
+      host: 'zcode', action: 'create', input: { prompt: 'x' }, sessionRef: null,
+      notifyOn: ['done', 'attention'], now: env.clock.now(),
+    });
+    assert.equal(env.store.listWatchedSessions().length, 1);
+    env.store.completeTask({
+      taskId: c.taskId, ok: true, result: { creation: 'created', session: 'zcode:new' }, now: env.clock.now(),
+    });
+    assert.deepEqual(env.store.getSubscription('zcode:new').on, ['done', 'attention']);
+    const r = await env.wh.onEvent({ type: 'session.idle', sessionRef: 'zcode:new' });
+    assert.equal(r.woke, true);
+    assert.equal(env.store.getSubscription('zcode:new'), null); // once 已结束
   } finally { await env.stop(); }
 });
 
@@ -230,7 +294,7 @@ test('02.4 防抖窗口过期后再次 idle 正常叫醒', async () => {
 test('02.4 不同会话或不同类型不误合并', async () => {
   const env = await makeWebhookEnv();
   try {
-    env.store.watchSession({ sessionRef: 'zcode:a', now: env.clock.now() });
+    env.store.watchSession({ sessionRef: 'zcode:a', on: ['done', 'attention'], now: env.clock.now() });
     env.store.watchSession({ sessionRef: 'zcode:b', now: env.clock.now() });
     await env.wh.onEvent({ type: 'session.idle', sessionRef: 'zcode:a' });
     await env.wh.onEvent({ type: 'session.idle', sessionRef: 'zcode:b' }); // 不同会话
@@ -250,6 +314,7 @@ test('02.4 不同会话或不同类型不误合并', async () => {
 test('02.4 一次 idle 收尾同会话多个 awaitingIdle 并只叫醒一次', async () => {
   const env = await makeWebhookEnv();
   try {
+    env.store.watchSession({ sessionRef: 'zcode:s1', on: ['done', 'attention'], now: env.clock.now() });
     const t1 = env.store.submitTask({
       host: 'zcode', action: 'create', input: { prompt: 'x' }, sessionRef: null, now: env.clock.now(),
     });
@@ -468,7 +533,7 @@ test('02.5 失败后重启 hub（同一数据目录）仍补发', async () => {
 
 // ---- hub 端到端：事件→叫醒、ask→叫醒、未配置不失败 ---------------------------
 
-test('02.4 hub 端到端：create 成功置 awaitingIdle，桥报 idle 触发叫醒并清除', async () => {
+test('hub 端到端：create --notify-on done 挂订阅，桥报 idle（带 kind 的 attention 未订）只叫醒做完', async () => {
   const clock = createClock(6_000_000);
   const fake = await startFakeWebhook();
   const ctx = await startHub({
@@ -491,13 +556,22 @@ test('02.4 hub 端到端：create 成功置 awaitingIdle，桥报 idle 触发叫
   try {
     const res = await ctx.post('/api/call', {
       host: 'zcode', action: 'create', input: { prompt: 'E2E-PROMPT-MARKER' }, waitMs: 2000,
+      notifyOn: ['done'],
     });
     assert.equal(res.body.status, 'done');
     const task = ctx.hub.getTask(res.body.taskId);
     assert.equal(task.awaitingIdle, true);
     assert.equal(task.sessionRef, 'zcode:s1');
+    assert.deepEqual(ctx.hub.store.getSubscription('zcode:s1').on, ['done']);
 
-    // 桥上报 idle → hub 调 webhook → 假 webhook 收到 POST。
+    // notifyOn 只接受 create/send 与已知类别。
+    const bad = await ctx.post('/api/call', {
+      host: 'zcode', action: 'list', input: {}, waitMs: 0, notifyOn: ['done'],
+    });
+    assert.equal(bad.status, 400);
+
+    // 未订 attention：审批事件不叫醒；随后 idle → 叫醒。
+    await bridge.postEvent([{ type: 'session.needs_attention', session: 'zcode:s1', data: { kind: 'approval' } }]);
     bridge.postEvent([{ type: 'session.idle', session: 'zcode:s1' }]);
     await fake.waitFor(1, { timeoutMs: 3000 });
     assert.equal(fake.requests[0].body.type, 'session.idle');
@@ -510,6 +584,8 @@ test('02.4 hub 端到端：create 成功置 awaitingIdle，桥报 idle 触发叫
     }
     assert.equal(ctx.hub.getTask(res.body.taskId).awaitingIdle, false);
     assert.equal(bridge.received.some((t) => t.action === 'create'), true);
+    assert.equal(fake.callCount, 1);
+    assert.equal(ctx.hub.store.getSubscription('zcode:s1'), null); // once 已结束
   } finally {
     bridge.stop();
     await ctx.stop();

@@ -6,7 +6,7 @@ Claude Code 桌面端插件（hooks 模块），把 Claude 会话接到本机 ms
 
 每个打开的 Claude 会话里各运行一份：
 
-- **事件**：主线程每一轮结束报 `session.idle`；权限审批框弹出时报 `session.needs_attention`（以 `claude-events` 身份上报，会话引用为 `claude:local_…`）。
+- **事件**：主线程每一轮结束报 `session.idle`；审批框或提问框弹出时报 `session.needs_attention`，`data.kind` 为 `approval` 或 `question`（以 `claude-events` 身份上报，会话引用为 `claude:local_…`）。这些事件只有在 Grok 订阅了该会话时才会叫醒它（见 msgbox README §6）。
 - **给 agent 的工具**：`msgbox_notify`（汇报，叫醒 Grok）、`msgbox_ask`（提问，叫醒 Grok，答复以后作为新消息回到本会话）。hub 还没有 `/api/notify` 时，notify 自动走 ask。
 
 **值班会话**（在某个会话里输入 `/msgbox-duty` 指定，`/msgbox-duty off` 取消）额外以 `claude-bridge` 身份领取 hub 里 `host=claude` 的任务，用桌面端自带的会话工具执行：

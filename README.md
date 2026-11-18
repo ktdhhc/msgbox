@@ -46,20 +46,25 @@ msgbox list --host <h> [--query <q>] [--project <id>] [--limit <n>]
 msgbox read <session> [--messages] [--limit <n>]   默认摘要视图；--messages 读最近消息
 msgbox create --host <h> (--prompt <t> | --prompt-file <p> | --prompt -)
             [--project <id>] [--model <id>] [--mode <build|guarded|yolo>]
+            [--notify-on <done,attention>]
             新建会话并提交首条 prompt；--mode 与 --project 互斥
 msgbox send <session> (--prompt <t> | --prompt-file <p> | --prompt -)
-            [--model <id>]                         续发到已有会话
+            [--model <id>] [--notify-on <done,attention>]  续发到已有会话
 msgbox mode <session> <build|guarded|yolo>          切换插件项目会话的权限模式
 msgbox wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any]
 msgbox wait <session> --command <commandId> [--timeout <ms>]  无需 JSON 等宿主操作
 msgbox task <taskId>                               查单个任务当前状态
-msgbox watch <session> | unwatch <session>         关注列表增删
+msgbox watch <session> [--on <done,attention>] [--once]  订阅：会话做完/等处理时叫醒 Grok
+msgbox unwatch <session>                           取消订阅
+msgbox watches                                     列出全部订阅
 msgbox events [--since <id>]                       事件历史（持久化递增 ID）
 msgbox ask "<问题>" [--session <session>]          宿主 agent 主动提问，等 Grok 决定
 msgbox notify "<内容>" [--session <session>]       宿主 agent 主动汇报/定时回调，不要求决定
 ```
 
-`ask` 与 `notify` 都叫醒 Grok（无需 watch 或活跃任务），区别是：`ask` 提问等 Grok 决定，摘要为受控短语；`notify` 汇报状态/定时回调，摘要取调用方内容（先去 Unicode 控制字符，再按码点截前 200 字），内容必填但不会写入日志。两者的 `suggestedAction` 都能用 `msgbox events --since <id-1>` 取回本事件。
+`ask`/`notify` 未给 `--session` 时，若环境变量 `ZCODE_SESSION_ID`（ZCode 给 agent 运行的命令设置）是 `sess_…`，自动补 `--session zcode:<id>`，供 hub 去重。
+
+`ask` 与 `notify` 都叫醒 Grok（无需订阅），区别是：`ask` 提问等 Grok 决定，摘要为受控短语；`notify` 汇报状态/定时回调，摘要取调用方内容（先去 Unicode 控制字符，再按码点截前 200 字），内容必填但不会写入日志。两者的 `suggestedAction` 都能用 `msgbox events --since <id-1>` 取回本事件。
 
 默认值一览：
 
@@ -110,7 +115,7 @@ msgbox mode zcode:s1 yolo
 ```
 
 - `operation` 是 create/send 成功回执里**宿主返回的可等待操作引用**（桥回执 `result.operation` 原样透传，形如 `{sessionId, commandId, …}`，字段名与宿主一致）。查询类动作、失败回执与 `pending` 时该字段为 `null`；hub 内部的派发对象（taskId/requestId/action/input）不经此字段暴露。
-- 查询类命令：`task` → `{"ok":true,"task":{…}}`；`hosts` → `{"ok":true,"hosts":[…]}`；`events` → `{"ok":true,"events":[…],"lastId":N}`；`watch/unwatch` → `{"ok":true,"session":"…","watched":true|false}`；`ask`/`notify` → `{"ok":true,"eventId":N}`。
+- 查询类命令：`task` → `{"ok":true,"task":{…}}`；`hosts` → `{"ok":true,"hosts":[…]}`；`events` → `{"ok":true,"events":[…],"lastId":N}`；`watch` → `{"ok":true,"session":"…","watched":true,"on":["done"],"once":false}`；`unwatch` → `{"ok":true,"session":"…","watched":false}`；`watches` → `{"ok":true,"watches":[{"sessionRef","on","once","createdAt"}]}`；`ask`/`notify` → `{"ok":true,"eventId":N}`。
 
 **wait 的两种分支**（按参数形态自动区分，语义不同）：
 
@@ -153,17 +158,29 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 | `accepted` / `start_now` / `queued`（`result` 里） | 桥确认**已送达**宿主会话；`accepted/start_now` 表示立即开跑，`queued` 表示已排队。之后等该会话 `session.idle` 收尾。 | 桥 |
 | `rejected`（`result` 里） | **未送达**。冷启动类原因 hub 会自动用新 requestId 重试（≤3 次）；其他原因原样返回。 | 桥 |
 | `unknown` | 可能已送达。hub 只用原 requestId 对账，不换新 ID。 | 桥 |
-| `done`（任务状态） | **桥回执到达**（任何回执都算 done）。不代表宿主已执行完；真正的完成信号是随后的 `session.idle` 事件（会通过 webhook 叫醒 Grok）。 | hub |
+| `done`（任务状态） | **桥回执到达**（任何回执都算 done）。不代表宿主已执行完；真正的完成信号是随后的 `session.idle` 事件（订阅了 done 才会叫醒 Grok，见 §6）。 | hub |
 | `failed` / `expired` | 重试耗尽 / 24 小时总寿命到期。 | hub |
 
 要点：`msgbox create/send` 退出码 0 且 `status:"done"` 只说明**拿到了桥回执**；回执是不是 `accepted` 要看 `result`。`done ≠ 执行完成`。
 
-## 6. watch 规则与叫醒
+## 6. 叫醒规则：只按用户的要求
 
-- 唤醒事件类型：`session.idle`、`session.needs_attention`、`agent.ask`、`agent.notify`；`bridge.online/offline` 不叫醒（补发任务、`msgbox hosts` 可见即可）。
-- `session.idle` 有门槛：该会话存在 queued/claimed 任务、存在 awaitingIdle 标记、或在关注列表（`msgbox watch`）——三者任一即叫醒，全部没有则不叫醒。
-- `session.needs_attention`、`agent.ask`、`agent.notify` **一律**叫醒（ask/notify 无需 watch 或活跃任务）。
-- create/send 成功回执后，hub 持久化该会话的 awaitingIdle；该会话后续 `idle` 或 `needs_attention` 事件**叫醒一次并清除其全部 awaitingIdle**（一次事件收尾多个排队任务）。wait/list/read/projects 不置位。
+叫醒 Grok 只有两条路，都要用户明确要求过（2026-11-18 起；此前“派过活就叫醒、等审批一律叫醒”的规则已取消）：
+
+1. **agent 主动调用**：`agent.ask` / `agent.notify`（ZCode 里是 `msgbox ask/notify`，Claude 里是 `msgbox_ask` / `msgbox_notify` 工具）一律叫醒。用户在会话里说“做完告诉 Grok”“要我拍板就问 Grok”，agent 才会调用。
+2. **订阅**：Grok 按用户的话执行 `msgbox watch <session> --on <done,attention> [--once]`，或派活时带 `create/send --notify-on <done,attention>`（等同于对该会话挂一个 `--once` 订阅）。
+   - `done`：该会话一轮做完（`session.idle`）时叫醒。
+   - `attention`：该会话在等审批或提问（`session.needs_attention`）时叫醒。Claude 桥会细分，摘要为 `session is waiting for approval` 或 `session is asking the user a question`；ZCode 分不清，摘要为 `session needs attention`。
+   - `--once`：订阅含 `done` 时在第一次做完后自动结束（期间的 attention 照常叫醒、不结束它）；只订 `attention` 时在第一次叫醒后结束。不加 `--once` 一直有效，直到 `unwatch`。
+   - 再次 `watch` 同一会话会覆盖原订阅；`msgbox watches` 查看全部。`watch` 不带 `--on` 等于 `--on done`。
+
+没有订阅的会话，做完、等审批、提问都**不叫醒**，事件照常入库，Grok 可用 `msgbox events` 查。
+
+**去重**：同一会话这一轮里 agent 已经 `notify`/`ask` 叫醒过 Grok，这一轮结束的“做完”就不再叫醒（日志记 `webhook.absorbed`；`--once` 订阅照样算用掉）。判断依据是事件表：该会话上一个 `session.idle` 之后、本次之前有没有 `agent.ask/notify`（6 小时内）。去重要求两边会话引用一致：Claude 工具自动带本会话；ZCode 里由 `ZCODE_SESSION_ID` 自动补（见 §3）。不带会话的 notify/ask 无法去重。
+
+其他：
+
+- `bridge.online/offline` 不叫醒（补发任务、`msgbox hosts` 可见即可）。
 - 防抖：同会话同类型 60 秒内合并为一次 POST；合并不删事件历史（`msgbox events` 完整保留）。
 - webhook 正文：`{"type","session","summary","suggestedAction","at"}`。`summary` 对 `session.idle`/`needs_attention`/`agent.ask` 为受控短语；仅 `agent.notify` 取调用方文本（先去 Unicode 控制字符、再按码点截前 200 字）。正文都不含会话全文，不进日志；Grok 需要细节时自己 `msgbox read` 或 `msgbox events --since <id>`。认证为 `Authorization: Bearer <GROK_WEBHOOK_KEY>`。
 - 配置在每次发送前解析：Windows 上 `GROK_WEBHOOK_URL`/`GROK_WEBHOOK_KEY` 以注册表 `HKCU\Environment` 为准、缺失回退进程环境（非 Windows 只读进程环境）。成功路径上配置最多缓存 60 秒，故更换地址/密钥后最长 60 秒内仍用旧配置；任一次非 2xx 或网络错误立即作废缓存，下一次发送前（含重试）重新读取配置，无需重启 hub。

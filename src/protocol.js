@@ -149,9 +149,9 @@ export function isValidEventType(type) {
   return typeof type === 'string' && EVENT_TYPE_SET.has(type);
 }
 
-// ---- 叫醒类型（票02 02.4，主管裁定的叫醒口径）------------------------------
-// session.idle 有门槛（queued/claimed ∨ awaitingIdle ∨ watch 任一）；
-// needs_attention、agent.ask、agent.notify 一律叫醒；bridge.* 不叫醒。
+// ---- 叫醒类型 ----------------------------------------------------------------
+// session.idle / needs_attention 只按订阅叫醒（见 webhook.js）；
+// agent.ask、agent.notify 一律叫醒；bridge.* 不叫醒。
 export const WAKE_TYPES = Object.freeze({
   SESSION_IDLE: EVENTS.SESSION_IDLE,
   SESSION_NEEDS_ATTENTION: EVENTS.SESSION_NEEDS_ATTENTION,
@@ -171,6 +171,32 @@ export const WAKE_SUMMARY = Object.freeze({
   [EVENTS.AGENT_ASK]: 'host agent asks a question',
   [EVENTS.AGENT_NOTIFY]: 'host agent reports a notification',
 });
+
+// needs_attention 的细分（桥在 data.kind 里报；ZCode 分不清时不报，用默认短语）。
+export const ATTENTION_SUMMARY = Object.freeze({
+  approval: 'session is waiting for approval',
+  question: 'session is asking the user a question',
+});
+export function attentionKindOf(data) {
+  const k = data && typeof data === 'object' ? data.kind : null;
+  return typeof k === 'string' && Object.hasOwn(ATTENTION_SUMMARY, k) ? k : null;
+}
+
+// 订阅事件类别：done＝一轮做完（session.idle），attention＝等审批或提问（needs_attention）。
+export const WATCH_KINDS = Object.freeze(['done', 'attention']);
+/** 解析 "done,attention" 或数组；空、重复以外的未知项返回 null。 */
+export function parseWatchKinds(value) {
+  const parts = Array.isArray(value)
+    ? value
+    : typeof value === 'string' ? value.split(',').map((s) => s.trim()) : null;
+  if (!parts || parts.length === 0) return null;
+  const out = [];
+  for (const p of parts) {
+    if (!WATCH_KINDS.includes(p)) return null;
+    if (!out.includes(p)) out.push(p);
+  }
+  return out;
+}
 
 /**
  * 票06：notify 短摘要口径——先去除 Unicode Cc 类控制字符，再按码点迭代截取

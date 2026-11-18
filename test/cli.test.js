@@ -753,8 +753,32 @@ test('02.2 watch / unwatch / events / ask 输出契约正确', async () => {
   try {
     const w = await runCli(['watch', 'zcode:s1'], { dataDir: env.dataDir });
     assert.equal(w.code, 0);
-    assert.deepEqual(parseSingleJson(w), { ok: true, session: 'zcode:s1', watched: true });
+    assert.deepEqual(parseSingleJson(w), { ok: true, session: 'zcode:s1', watched: true, on: ['done'], once: false });
     assert.equal(env.ctx.hub.store.isSessionWatched('zcode:s1'), true);
+
+    const w2 = await runCli(['watch', 'zcode:s1', '--on', 'attention,done', '--once'], { dataDir: env.dataDir });
+    assert.equal(w2.code, 0);
+    assert.deepEqual(parseSingleJson(w2), { ok: true, session: 'zcode:s1', watched: true, on: ['attention', 'done'], once: true });
+    const ws = await runCli(['watches'], { dataDir: env.dataDir });
+    assert.equal(ws.code, 0);
+    assert.deepEqual(parseSingleJson(ws).watches.map((x) => [x.sessionRef, x.on.sort(), x.once]),
+      [['zcode:s1', ['attention', 'done'], true]]);
+    const badOn = await runCli(['watch', 'zcode:s1', '--on', 'later'], { dataDir: env.dataDir });
+    assert.equal(badOn.code, 1);
+    const badNotifyOn = await runCli(['list', '--host', 'zcode', '--notify-on', 'done'], { dataDir: env.dataDir });
+    assert.equal(badNotifyOn.code, 1);
+
+    // ZCode 里的 agent：未给 --session 时用 ZCODE_SESSION_ID 补会话归属；非法值忽略。
+    const zn = await runCli(['notify', 'ZN-MARKER'],
+      { dataDir: env.dataDir, extraEnv: { ZCODE_SESSION_ID: 'sess_abc-123' } });
+    assert.equal(zn.code, 0);
+    let evs = env.ctx.hub.listEvents();
+    assert.equal(evs[evs.length - 1].sessionRef, 'zcode:sess_abc-123');
+    const zbad = await runCli(['notify', 'ZN-MARKER2'],
+      { dataDir: env.dataDir, extraEnv: { ZCODE_SESSION_ID: '../evil' } });
+    assert.equal(zbad.code, 0);
+    evs = env.ctx.hub.listEvents();
+    assert.equal(evs[evs.length - 1].sessionRef, null);
 
     const uw = await runCli(['unwatch', 'zcode:s1'], { dataDir: env.dataDir });
     assert.equal(uw.code, 0);

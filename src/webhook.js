@@ -9,10 +9,12 @@
 //  - 日志只有动作、受控事件类型、次数、HTTP 状态码；异常原文一律不落日志。
 //  - 未配置时只记受控日志，不报错、不发 POST，事件照常入库。
 //
-// 行为（票02 02.4/02.5，主管裁定的叫醒口径）：
-//  - 唤醒类型：session.idle（门槛：queued/claimed ∨ awaitingIdle ∨ watch 任一）、
-//    session.needs_attention 与 agent.ask 一律叫醒；bridge.* 不叫醒。
-//  - idle/needs_attention 均清除该会话全部 awaitingIdle（一次事件收尾多个任务）。
+// 行为（2026-11-18 用户裁定：叫醒只按用户要求来）：
+//  - agent.ask / agent.notify：agent 主动调用，一律叫醒。
+//  - session.idle / session.needs_attention：只在会话有订阅（msgbox watch，
+//    或 create/send --notify-on）且订阅了 done / attention 时叫醒；派活本身不再叫醒。
+//  - 去重：本轮已有 agent.ask/notify 叫醒过 Grok 时，同会话的「做完」不再叫醒。
+//  - bridge.* 不叫醒。
 //  - 防抖键 = 会话引用 + 事件类型，窗口默认 60 秒；合并发送不删事件历史。
 //  - 发送失败入 SQLite 队列，指数退避重试同一队列项，重复事件不生平行项；
 //    24 小时自首次入队算起，到期放弃并记受控日志；重启后由 pump() 补发。
@@ -22,6 +24,7 @@ import {
   DEFAULTS,
   EVENTS,
   WAKE_SUMMARY,
+  ATTENTION_SUMMARY,
   sanitizeNotifySummary,
   isWakeType,
   exponentialBackoffMs,
@@ -203,30 +206,34 @@ export function createWebhook({
    * 事件到达时的叫醒决策。返回 { woke, reason? }；永不抛错、永不阻塞调用方
    * 的业务响应（hub 以 fire-and-forget 调用，测试可直接 await）。
    */
-  async function onEvent({ type, sessionRef = null, eventId = null, at = null, summary = null } = {}) {
+  async function onEvent({
+    type, sessionRef = null, eventId = null, at = null, summary = null, kind = null,
+  } = {}) {
     try {
       if (!isWakeType(type)) return { woke: false, reason: 'type-not-wake' };
+
+      if (type === EVENTS.SESSION_IDLE || type === EVENTS.SESSION_NEEDS_ATTENTION) {
+        // 只按订阅叫醒（用户经 Grok 明确要求的）：idle 需订阅 done，
+        // needs_attention 需订阅 attention；无会话引用无从匹配，不叫醒。
+        if (!sessionRef) return { woke: false, reason: 'no-session' };
+        if (sessionRef) store.clearAwaitingIdle(sessionRef); // 旧标记收尾，不再参与叫醒
+        const sub = store.getSubscription(sessionRef);
+        const want = type === EVENTS.SESSION_IDLE ? 'done' : 'attention';
+        if (!sub || !sub.on.includes(want)) return { woke: false, reason: 'no-interest' };
+        // once：含 done 的订阅在第一次「做完」后结束；只订 attention 的在第一次叫醒后结束。
+        const ends = sub.once && (want === 'done' || !sub.on.includes('done'));
+        if (ends) store.unwatchSession({ sessionRef });
+        // 去重：本轮 agent 已主动 notify/ask 叫醒过 Grok，「做完」不再重复叫醒。
+        if (want === 'done' && store.agentWokeThisTurn({ sessionRef, idleEventId: eventId, now: now() })) {
+          log('webhook.absorbed', { eventType: type });
+          return { woke: false, reason: 'absorbed' };
+        }
+      }
+
       const config = resolveConfig();
       if (!config) {
         log('webhook.unconfigured', { eventType: type });
         return { woke: false, reason: 'unconfigured' };
-      }
-
-      if (type === EVENTS.SESSION_IDLE || type === EVENTS.SESSION_NEEDS_ATTENTION) {
-        // idle 无会话引用无法评估门槛，不叫醒；needs_attention 一律叫醒。
-        if (type === EVENTS.SESSION_IDLE && !sessionRef) {
-          return { woke: false, reason: 'no-session' };
-        }
-        if (type === EVENTS.SESSION_IDLE && sessionRef) {
-          const interest = store.sessionWakeInterest(sessionRef);
-          if (!interest.hasActiveTask && !interest.hasAwaitingIdle && !interest.watched) {
-            return { woke: false, reason: 'no-interest' };
-          }
-        }
-        if (sessionRef) {
-          // idle 与 needs_attention 都收尾该会话全部 awaitingIdle。
-          store.clearAwaitingIdle(sessionRef);
-        }
       }
 
       const key = `${sessionRef ?? ''}|${type}`;
@@ -241,10 +248,13 @@ export function createWebhook({
       // 票06：仅 agent.notify 允许调用方自由文本摘要（去 Cc + 码点截 200）；
       // 未提供/无效时回退受控默认短语。其他事件一律用 WAKE_SUMMARY[type]。
       const cleanSummary = type === EVENTS.AGENT_NOTIFY ? sanitizeNotifySummary(summary) : null;
+      const attentionSummary = type === EVENTS.SESSION_NEEDS_ATTENTION && ATTENTION_SUMMARY[kind]
+        ? ATTENTION_SUMMARY[kind]
+        : null;
       const payload = {
         type,
         session: sessionRef ?? null,
-        summary: cleanSummary || WAKE_SUMMARY[type],
+        summary: cleanSummary || attentionSummary || WAKE_SUMMARY[type],
         suggestedAction: suggestedActionFor(type, sessionRef, eventId),
         at: at ?? current,
       };

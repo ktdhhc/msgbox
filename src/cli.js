@@ -24,6 +24,7 @@ import {
   isSafeSessionRef,
   isTerminalStatus,
   isValidMode,
+  parseWatchKinds,
 } from './protocol.js';
 
 const USAGE =
@@ -31,24 +32,35 @@ const USAGE =
   'models --host <h> [--query <q>] | ' +
   'list --host <h> [--query <q>] [--project <id>] [--limit <n>] | ' +
   'read <session> [--messages] [--limit <n>] | ' +
-  'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] | ' +
-  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] | ' +
+  'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] [--notify-on <done,attention>] | ' +
+  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--notify-on <done,attention>] | ' +
   'mode <session> <build|guarded|yolo> | ' +
   'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | ' +
   'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
-  'watch <session> | unwatch <session> | events [--since <id>] | ' +
+  'watch <session> [--on <done,attention>] [--once] | unwatch <session> | watches | events [--since <id>] | ' +
   'ask "<问题>" [--session <session>] | ' +
   'notify "<内容>" [--session <session>]';
 
 const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
   'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session', 'command',
+  'on', 'notify-on',
 ]);
 
 const COMMANDS = Object.freeze([
   'status', 'hosts', 'projects', 'models', 'list', 'read', 'create', 'send', 'mode',
-  'wait', 'task', 'watch', 'unwatch', 'events', 'ask', 'notify',
+  'wait', 'task', 'watch', 'unwatch', 'watches', 'events', 'ask', 'notify',
 ]);
+
+/**
+ * notify/ask 未给 --session 时的会话归属：ZCode 给 agent 运行的命令设置了
+ * ZCODE_SESSION_ID（sess_…），据此补 `zcode:<id>`，hub 才能与该会话的订阅去重。
+ */
+function defaultAgentSession() {
+  const z = process.env.ZCODE_SESSION_ID;
+  if (typeof z === 'string' && /^sess_[A-Za-z0-9-]{1,100}$/.test(z)) return `zcode:${z}`;
+  return undefined;
+}
 
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -184,6 +196,8 @@ async function resolvePrompt(flags) {
       return { error: CLIENT_ERRORS.PROMPT_FILE_UNREADABLE };
     }
   }
+  // Windows PowerShell 5.1 写 UTF-8 文件会带 BOM，去掉以免混进对方会话标题/正文。
+  if (typeof prompt === 'string' && prompt.charCodeAt(0) === 0xfeff) prompt = prompt.slice(1);
   if (typeof prompt !== 'string' || prompt.length === 0) return { error: ERRORS.INVALID_INPUT };
   return { prompt };
 }
@@ -270,16 +284,33 @@ async function cmdEvents(conn, flags) {
   return r.exitCode;
 }
 
-async function cmdWatch(conn, positional, watching) {
+async function cmdWatch(conn, flags, positional, watching) {
   if (positional.length !== 1 || !isSafeSessionRef(positional[0])) {
+    return emitError(ERRORS.INVALID_INPUT);
+  }
+  const body = { session: positional[0] };
+  if (watching) {
+    if (flags.on !== undefined) {
+      const on = parseWatchKinds(flags.on);
+      if (!on) return emitError(ERRORS.INVALID_INPUT);
+      body.on = on;
+    }
+    if (flags.once) body.once = true;
+  } else if (flags.on !== undefined || flags.once) {
     return emitError(ERRORS.INVALID_INPUT);
   }
   const r = await callHub(conn, {
     method: 'POST',
     route: watching ? '/api/watch' : '/api/unwatch',
-    body: { session: positional[0] },
+    body,
     timeoutMs: 10_000,
   });
+  emit(r.body);
+  return r.exitCode;
+}
+
+async function cmdWatches(conn) {
+  const r = await callHub(conn, { method: 'GET', route: '/api/watches', timeoutMs: 10_000 });
   emit(r.body);
   return r.exitCode;
 }
@@ -292,7 +323,8 @@ async function cmdAsk(conn, flags, positional) {
     return emitError(ERRORS.INVALID_INPUT);
   }
   const body = { message: positional[0] };
-  if (flags.session !== undefined) body.session = flags.session;
+  const session = flags.session ?? defaultAgentSession();
+  if (session !== undefined) body.session = session;
   const r = await callHub(conn, { method: 'POST', route: '/api/ask', body, timeoutMs: 10_000 });
   emit(r.body);
   return r.exitCode;
@@ -307,7 +339,8 @@ async function cmdNotify(conn, flags, positional) {
     return emitError(ERRORS.INVALID_INPUT);
   }
   const body = { message: positional[0] };
-  if (flags.session !== undefined) body.session = flags.session;
+  const session = flags.session ?? defaultAgentSession();
+  if (session !== undefined) body.session = session;
   const r = await callHub(conn, { method: 'POST', route: '/api/notify', body, timeoutMs: 10_000 });
   emit(r.body);
   return r.exitCode;
@@ -382,11 +415,21 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
     input.query = flags.query;
   }
 
+  // 派活时附带一次性订阅（做完/等处理时叫醒 Grok）；只有 create/send 接受。
+  let notifyOn;
+  if (flags['notify-on'] !== undefined) {
+    if (action !== 'create' && action !== 'send') return emitError(ERRORS.INVALID_INPUT);
+    notifyOn = parseWatchKinds(flags['notify-on']);
+    if (!notifyOn) return emitError(ERRORS.INVALID_INPUT);
+  }
+
   const waitMs = callWaitMs();
+  const callBody = { host, action, input, waitMs };
+  if (notifyOn) callBody.notifyOn = notifyOn;
   const r = await callHub(conn, {
     method: 'POST',
     route: '/api/call',
-    body: { host, action, input, waitMs },
+    body: callBody,
     timeoutMs: waitMs + 5_000, // 留出余量；超时不代表未提交
   });
   const body = transform ? transform(r.body, flags) : r.body;
@@ -574,8 +617,8 @@ export async function run(args = []) {
         const v = rest[++i];
         if (v === undefined || v.startsWith('--')) return emitError(ERRORS.INVALID_INPUT);
         flags[name] = v;
-      } else if (name === 'messages') {
-        flags.messages = true;
+      } else if (name === 'messages' || name === 'once') {
+        flags[name] = true;
       } else {
         return emitError(ERRORS.INVALID_INPUT);
       }
@@ -614,9 +657,11 @@ export async function run(args = []) {
     case 'task':
       return cmdTask(conn, positional);
     case 'watch':
-      return cmdWatch(conn, positional, true);
+      return cmdWatch(conn, flags, positional, true);
     case 'unwatch':
-      return cmdWatch(conn, positional, false);
+      return cmdWatch(conn, flags, positional, false);
+    case 'watches':
+      return cmdWatches(conn);
     case 'events':
       return cmdEvents(conn, flags);
     case 'ask':

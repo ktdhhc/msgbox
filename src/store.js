@@ -70,8 +70,11 @@ CREATE TABLE IF NOT EXISTS webhook_queue (
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_status ON webhook_queue(status, nextSendAt);
 
 CREATE TABLE IF NOT EXISTS watched_sessions (
-  sessionRef TEXT PRIMARY KEY,
-  createdAt  INTEGER NOT NULL
+  sessionRef  TEXT PRIMARY KEY,
+  createdAt   INTEGER NOT NULL,
+  onDone      INTEGER NOT NULL DEFAULT 1,
+  onAttention INTEGER NOT NULL DEFAULT 0,
+  once        INTEGER NOT NULL DEFAULT 0
 );
 `;
 
@@ -81,6 +84,25 @@ function migrateWebhookQueue(db) {
   if (!cols.includes('sentAt')) {
     db.exec('ALTER TABLE webhook_queue ADD COLUMN sentAt INTEGER');
   }
+}
+
+// 订阅升级：旧关注列表只有「做完叫醒」语义，补列后默认 onDone=1、onAttention=0、once=0；
+// tasks 补 notifyOn（create/send 派活时附带的订阅，逗号分隔的 done/attention）。
+function migrateSubscriptions(db) {
+  const w = db.prepare('PRAGMA table_info(watched_sessions)').all().map((c) => c.name);
+  if (!w.includes('onDone')) db.exec('ALTER TABLE watched_sessions ADD COLUMN onDone INTEGER NOT NULL DEFAULT 1');
+  if (!w.includes('onAttention')) db.exec('ALTER TABLE watched_sessions ADD COLUMN onAttention INTEGER NOT NULL DEFAULT 0');
+  if (!w.includes('once')) db.exec('ALTER TABLE watched_sessions ADD COLUMN once INTEGER NOT NULL DEFAULT 0');
+  const t = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+  if (!t.includes('notifyOn')) db.exec('ALTER TABLE tasks ADD COLUMN notifyOn TEXT');
+}
+
+function subscriptionOf(row) {
+  if (!row) return null;
+  const on = [];
+  if (row.onDone) on.push('done');
+  if (row.onAttention) on.push('attention');
+  return { sessionRef: row.sessionRef, on, once: Boolean(row.once), createdAt: row.createdAt };
 }
 
 function parseJson(text, fallback) {
@@ -146,6 +168,7 @@ export class Store {
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA);
     migrateWebhookQueue(this.db);
+    migrateSubscriptions(this.db);
     this.closed = false;
   }
 
@@ -204,15 +227,17 @@ export class Store {
     input,
     sessionRef = null,
     requestId = randomUUID(),
+    notifyOn = null,
     now = Date.now(),
   }) {
     const expiresAt = now + this.config.taskLifetimeMs;
+    const notify = Array.isArray(notifyOn) && notifyOn.length > 0 ? notifyOn.join(',') : null;
     this.db
       .prepare(
         `INSERT INTO tasks
            (taskId, host, action, input, status, requestId, sessionRef,
-            createdAt, expiresAt, nextDispatchAt, retries)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+            createdAt, expiresAt, nextDispatchAt, retries, notifyOn)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
       )
       .run(
         randomUUID(),
@@ -225,10 +250,15 @@ export class Store {
         now,
         expiresAt,
         now,
+        notify,
       );
     const row = this.db
       .prepare('SELECT * FROM tasks WHERE rowid = last_insert_rowid()')
       .get();
+    // send 提交时已知会话：立即挂一次性订阅（在宿主可能报 idle 之前）。
+    if (notify && sessionRef) {
+      this.watchSession({ sessionRef, on: notify.split(','), once: true, now });
+    }
     return toTask(row);
   }
 
@@ -379,6 +409,10 @@ export class Store {
           STATUS.FAILED,
           STATUS.EXPIRED,
         );
+      // create 成功后才知道会话：此时挂上派活时要求的一次性订阅。
+      if (ok && row.action === ACTIONS.CREATE && sessionRef && row.notifyOn) {
+        this.watchSession({ sessionRef, on: row.notifyOn.split(','), once: true, now });
+      }
       const current = this.db.prepare('SELECT * FROM tasks WHERE taskId = ?').get(taskId);
       return { status: 'completed', task: toTask(current) };
     });
@@ -650,15 +684,50 @@ export class Store {
       ).changes;
   }
 
-  // ---- watched_sessions（票02 02.4 关注列表）------------------------------
-  watchSession({ sessionRef, now = Date.now() }) {
+  // ---- watched_sessions：订阅（谁在什么情况下叫醒 Grok）----------------------
+  /**
+   * 新增或覆盖一个会话的订阅。on ⊆ {done, attention}，缺省 ['done']；
+   * once=true 时：订阅含 done 则在第一次「做完」后结束，否则在第一次叫醒后结束。
+   */
+  watchSession({ sessionRef, on = ['done'], once = false, now = Date.now() }) {
+    const set = new Set(on);
+    const onDone = set.has('done') ? 1 : 0;
+    const onAttention = set.has('attention') ? 1 : 0;
     this.db
       .prepare(
-        `INSERT INTO watched_sessions (sessionRef, createdAt) VALUES (?, ?)
-         ON CONFLICT(sessionRef) DO NOTHING`,
+        `INSERT INTO watched_sessions (sessionRef, createdAt, onDone, onAttention, once)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(sessionRef) DO UPDATE SET
+           onDone = excluded.onDone, onAttention = excluded.onAttention, once = excluded.once`,
       )
-      .run(sessionRef, now);
-    return { sessionRef, watched: true };
+      .run(sessionRef, now, onDone, onAttention, once ? 1 : 0);
+    return { sessionRef, watched: true, on: [...set].filter((k) => k === 'done' || k === 'attention'), once: Boolean(once) };
+  }
+
+  getSubscription(sessionRef) {
+    return subscriptionOf(
+      this.db.prepare('SELECT * FROM watched_sessions WHERE sessionRef = ?').get(sessionRef),
+    );
+  }
+
+  /**
+   * 去重：本轮（该会话上一个 idle 事件之后、本 idle 事件之前）是否已有
+   * agent.ask / agent.notify 叫醒过 Grok。maxAgeMs 防止漏报 idle 时把很久以前的
+   * 主动汇报算进本轮。
+   */
+  agentWokeThisTurn({ sessionRef, idleEventId, now = Date.now(), maxAgeMs = 6 * 60 * 60 * 1000 }) {
+    if (!sessionRef || !Number.isInteger(idleEventId)) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM events
+          WHERE sessionRef = ? AND type IN ('agent.ask', 'agent.notify')
+            AND id < ? AND at >= ?
+            AND id > COALESCE((SELECT MAX(id) FROM events
+                                WHERE sessionRef = ? AND type = 'session.idle' AND id < ?), 0)
+          LIMIT 1`,
+      )
+      .get(sessionRef, idleEventId, now - maxAgeMs, sessionRef, idleEventId);
+    return Boolean(row);
   }
 
   unwatchSession({ sessionRef }) {
@@ -677,9 +746,9 @@ export class Store {
 
   listWatchedSessions() {
     return this.db
-      .prepare('SELECT sessionRef, createdAt FROM watched_sessions ORDER BY createdAt ASC')
+      .prepare('SELECT * FROM watched_sessions ORDER BY createdAt ASC')
       .all()
-      .map((row) => ({ sessionRef: row.sessionRef, createdAt: row.createdAt }));
+      .map(subscriptionOf);
   }
 
   // ---- 叫醒门槛与 awaitingIdle 收尾（票02 02.4，主管裁定）------------------
