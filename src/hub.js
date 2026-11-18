@@ -71,8 +71,8 @@ function hostOperationOf(result) {
 
 function defaultDataDir() {
   if (process.env.MSGBOX_DATA_DIR) return process.env.MSGBOX_DATA_DIR;
-  const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  return path.join(base, 'msgbox');
+  // %USERPROFILE%\.msgbox：不在 AppData 下，避免 MSIX 打包应用（如 Claude 桌面端）启动的进程被重定向到私有目录。
+  return path.join(os.homedir(), '.msgbox');
 }
 
 function resolveStartPort(optionPort, hubJson) {

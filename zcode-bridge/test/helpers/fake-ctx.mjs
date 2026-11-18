@@ -3,7 +3,7 @@
 //  - 可按方法注入回执或异常（支持门控 Promise 观察长等待）；
 //  - onDidChangeList 返回可释放订阅，测试可手动发 snapshot/delta/订阅错误；
 //  - log 全量留存在内存中，供日志哨兵断言（不落盘）。
-// 桩内不触碰真实 %LOCALAPPDATA%\msgbox，也不监听任何端口。
+// 桩内不触碰真实 %USERPROFILE%\.msgbox，也不监听任何端口。
 
 const SESSION_METHODS = [
   'listProjects',

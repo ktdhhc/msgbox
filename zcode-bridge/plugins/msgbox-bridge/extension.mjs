@@ -159,16 +159,20 @@ function projectRefOf(raw) {
 }
 
 function defaultConfigPath() {
-  const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  return path.join(base, 'msgbox', 'hub.json');
+  // %USERPROFILE%\.msgbox：与 hub 一致；不放 AppData，避免 MSIX 打包应用启动的 hub 被重定向。
+  return path.join(os.homedir(), '.msgbox', 'hub.json');
 }
 
 function readHubConfig(configPath) {
   let raw;
   try {
     raw = fs.readFileSync(configPath, 'utf8');
-  } catch {
-    throw controlled(CODE.HUB_CONFIG_MISSING);
+  } catch (cause) {
+    const err = controlled(CODE.HUB_CONFIG_MISSING);
+    // 只带系统错误码（如 ENOENT / EACCES）或异常类名，不带路径与原文。
+    const sys = typeof cause?.code === 'string' && /^E[A-Z]{2,15}$/.test(cause.code) ? cause.code : null;
+    err.kind = sys ?? (typeof cause?.name === 'string' && /^[A-Za-z]{1,40}$/.test(cause.name) ? cause.name : 'unknown');
+    throw err;
   }
   let parsed;
   try {
@@ -569,7 +573,7 @@ export function createBridge(ctx, options = {}) {
       try {
         cfg = readHubConfig(configPath);
       } catch (err) {
-        logWarn(`hub-config code=${err?.code ?? CODE.INTERNAL}`);
+        logWarn(`hub-config code=${err?.code ?? CODE.INTERNAL}${err?.kind ? ` kind=${err.kind}` : ''}`);
         await interruptibleSleep(backoffMs);
         backoffMs = Math.min(backoffMs * 2, timings.backoffMaxMs);
         continue;

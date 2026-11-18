@@ -1,7 +1,7 @@
 // bridge.test.js — 正式桥全流程（票据 03.1～03.4、03.6 部分、03.7）。
 // 假 ctx（桩）＋ 真 hub（port 0 + 独立临时 MSGBOX_DATA_DIR）：读 hub.json →
 // hello → 长轮询 pull → 领取 → 六动作转换 → result 回报；hub 重启重连。
-// 桥自身不监听任何端口；测试不触碰真实 %LOCALAPPDATA%\msgbox。
+// 桥自身不监听任何端口；测试不触碰真实 %USERPROFILE%\.msgbox。
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';

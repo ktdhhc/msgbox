@@ -14,7 +14,7 @@ msgbox 在单台 Windows 机器上提供：
 
 ## 1. 运行时文件
 
-`MSGBOX_DATA_DIR` 环境变量覆盖全部运行文件位置，默认 `%LOCALAPPDATA%\msgbox\`：
+`MSGBOX_DATA_DIR` 环境变量覆盖全部运行文件位置，默认 `%USERPROFILE%\.msgbox\`（不放 AppData：MSIX 打包应用启动的进程写 AppData 会被重定向到私有目录，其他程序看不到）：
 
 | 文件 | 内容 |
 |---|---|
@@ -138,7 +138,7 @@ cd <仓库根>
 node --test "test/*.test.js"
 ```
 
-- 每个测试用独立临时目录设 `MSGBOX_DATA_DIR`；hub、假桥、假 webhook 全部监听 port 0 随机端口；不触碰真实 `%LOCALAPPDATA%\msgbox`，不依赖固定 47831。
+- 每个测试用独立临时目录设 `MSGBOX_DATA_DIR`；hub、假桥、假 webhook 全部监听 port 0 随机端口；不触碰真实 `%USERPROFILE%\.msgbox`，不依赖固定 47831。
 - webhook 配置读取测试全部注入假值/读取桩，**不读取**真实 `GROK_WEBHOOK_URL`/`GROK_WEBHOOK_KEY` 或真实注册表值。
 - `MSGBOX_CALL_WAIT_MS` 仅用于把 CLI 子进程测试的提交等待缩短到毫秒级；生产使用无需设置。
 - 日志哨兵（`test/logging.test.js`）用专用标记验证日志零命中 prompt/正文/令牌/URL/密钥。
@@ -154,7 +154,7 @@ node --test "test/*.test.js"
 
 ## 9. 联调入口（正式桥）
 
-正式 ZCode 桥插件位于 `msgbox/zcode-bridge/`（票03）：读 `%LOCALAPPDATA%\msgbox\hub.json` 连 hub，`hello` 后长轮询领取任务，事件订阅 `ctx.sessions.onDidChangeList`。安装目录、插件市场位置、授权（`sessions.read`/`sessions.write`）、重启 ZCode 与 SELFTEST 会话的操作步骤由主管提供，用户执行。
+正式 ZCode 桥插件位于 `msgbox/zcode-bridge/`（票03）：读 `%USERPROFILE%\.msgbox\hub.json` 连 hub，`hello` 后长轮询领取任务，事件订阅 `ctx.sessions.onDidChangeList`。安装目录、插件市场位置、授权（`sessions.read`/`sessions.write`）、重启 ZCode 与 SELFTEST 会话的操作步骤由主管提供，用户执行。
 
 联调时常用的 hub 侧命令序列：
 
