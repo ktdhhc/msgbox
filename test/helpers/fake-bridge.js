@@ -111,12 +111,20 @@ export function startFakeBridge({
           const handler = handlers[task.action];
           let ok = false;
           let result = { error: 'no-handler' };
+          let errorCode = null;
           if (handler) {
             try {
               const out = await handler(task);
               if (out && typeof out === 'object' && 'ok' in out) {
                 ok = Boolean(out.ok);
                 result = out.result ?? null;
+                // 票04：桥失败可携带受控 error.code（如 not-granted/forbidden），
+                // 与正式桥 /bridge/result 的 { error: { code } } 形状一致。
+                if (!ok && out.error && typeof out.error === 'object' && typeof out.error.code === 'string') {
+                  errorCode = out.error.code;
+                } else if (!ok && typeof out.error === 'string') {
+                  errorCode = out.error;
+                }
               } else {
                 ok = true;
                 result = out ?? null;
@@ -126,12 +134,9 @@ export function startFakeBridge({
               result = { error: 'handler-threw' };
             }
           }
-          const r = await post(port, token, '/bridge/result', {
-            bridgeId,
-            taskId: task.taskId,
-            ok,
-            result,
-          });
+          const report = { bridgeId, taskId: task.taskId, ok, result };
+          if (!ok && errorCode) report.error = { code: errorCode };
+          const r = await post(port, token, '/bridge/result', report);
           ctx.results.push({ taskId: task.taskId, ok, result, response: r });
         }
         await new Promise((r) => setTimeout(r, pullIntervalMs));

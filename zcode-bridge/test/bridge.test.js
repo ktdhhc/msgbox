@@ -88,27 +88,31 @@ function rowOf(sessionId, status, extra = {}) {
 
 // ---- 03.1 清单 ----------------------------------------------------------------
 
-test('03.1 清单与本地市场：name/version/grants/protocols/engines/activationEvents 准确，无 fullAccess', () => {
+test('03.1+票04 清单与本地市场：0.2.1、fullAccess、rows:1，三处版本一致', () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8'),
   );
   assert.equal(manifest.name, 'msgbox-bridge');
-  assert.equal(manifest.version, '0.2.0');
+  assert.equal(manifest.version, '0.2.1');
   assert.equal(manifest.extension.main, 'extension.mjs');
-  assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write']);
-  assert.deepEqual(manifest.extension.protocols, { sessions: 1 });
+  assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
+  assert.deepEqual(manifest.extension.protocols, { sessions: 1, rows: 1 });
   assert.equal(manifest.extension.engines.zcode, '^1.4.0');
   assert.deepEqual(manifest.extension.activationEvents, ['onAvailable']);
   assert.ok(fs.existsSync(path.join(PLUGIN_DIR, 'extension.mjs')));
   const raw = fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8');
-  assert.ok(!raw.includes('sessions.fullAccess'));
+  assert.ok(raw.includes('sessions.fullAccess'));
 
   const market = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, '..', '..', 'marketplace.json'), 'utf8'));
   assert.equal(market.name, 'msgbox-local');
   const entry = market.plugins.find((p) => p.name === 'msgbox-bridge');
   assert.ok(entry, 'marketplace lists msgbox-bridge');
-  assert.equal(entry.version, '0.2.0');
+  assert.equal(entry.version, '0.2.1');
   assert.equal(entry.source, './plugins/msgbox-bridge');
+
+  // 桥内报告版本与清单一致。
+  const extSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'extension.mjs'), 'utf8');
+  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0\.2\.1['"]/);
 });
 
 // ---- 03.2 连接生命周期 ----------------------------------------------------------
@@ -120,7 +124,7 @@ test('03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→r
     const bridgeRow = env.hub.hub.getBridge('zcode-bridge');
     assert.equal(bridgeRow.online, true);
     assert.equal(bridgeRow.host, 'zcode');
-    assert.equal(bridgeRow.version, '0.2.0');
+    assert.equal(bridgeRow.version, '0.2.1');
     assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write']);
 
     const task = env.hub.hub.submitTask({
@@ -345,6 +349,90 @@ test('03.3 create→createSession：写动作显式用 hub requestId；project �
     });
     await waitFor(() => env.hub.hub.getTask(t2.taskId).status === 'done', 'create default');
     assert.deepEqual(env.fake.calls.at(-1).input, { prompt: 'plain', requestId: t2.requestId });
+  } finally {
+    await env.teardown();
+  }
+});
+
+// ---- 票04 权限模式 ------------------------------------------------------------
+
+test('票04 create --mode：mode 原样透传 createSession.mode，requestId 一致', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'create',
+      input: { prompt: 'p', mode: 'yolo' },
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'create mode done');
+    const call = env.fake.calls.filter((c) => c.method === 'createSession')[0];
+    assert.deepEqual(call.input, { prompt: 'p', requestId: task.requestId, mode: 'yolo' });
+    const done = env.hub.hub.getTask(task.taskId);
+    assert.equal(done.ok, true);
+    assert.equal(done.result.creation, 'created');
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('票04 mode→setPermissionMode：sessionId 去前缀、mode/requestId 透传；accepted/unchanged', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'mode',
+      input: { session: 'zcode:sess_p1', mode: 'guarded' },
+      sessionRef: 'zcode:sess_p1',
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'mode done');
+    const call = env.fake.calls.filter((c) => c.method === 'setPermissionMode')[0];
+    assert.ok(call, 'setPermissionMode called');
+    assert.deepEqual(call.input, { sessionId: 'sess_p1', mode: 'guarded', requestId: task.requestId });
+    const done = env.hub.hub.getTask(task.taskId);
+    assert.equal(done.ok, true);
+    assert.equal(done.result.status, 'accepted');
+    assert.equal(done.result.requestId, task.requestId);
+
+    // unchanged 分支。
+    const t2 = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'mode',
+      input: { session: 'zcode:sess_p2', mode: 'build' },
+      sessionRef: 'zcode:sess_p2',
+    });
+    await waitFor(() => env.hub.hub.getTask(t2.taskId).status === 'done', 'mode unchanged');
+    assert.equal(env.hub.hub.getTask(t2.taskId).result.status, 'unchanged');
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('票04 mode 错误码受控：forbidden/not-declared/not-granted 端到端保留，异常原文不外泄', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    for (const code of ['forbidden', 'not-declared', 'not-granted', 'incompatible', 'unavailable']) {
+      env.fake.setBehavior('setPermissionMode', () => {
+        const e = new Error('ERRMSG-MODE-SENTINEL-hidden');
+        e.code = code;
+        throw e;
+      });
+      const task = env.hub.hub.submitTask({
+        host: 'zcode',
+        action: 'mode',
+        input: { session: 'zcode:sess_e', mode: 'yolo' },
+        sessionRef: 'zcode:sess_e',
+      });
+      await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'failed', `${code} failed`);
+      const failed = env.hub.hub.getTask(task.taskId);
+      // 受控码经桥→hub 保留，不压成 bridge-error/internal。
+      assert.equal(failed.errorCode, code, `errorCode for ${code}`);
+      assert.ok(logMsgs(env.fake).includes(`mode failed code=${code}`));
+      const all = logMsgs(env.fake).join('\n') + JSON.stringify(failed.result);
+      assert.ok(!all.includes('ERRMSG-MODE-SENTINEL'), 'exception text never logged/stored');
+    }
   } finally {
     await env.teardown();
   }

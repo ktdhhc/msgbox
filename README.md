@@ -45,9 +45,11 @@ msgbox models --host <h> [--query <q>]             模型列表；--query 按 pr
 msgbox list --host <h> [--query <q>] [--project <id>] [--limit <n>]
 msgbox read <session> [--messages] [--limit <n>]   默认摘要视图；--messages 读最近消息
 msgbox create --host <h> (--prompt <t> | --prompt-file <p> | --prompt -)
-            [--project <id>] [--model <id>]        新建会话并提交首条 prompt
+            [--project <id>] [--model <id>] [--mode <build|guarded|yolo>]
+            新建会话并提交首条 prompt；--mode 与 --project 互斥
 msgbox send <session> (--prompt <t> | --prompt-file <p> | --prompt -)
             [--model <id>]                         续发到已有会话
+msgbox mode <session> <build|guarded|yolo>          切换插件项目会话的权限模式
 msgbox wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any]
 msgbox task <taskId>                               查单个任务当前状态
 msgbox watch <session> | unwatch <session>         关注列表增删
@@ -78,11 +80,26 @@ msgbox create --host zcode --prompt "hi" --model vendor/glm-4.5-air
 msgbox send zcode:s1 --prompt "again" --model vendor/glm-4.5-air
 ```
 
+**权限模式**（`create --mode` 与 `mode` 命令）：三档文案与宿主权限菜单一致——
+
+- `build`（默认）：按规则询问，变更前确认。
+- `guarded`：自主执行，普通操作免确认，危险操作前单次确认。
+- `yolo`：完全访问，不再询问。需要插件清单声明 `sessions.fullAccess` 并经用户授权；未声明报 `not-declared`，声明未授权报 `not-granted`。
+
+`mode` 仅适用于插件项目内的会话（非插件项目报 `forbidden`）。`plan` 是宿主的单独开关，插件接口不开放；旧草稿回显值 `edit` 同样不可切换。`create --mode` 与 `--project` 互斥：带 `--mode` 时必须省略 `--project`，否则在提交前报 `mode-requires-plugin-project`（无法核实显式项目是否插件项目；省略 `--project` 即落在插件项目）；不带 `--mode` 的显式 `--project` 旧用法保留。
+
+已知限制：插件切换模式不改写已提交的输入；宿主/手机输入框不跟随插件切换的模式，用户从界面再发消息会把会话模式改回输入框显示的模式。
+
+```
+msgbox create --host zcode --prompt "build it" --mode guarded
+msgbox mode zcode:s1 yolo
+```
+
 测试钩子：`MSGBOX_CALL_WAIT_MS` 可把 CLI 提交等待缩短（见 §7 隔离测试）。
 
 ## 4. JSON 与错误契约
 
-**正常响应**是单个 JSON 对象。`/api/call`（即 create/send/list/read/projects/models/wait 命令）的回执：
+**正常响应**是单个 JSON 对象。`/api/call`（即 create/send/list/read/projects/models/mode/wait 命令）的回执：
 
 ```json
 {"ok":true,"taskId":"…","operation":{"session":{…},"sessionId":"…","commandId":"…"},"status":"done","result":{…},"errorCode":null}
@@ -110,7 +127,7 @@ msgbox wait '{"session":{…},"sessionId":"…","commandId":"…"}' --host zcode
 # {"ok":true,"taskId":"…","operation":null,"status":"done","result":{"status":"completed","operations":[…]}}
 ```
 
-**错误响应**：`{"ok":false,"error":{"code":"<受控码>","message":"<受控文案>"}}`，退出码 1。message 受控，不回显秘密或正文。受控码包括：`unauthorized`、`bad-host`、`bad-json`、`body-too-large`、`invalid-input`、`unknown-action`、`task-not-found`、`bridge-not-found`、`task-expired`、`internal`，以及 CLI 侧的 `hub-unreachable`、`wait-timeout`、`prompt-file-unreadable`、`unknown-command`。
+**错误响应**：`{"ok":false,"error":{"code":"<受控码>","message":"<受控文案>"}}`，退出码 1。message 受控，不回显秘密或正文。受控码包括：`unauthorized`、`bad-host`、`bad-json`、`body-too-large`、`invalid-input`、`unknown-action`、`task-not-found`、`bridge-not-found`、`task-expired`、`internal`，以及 CLI 侧的 `hub-unreachable`、`wait-timeout`、`prompt-file-unreadable`、`unknown-command`、`mode-requires-plugin-project`（`create --mode` 与 `--project` 互斥）。失败任务在 `/api/call` 回执的 `errorCode` 保留桥上报的受控码（如 `not-declared`/`not-granted`/`forbidden`）；业务结果看 JSON 而非退出码。
 
 **退出码规则**（固定）：`0` = 命令拿到了确定的 JSON 答案（含 `pending`）；`1` = 没拿到答案或调用本身有错（超时/不可达/参数错/未找到）。**业务结果必须看 JSON，不能只看退出码**——详见下节。
 

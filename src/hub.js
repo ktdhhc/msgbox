@@ -38,6 +38,7 @@ import {
   classifyReceipt,
   validateCallInput,
   sessionRefForAction,
+  isControlledCode,
 } from './protocol.js';
 
 const LOG_FIELDS = new Set([
@@ -447,7 +448,16 @@ export function createHub(options = {}) {
       }
 
       const ok = body.ok === true;
-      const errorCode = ok ? null : 'bridge-error';
+      // 票04：mode 动作失败时保留桥上报的受控错误码（not-declared/not-granted/
+      // forbidden/incompatible/unavailable 等），端到端可读；仅接受 kebab-case
+      // 形状，异常原文/自由文本一律不采信。其它动作仍沿用既有 bridge-error，
+      // 保持票01/02/03 的失败语义与断言不变。
+      const reportedCode = body.error && typeof body.error === 'object' ? body.error.code : null;
+      const errorCode = ok
+        ? null
+        : (task.action === ACTIONS.MODE && isControlledCode(reportedCode)
+            ? reportedCode
+            : 'bridge-error');
       const completed = store.completeTask({
         taskId: task.taskId,
         ok,

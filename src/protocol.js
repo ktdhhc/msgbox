@@ -42,6 +42,8 @@ export const CLIENT_ERRORS = Object.freeze({
   WAIT_TIMEOUT: 'wait-timeout',
   PROMPT_FILE_UNREADABLE: 'prompt-file-unreadable',
   UNKNOWN_COMMAND: 'unknown-command',
+  // 票04：--mode 与显式 --project 互斥；CLI 在提交写任务前拒绝。
+  MODE_REQUIRES_PLUGIN_PROJECT: 'mode-requires-plugin-project',
 });
 
 export const ALL_ERRORS = Object.freeze({ ...ERRORS, ...CLIENT_ERRORS });
@@ -62,10 +64,19 @@ export const ERROR_MESSAGES = Object.freeze({
   [CLIENT_ERRORS.WAIT_TIMEOUT]: 'wait timed out before a terminal status',
   [CLIENT_ERRORS.PROMPT_FILE_UNREADABLE]: 'prompt file could not be read',
   [CLIENT_ERRORS.UNKNOWN_COMMAND]: 'unknown command',
+  [CLIENT_ERRORS.MODE_REQUIRES_PLUGIN_PROJECT]:
+    'cannot verify an explicit project is the plugin project; omit --project to use the plugin project',
 });
 
 export function statusForError(code) {
   return ERROR_STATUS[code] ?? ERROR_STATUS[ERRORS.INTERNAL];
+}
+
+/** 受控错误码形状：小写 kebab-case（与桥侧 CONTROLLED_CODE_RE 一致）。
+ *  仅用于校验桥上报的 error.code 形状，不信任其自由文本。 */
+const CONTROLLED_CODE_RE = /^[a-z][a-z0-9-]{0,63}$/;
+export function isControlledCode(value) {
+  return typeof value === 'string' && CONTROLLED_CODE_RE.test(value);
 }
 
 /** 客户端契约错误体：{ ok:false, error:{ code, message } }，message 受控。
@@ -101,6 +112,7 @@ export const ACTIONS = Object.freeze({
   LIST: 'list',
   PROJECTS: 'projects',
   MODELS: 'models',
+  MODE: 'mode',
   READ: 'read',
   CREATE: 'create',
   SEND: 'send',
@@ -110,6 +122,15 @@ const ACTION_SET = new Set(Object.values(ACTIONS));
 
 export function isValidAction(action) {
   return typeof action === 'string' && ACTION_SET.has(action);
+}
+
+// ---- 权限模式（票04；与上游 appClientSessionModeSchema 一致）------------------
+// plan 是宿主单独开关、插件接口不开放；edit 是旧草稿回显值，也不开放。
+export const MODES = Object.freeze(['build', 'guarded', 'yolo']);
+const MODE_SET = new Set(MODES);
+
+export function isValidMode(value) {
+  return typeof value === 'string' && MODE_SET.has(value);
 }
 
 // ---- 事件类型 -------------------------------------------------------------
@@ -333,6 +354,10 @@ export function validateCallInput(action, input) {
       if (!isNonEmptyString(input.prompt)) return ERRORS.INVALID_INPUT;
       if (!isOptionalString(input.project)) return ERRORS.INVALID_INPUT;
       if (!isOptionalString(input.model)) return ERRORS.INVALID_INPUT;
+      // 票04：mode 可选，出现时必须是受控三档之一（plan/edit/非法值受控拒绝）。
+      if (input.mode !== undefined && input.mode !== null && !isValidMode(input.mode)) {
+        return ERRORS.INVALID_INPUT;
+      }
       return null;
     }
     case ACTIONS.SEND: {
@@ -366,6 +391,12 @@ export function validateCallInput(action, input) {
       // 票03：models 为无参动作；--query 是 CLI 侧子串过滤，桥调无参 ctx.models.list()。
       // 这里只做类型校验，不把 query 当作模型 id 或宿主参数。
       if (!isOptionalString(input.query)) return ERRORS.INVALID_INPUT;
+      return null;
+    }
+    case ACTIONS.MODE: {
+      // 票04：mode 会话动作，session + 受控三档 mode 必填。
+      if (!isSafeSessionRef(input.session)) return ERRORS.INVALID_INPUT;
+      if (!isValidMode(input.mode)) return ERRORS.INVALID_INPUT;
       return null;
     }
     case ACTIONS.WAIT: {
@@ -418,13 +449,13 @@ export function isValidHostOperationRef(op) {
 
 /**
  * 从 call input 提取派发过滤用的会话引用：
- *  - send/read：input.session；
+ *  - send/read/mode：input.session；
  *  - wait：首个带 `<host>:` 前缀字符串会话的 operation（桥按会话过滤领取；
  *    session 为宿主对象引用时无前缀可取，返回 null，由 host 路由）；
  *  - list/projects/create/models：null（host 级动作，任意桥可领）。
  */
 export function sessionRefForAction(action, input) {
-  if (action === ACTIONS.SEND || action === ACTIONS.READ) {
+  if (action === ACTIONS.SEND || action === ACTIONS.READ || action === ACTIONS.MODE) {
     return isSafeSessionRef(input?.session) ? input.session : null;
   }
   if (action === ACTIONS.WAIT && Array.isArray(input?.operations)) {
