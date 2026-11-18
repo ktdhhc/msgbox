@@ -20,6 +20,8 @@ import {
   EVENTS,
   SESSION_REF_FIELD,
   classifyReceipt,
+  validateCallInput,
+  sessionRefForAction,
   okBody,
   errorBody,
   newRequestId,
@@ -47,8 +49,30 @@ test('状态与动作集合', () => {
   assert.equal(isTerminalStatus(STATUS.QUEUED), false);
   assert.equal(isTerminalStatus(STATUS.CLAIMED), false);
   assert.equal(isValidAction('create'), true);
+  assert.equal(isValidAction('models'), true);
   assert.equal(isValidAction('bogus'), false);
   assert.equal(isValidAction(undefined), false);
+});
+
+test('票03 /api/call 输入校验：models 与 send.model', () => {
+  // models 为无参动作：空 input 合法，query 只是可选子串过滤（CLI 侧执行）。
+  assert.equal(validateCallInput('models', {}), null);
+  assert.equal(validateCallInput('models', { query: 'glm' }), null);
+  assert.equal(validateCallInput('models', { query: 123 }), ERRORS.INVALID_INPUT);
+  assert.equal(validateCallInput('models', null), ERRORS.INVALID_INPUT);
+
+  // send.model 沿用 create 的可选非空字符串口径。
+  assert.equal(
+    validateCallInput('send', { session: 'zcode:s1', prompt: 'x', model: 'vendor/glm-4' }),
+    null,
+  );
+  assert.equal(
+    validateCallInput('send', { session: 'zcode:s1', prompt: 'x', model: 123 }),
+    ERRORS.INVALID_INPUT,
+  );
+
+  // models 是 host 级动作，不携带会话引用。
+  assert.equal(sessionRefForAction('models', { query: 'x' }), null);
 });
 
 test('会话引用校验 <host>:<sessionId>', () => {

@@ -4,8 +4,12 @@
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
 //  - hub 不可达时从 1 秒起退避重连（最长 30 秒），重连时重读 hub.json
 //    （适应 hub 重启后的端口/令牌变化）。
-//  - 动作映射：list→listSessions、projects→listProjects、read→readSession、
-//    create→createSession、send→sendToSession、wait→waitSessions（单次 ≤60s）。
+//  - 动作映射：list→listSessions、projects→listProjects、models→models.list、
+//    read→readSession、create→createSession、send→sendToSession、
+//    wait→waitSessions（单次 ≤60s）。
+//  - 票03：models.list() 无入参、返回数组；字段 id/providerId/modelId/providerName
+//    原样保留（id 含斜杠不拆）；--query 过滤在 CLI 侧；create/send 的 model 原样
+//    透传给 createSession.model / sendToSession.model。
 //  - 写动作（create/send）显式使用 hub 下发的 requestId（防 ctx 自动补新 id）；
 //    hub 重派同一任务时原样沿用当前 attempt 的 requestId，桥不自行生成/重试。
 //  - 订阅 ctx.sessions.onDidChangeList：首个 snapshot 只建基线；delta 的
@@ -339,6 +343,15 @@ export function createBridge(ctx, options = {}) {
     }
   }
 
+  // ---- 票03：ctx.models.list() 无入参、返回数组；异常同样只保留已知枚举码 ----
+  async function callModels() {
+    try {
+      return await ctx.models.list();
+    } catch (err) {
+      throw asSessionError(err?.code);
+    }
+  }
+
   // ---- project 解析（主管裁定：裸 id 精确唯一匹配后透传原引用） -------------
   async function resolveProject(raw) {
     const direct = projectRefOf(raw);
@@ -388,6 +401,13 @@ export function createBridge(ctx, options = {}) {
     return callSession('listProjects', out);
   }
 
+  // 票03：models 无入参调 ctx.models.list()，返回数组原样保留字段（含斜杠 id）。
+  // 不把 CLI 传来的 query 下传（过滤在 CLI 侧）。
+  async function runModels() {
+    const models = await callModels();
+    return { models: Array.isArray(models) ? models : [] };
+  }
+
   async function runList(input) {
     const out = {};
     const query = optString(input.query);
@@ -434,6 +454,9 @@ export function createBridge(ctx, options = {}) {
       prompt: reqString(input.prompt),
       requestId: reqString(task.requestId),
     };
+    // 票03：model 原样透传给 sendToSession.model（含斜杠 id 不拆）。
+    const model = optString(input.model);
+    if (model !== undefined) out.model = model;
     const res = await callSession('sendToSession', out);
     return withSendStatus(withHostSessionRef(res));
   }
@@ -475,6 +498,8 @@ export function createBridge(ctx, options = {}) {
     switch (task?.action) {
       case 'projects':
         return runProjects(input);
+      case 'models':
+        return runModels();
       case 'list':
         return runList(input);
       case 'read':

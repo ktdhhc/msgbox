@@ -104,6 +104,16 @@ test('02.2 未知命令输出错误 JSON 且非零退出码', async () => {
   assert.equal(typeof json.error.message, 'string');
 });
 
+test('票03 --help 含 models 与 send --model 用法', async () => {
+  const r = await runCli(['--help']);
+  assert.equal(r.code, 0);
+  const json = parseSingleJson(r);
+  assert.ok(json.usage.includes('models'), `usage 缺少 models：${json.usage}`);
+  assert.ok(json.usage.includes('send <session>'), 'usage 缺少 send');
+  assert.ok(/send[^\n]*\[--model/.test(json.usage) || /\[--model[^\n]*\]/.test(json.usage.split('send')[1] ?? ''),
+    `send 用法缺少 --model：${json.usage}`);
+});
+
 test('02.2 hub 不可达（无 hub.json）→ hub-unreachable 非零退出', async () => {
   const dir = tempDir('nohub');
   const r = await runCli(['status'], { dataDir: dir });
@@ -226,6 +236,119 @@ test('02.2 create / send 输出同时含 taskId 与宿主 operation 引用；hos
     assert.equal(sd.code, 0);
     const sdJson = parseSingleJson(sd);
     assert.deepEqual(sdJson.operation, { sessionId: 's1', commandId: 'cmd_send_1' });
+  } finally {
+    await env.stop();
+  }
+});
+
+// 票03：models 查询（成功/三种 query/错误）与 send --model 透传。
+const MODELS_FIXTURE = [
+  { id: 'openai/gpt-4', providerId: 'openai', modelId: 'gpt-4', label: 'gpt-4', providerName: 'OpenAI' },
+  { id: 'vendor/glm-4.5-air', providerId: 'vendor', modelId: 'glm-4.5/air', label: 'glm-4.5/air', providerName: 'Vendor LLC' },
+];
+
+test('票03 models --host zcode：返回模型数组，字段原样、斜杠 id 不拆', async () => {
+  let seenModelsCall = null;
+  const env = await startCliEnv({
+    handlers: {
+      models: () => {
+        seenModelsCall = true;
+        return { ok: true, result: { models: MODELS_FIXTURE } };
+      },
+    },
+  });
+  try {
+    const r = await runCli(['models', '--host', 'zcode'], { dataDir: env.dataDir });
+    assert.equal(r.code, 0);
+    const json = parseSingleJson(r);
+    assert.equal(json.ok, true);
+    assert.equal(json.status, 'done');
+    // 原样保留 id/providerId/modelId/providerName，modelId 内含斜杠不拆分。
+    assert.deepEqual(json.result.models, MODELS_FIXTURE);
+    assert.equal(json.result.models[1].id, 'vendor/glm-4.5-air');
+    assert.equal(json.result.models[1].modelId, 'glm-4.5/air');
+    assert.equal(json.operation, null); // 查询类无宿主 operation
+    assert.equal(seenModelsCall, true);
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票03 models --query：providerName 命中、modelId 命中、无命中（CLI 侧子串过滤）', async () => {
+  const env = await startCliEnv({
+    handlers: { models: () => ({ ok: true, result: { models: MODELS_FIXTURE } }) },
+  });
+  try {
+    const byProvider = await runCli(['models', '--host', 'zcode', '--query', 'Vendor'],
+      { dataDir: env.dataDir });
+    assert.equal(byProvider.code, 0);
+    assert.deepEqual(parseSingleJson(byProvider).result.models, [MODELS_FIXTURE[1]]);
+
+    // modelId 内含斜杠：按完整 modelId 子串命中。
+    const byModel = await runCli(['models', '--host', 'zcode', '--query', 'glm-4.5/air'],
+      { dataDir: env.dataDir });
+    assert.equal(byModel.code, 0);
+    assert.deepEqual(parseSingleJson(byModel).result.models, [MODELS_FIXTURE[1]]);
+
+    const none = await runCli(['models', '--host', 'zcode', '--query', 'NO-SUCH-MODEL'],
+      { dataDir: env.dataDir });
+    assert.equal(none.code, 0);
+    assert.deepEqual(parseSingleJson(none).result.models, []);
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票03 models 错误路径：桥回错误码经 hub 到 CLI 可读，不外泄正文', async () => {
+  const env = await startCliEnv({
+    handlers: { models: () => ({ ok: false, error: 'unavailable' }) },
+  });
+  try {
+    const r = await runCli(['models', '--host', 'zcode'], { dataDir: env.dataDir });
+    // /api/call 拿到确定终态（含 failed）即 answer：envelope ok、退出码 0；
+    // 业务失败看 status/errorCode（README「业务结果必须看 JSON」口径）。
+    assert.equal(r.code, 0);
+    const json = parseSingleJson(r);
+    assert.equal(json.ok, true);
+    assert.equal(json.status, 'failed');
+    // 受控错误码可读（不是吞成 internal、也不是原始异常文本）。
+    assert.ok(typeof json.errorCode === 'string' && json.errorCode.length > 0);
+    assert.notEqual(json.errorCode, 'internal');
+    assert.ok(!JSON.stringify(json).includes('ERRMSG-SENTINEL'));
+  } finally {
+    await env.stop();
+  }
+});
+
+test('票03 send --model 从 CLI 透传到桥 input.model；保留 requestId 与 done 语义', async () => {
+  let seen = null;
+  const env = await startCliEnv({
+    handlers: {
+      send: (task) => {
+        seen = task.input;
+        return {
+          ok: true,
+          result: {
+            status: 'accepted', admission: 'accepted',
+            operation: { sessionId: 's1', commandId: 'cmd_send_m' },
+          },
+        };
+      },
+    },
+  });
+  try {
+    const r = await runCli(
+      ['send', 'zcode:s1', '--prompt', 'M', '--model', 'vendor/glm-4.5/air'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(r.code, 0);
+    const json = parseSingleJson(r);
+    assert.equal(json.status, 'done');
+    assert.deepEqual(json.operation, { sessionId: 's1', commandId: 'cmd_send_m' });
+    assert.equal(seen.session, 'zcode:s1');
+    assert.equal(seen.prompt, 'M');
+    // model 原样透传，含内部斜杠不拆。
+    assert.equal(seen.model, 'vendor/glm-4.5/air');
   } finally {
     await env.stop();
   }

@@ -41,11 +41,13 @@ msgbox serve [--port <n>]                          启动 hub（前台）
 msgbox status                                      hub 端口 + 各桥在线情况
 msgbox hosts                                       桥的能力/版本/在线明细
 msgbox projects --host <h> [--query <q>]           项目列表（zcode 桥侧精确匹配）
+msgbox models --host <h> [--query <q>]             模型列表；--query 按 providerName/modelId 子串过滤
 msgbox list --host <h> [--query <q>] [--project <id>] [--limit <n>]
 msgbox read <session> [--messages] [--limit <n>]   默认摘要视图；--messages 读最近消息
 msgbox create --host <h> (--prompt <t> | --prompt-file <p> | --prompt -)
             [--project <id>] [--model <id>]        新建会话并提交首条 prompt
 msgbox send <session> (--prompt <t> | --prompt-file <p> | --prompt -)
+            [--model <id>]                         续发到已有会话
 msgbox wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any]
 msgbox task <taskId>                               查单个任务当前状态
 msgbox watch <session> | unwatch <session>         关注列表增删
@@ -67,13 +69,20 @@ msgbox ask "<问题>" [--session <session>]          宿主 agent 主动找 Grok
 | webhook 重试退避 | 1s·2^(n-1)，封顶 5 分钟 | 24 小时自首次入队算起，到期放弃 |
 | webhook 配置读取 | 进程环境优先 | 缺失回退注册表 `HKCU\Environment` 的 `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY`；每进程读一次 |
 
-`read`/`send` 未给 `--host` 时从会话引用的 `<host>:` 前缀派生宿主。
+`read`/`send` 未给 `--host` 时从会话引用的 `<host>:` 前缀派生宿主。`create`/`send` 的 `--model <id>` 取自 `models` 返回的 `id` 字段（原样填入，含斜杠不拆）；`models --query` 按 `providerName` 或 `modelId` 子串过滤（CLI 侧过滤，桥始终无参调用宿主模型列表）：
+
+```
+msgbox models --host zcode --query glm
+# {"ok":true,...,"status":"done","result":{"models":[{"id":"vendor/glm-4.5-air","providerId":"vendor","modelId":"glm-4.5/air","providerName":"Vendor LLC",...}]}}
+msgbox create --host zcode --prompt "hi" --model vendor/glm-4.5-air
+msgbox send zcode:s1 --prompt "again" --model vendor/glm-4.5-air
+```
 
 测试钩子：`MSGBOX_CALL_WAIT_MS` 可把 CLI 提交等待缩短（见 §7 隔离测试）。
 
 ## 4. JSON 与错误契约
 
-**正常响应**是单个 JSON 对象。`/api/call`（即 create/send/list/read/projects/wait 命令）的回执：
+**正常响应**是单个 JSON 对象。`/api/call`（即 create/send/list/read/projects/models/wait 命令）的回执：
 
 ```json
 {"ok":true,"taskId":"…","operation":{"session":{…},"sessionId":"…","commandId":"…"},"status":"done","result":{…},"errorCode":null}

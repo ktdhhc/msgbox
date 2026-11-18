@@ -100,6 +100,7 @@ export function isTerminalStatus(status) {
 export const ACTIONS = Object.freeze({
   LIST: 'list',
   PROJECTS: 'projects',
+  MODELS: 'models',
   READ: 'read',
   CREATE: 'create',
   SEND: 'send',
@@ -337,6 +338,9 @@ export function validateCallInput(action, input) {
     case ACTIONS.SEND: {
       if (!isSafeSessionRef(input.session)) return ERRORS.INVALID_INPUT;
       if (!isNonEmptyString(input.prompt)) return ERRORS.INVALID_INPUT;
+      // 票03：send.model 与 create.model 同口径（可选非空字符串），桥原样透传
+      // 给 sendToSession.model；不在此解析或按斜杠拆 id。
+      if (!isOptionalString(input.model)) return ERRORS.INVALID_INPUT;
       return null;
     }
     case ACTIONS.READ: {
@@ -355,6 +359,12 @@ export function validateCallInput(action, input) {
       return null;
     }
     case ACTIONS.PROJECTS: {
+      if (!isOptionalString(input.query)) return ERRORS.INVALID_INPUT;
+      return null;
+    }
+    case ACTIONS.MODELS: {
+      // 票03：models 为无参动作；--query 是 CLI 侧子串过滤，桥调无参 ctx.models.list()。
+      // 这里只做类型校验，不把 query 当作模型 id 或宿主参数。
       if (!isOptionalString(input.query)) return ERRORS.INVALID_INPUT;
       return null;
     }
@@ -411,7 +421,7 @@ export function isValidHostOperationRef(op) {
  *  - send/read：input.session；
  *  - wait：首个带 `<host>:` 前缀字符串会话的 operation（桥按会话过滤领取；
  *    session 为宿主对象引用时无前缀可取，返回 null，由 host 路由）；
- *  - list/projects/create：null（host 级动作，任意桥可领）。
+ *  - list/projects/create/models：null（host 级动作，任意桥可领）。
  */
 export function sessionRefForAction(action, input) {
   if (action === ACTIONS.SEND || action === ACTIONS.READ) {

@@ -350,6 +350,83 @@ test('03.3 create→createSession：写动作显式用 hub requestId；project �
   }
 });
 
+// ---- 票03 models / send --model ------------------------------------------------
+
+test('票03 models→models.list：无参调用，字段原样返回；modelId 内斜杠不拆', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'models',
+      input: { query: 'GLM' }, // query 由 CLI 侧过滤，桥不向 ctx.models.list 传参
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'models done');
+    const call = env.fake.calls.filter((c) => c.method === 'models.list')[0];
+    assert.ok(call, 'models.list called');
+    assert.deepEqual(call.input, undefined, 'ctx.models.list() called with no arguments');
+    const done = env.hub.hub.getTask(task.taskId);
+    assert.equal(done.ok, true);
+    assert.deepEqual(done.result, {
+      models: [
+        { id: 'openai/gpt-4', providerId: 'openai', modelId: 'gpt-4', label: 'gpt-4', providerName: 'OpenAI' },
+        { id: 'vendor/glm-4.5-air', providerId: 'vendor', modelId: 'glm-4.5/air', label: 'glm-4.5/air', providerName: 'Vendor LLC' },
+      ],
+    });
+    assert.equal(done.result.models[1].id, 'vendor/glm-4.5-air');
+    assert.equal(done.result.models[1].modelId, 'glm-4.5/air');
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('票03 models 错误路径：上游 unavailable → 受控码，异常原文不进日志或结果', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    env.fake.setBehavior('models.list', () => {
+      const e = new Error('ERRMSG-MODEL-SENTINEL-hidden');
+      e.code = 'unavailable';
+      throw e;
+    });
+    const task = env.hub.hub.submitTask({ host: 'zcode', action: 'models', input: {} });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'failed', 'models failed');
+    const failed = env.hub.hub.getTask(task.taskId);
+    assert.equal(failed.ok, false);
+    assert.ok(logMsgs(env.fake).includes('models failed code=unavailable'));
+    const all = logMsgs(env.fake).join('\n') + JSON.stringify(failed.result);
+    assert.ok(!all.includes('ERRMSG-MODEL-SENTINEL'), 'host exception text never logged/stored');
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('票03 send→sendToSession：--model 原样透传；保留 requestId 与 done 语义', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:s1', prompt: 'go', model: 'vendor/glm-4.5/air' },
+      sessionRef: 'zcode:s1',
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'send model done');
+    const call = env.fake.calls.filter((c) => c.method === 'sendToSession')[0];
+    assert.deepEqual(call.input, {
+      sessionId: 's1',
+      prompt: 'go',
+      requestId: task.requestId,
+      model: 'vendor/glm-4.5/air',
+    });
+    const done = env.hub.hub.getTask(task.taskId);
+    assert.equal(done.ok, true);
+    assert.equal(done.result.status, 'accepted');
+  } finally {
+    await env.teardown();
+  }
+});
+
 test('03.3 wait→waitSessions：operation 完整 JSON 回放并还原宿主引用；timeoutMs 钳制 ≤60s；mode 默认 all', async () => {
   const env = await setup();
   try {

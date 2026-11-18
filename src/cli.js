@@ -27,10 +27,11 @@ import {
 
 const USAGE =
   'msgbox serve | status | hosts | projects --host <h> [--query <q>] | ' +
+  'models --host <h> [--query <q>] | ' +
   'list --host <h> [--query <q>] [--project <id>] [--limit <n>] | ' +
   'read <session> [--messages] [--limit <n>] | ' +
   'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] | ' +
-  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) | ' +
+  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] | ' +
   'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | task <taskId> | ' +
   'watch <session> | unwatch <session> | events [--since <id>] | ' +
   'ask "<问题>" [--session <session>]';
@@ -41,7 +42,7 @@ const FLAG_WITH_VALUE = new Set([
 ]);
 
 const COMMANDS = Object.freeze([
-  'status', 'hosts', 'projects', 'list', 'read', 'create', 'send',
+  'status', 'hosts', 'projects', 'models', 'list', 'read', 'create', 'send',
   'wait', 'task', 'watch', 'unwatch', 'events', 'ask',
 ]);
 
@@ -293,10 +294,11 @@ async function cmdAsk(conn, flags, positional) {
   return r.exitCode;
 }
 
-/** projects/list/read/create/send 全部走 /api/call，输出即 hub 回执。 */
-async function cmdCall(conn, flags, positional, action) {
+/** projects/list/read/create/send/models 全部走 /api/call，输出即 hub 回执。
+ *  transform 可选：在 emit 前变换回执（models 的 --query 子串过滤在此执行）。 */
+async function cmdCall(conn, flags, positional, action, transform = null) {
   let host = flags.host;
-  if (action === 'projects' || action === 'list' || action === 'create') {
+  if (action === 'projects' || action === 'list' || action === 'create' || action === 'models') {
     if (!host || host.length === 0) return emitError(ERRORS.INVALID_INPUT);
   }
   const input = {};
@@ -318,6 +320,15 @@ async function cmdCall(conn, flags, positional, action) {
   if (action === 'create') {
     if (flags.project !== undefined) input.project = flags.project;
     if (flags.model !== undefined) input.model = flags.model;
+  }
+  if (action === 'send' && flags.model !== undefined) {
+    // 票03：send --model 与 create --model 同口径，原样透传到 input.model，
+    // 不按斜杠拆 id；hub/桥负责送宿主 sendToSession.model。
+    input.model = flags.model;
+  }
+  if (action === 'models' && flags.query !== undefined) {
+    // query 只作为 CLI 侧过滤条件传入，桥仍调用无参 ctx.models.list()。
+    input.query = flags.query;
   }
   if (action === 'list') {
     if (flags.query !== undefined) input.query = flags.query;
@@ -350,8 +361,23 @@ async function cmdCall(conn, flags, positional, action) {
     body: { host, action, input, waitMs },
     timeoutMs: waitMs + 5_000, // 留出余量；超时不代表未提交
   });
-  emit(r.body);
+  const body = transform ? transform(r.body, flags) : r.body;
+  emit(body);
   return r.exitCode;
+}
+
+/** 票03：models --query 的子串过滤放在 CLI 侧。命中 providerName 或 modelId
+ *  （不拆 id、不拼 label）；无 query、错误回执、非 done 一律原样返回。 */
+function filterModels(body, flags) {
+  if (flags.query === undefined || body?.ok === false || body?.status !== 'done') return body;
+  const models = body.result && Array.isArray(body.result.models) ? body.result.models : null;
+  if (!models) return body;
+  const q = flags.query;
+  const hit = models.filter(
+    (m) => m && typeof m === 'object'
+      && (String(m.providerName ?? '').includes(q) || String(m.modelId ?? '').includes(q)),
+  );
+  return { ...body, result: { ...body.result, models: hit } };
 }
 
 // ---- wait（主管裁定：taskId 只等 RPC 回执；operation 原样传桥）-------------
@@ -494,6 +520,8 @@ export async function run(args = []) {
       return cmdHosts(conn);
     case 'projects':
       return cmdCall(conn, flags, positional, 'projects');
+    case 'models':
+      return cmdCall(conn, flags, positional, 'models', filterModels);
     case 'list':
       return cmdCall(conn, flags, positional, 'list');
     case 'read':

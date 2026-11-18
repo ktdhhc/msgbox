@@ -69,6 +69,11 @@ const DEFAULT_BEHAVIORS = {
   }),
 };
 
+const DEFAULT_MODELS = [
+  { id: 'openai/gpt-4', providerId: 'openai', modelId: 'gpt-4', label: 'gpt-4', providerName: 'OpenAI' },
+  { id: 'vendor/glm-4.5-air', providerId: 'vendor', modelId: 'glm-4.5/air', label: 'glm-4.5/air', providerName: 'Vendor LLC' },
+];
+
 export function createFakeCtx(options = {}) {
   const logs = []; // { level, msg }
   const calls = []; // { method, input, at }
@@ -101,6 +106,16 @@ export function createFakeCtx(options = {}) {
     };
   };
 
+  // 票03：ctx.models.list() 无入参，返回数组；按 test 需要可注入回执/异常。
+  const models = {
+    list: async (input) => {
+      calls.push({ method: 'models.list', input: clone(input), at: Date.now() });
+      const behavior = behaviors.get('models.list') ?? options.defaultBehaviors?.['models.list'];
+      if (behavior) return behavior(clone(input));
+      return clone(DEFAULT_MODELS);
+    },
+  };
+
   const push = (level) => (...args) => {
     logs.push({ level, msg: args.map(String).join(' ') });
   };
@@ -114,6 +129,7 @@ export function createFakeCtx(options = {}) {
     },
     log: { info: push('info'), warn: push('warn'), error: push('error') },
     sessions,
+    models,
     calls,
     logs,
 
