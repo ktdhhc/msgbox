@@ -88,12 +88,12 @@ function rowOf(sessionId, status, extra = {}) {
 
 // ---- 03.1 清单 ----------------------------------------------------------------
 
-test('03.1+票04 清单与本地市场：0.3.1、fullAccess、rows:4，三处版本一致', () => {
+test('03.1+票04 清单与本地市场：0.3.2、fullAccess、rows:4，三处版本一致', () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8'),
   );
   assert.equal(manifest.name, 'msgbox-bridge');
-  assert.equal(manifest.version, '0.3.1');
+  assert.equal(manifest.version, '0.3.2');
   assert.equal(manifest.extension.main, 'extension.mjs');
   assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
   // 依据：上游 EXTENSION_PROTOCOL_VERSIONS = { sessions:1, rows:4 }；isProtocolCompatible
@@ -110,12 +110,12 @@ test('03.1+票04 清单与本地市场：0.3.1、fullAccess、rows:4，三处版
   assert.equal(market.name, 'msgbox-local');
   const entry = market.plugins.find((p) => p.name === 'msgbox-bridge');
   assert.ok(entry, 'marketplace lists msgbox-bridge');
-  assert.equal(entry.version, '0.3.1');
+  assert.equal(entry.version, '0.3.2');
   assert.equal(entry.source, './plugins/msgbox-bridge');
 
   // 桥内报告版本与清单一致。
   const extSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'extension.mjs'), 'utf8');
-  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.1['"]/);
+  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.2['"]/);
 });
 
 // ---- 03.2 连接生命周期 ----------------------------------------------------------
@@ -127,7 +127,7 @@ test('03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→r
     const bridgeRow = env.hub.hub.getBridge('zcode-bridge');
     assert.equal(bridgeRow.online, true);
     assert.equal(bridgeRow.host, 'zcode');
-    assert.equal(bridgeRow.version, '0.3.1');
+    assert.equal(bridgeRow.version, '0.3.2');
     // hosts 报告 = 清单声明的能力（非已授权状态）；fullAccess 声明后仍需重新授权。
     assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
 
@@ -1185,7 +1185,7 @@ test('03.7 桥日志零命中：prompt 正文/令牌/自由文本 reason/异常�
   }
 });
 
-test('0.3.1 summarizeRows：后台/前台、最后一段文字、之后的工具调用', async () => {
+test('0.3.2 summarizeRows：后台/前台、最后一段文字、之后的工具调用', async () => {
   const { summarizeRows } = await import('../plugins/msgbox-bridge/extension.mjs');
   const s = summarizeRows([
     { rowId: 3, kind: 'toolCall', toolName: 'Read', status: 'success', createdAt: 't3' },
@@ -1204,7 +1204,7 @@ test('0.3.1 summarizeRows：后台/前台、最后一段文字、之后的工具
   assert.deepEqual(summarizeRows(undefined).background, 0);
 });
 
-test('0.3.1 后台命令一启动就结束：按 workId 等结果回流；回流后不再算后台', async () => {
+test('0.3.1(旧形状) 后台命令一启动就结束：按 workId 等结果回流；回流后不再算后台', async () => {
   const { summarizeRows, rowShapes } = await import('../plugins/msgbox-bridge/extension.mjs');
   const launched = [
     { rowId: 1, kind: 'toolCall', toolName: 'Bash', status: 'success', backgrounded: true, workId: 'w1', createdAt: 1 },
@@ -1222,12 +1222,25 @@ test('0.3.1 后台命令一启动就结束：按 workId 等结果回流；回流
   assert.deepEqual(shapes[2].originMeta, { backgroundSource: 'bash', workId: 'w1' });
 });
 
-test('0.3.1 结果回流不在行里时：开了新一轮的旧后台命令不再算后台', async () => {
+test('0.3.2 真实形状：Bash 靠入参 run_in_background；结果回来是新一轮 turnHeader(backgroundResult)', async () => {
   const { summarizeRows } = await import('../plugins/msgbox-bridge/extension.mjs');
+  const bash = (rowId, turnId) => ({ rowId, turnId, kind: 'toolCall', toolName: 'Bash', status: 'success',
+    inputText: '{"command":"sleep 90","run_in_background": true}' });
   const t1 = [
-    { rowId: 1, turnId: 'T1', kind: 'toolCall', toolName: 'Bash', status: 'success', backgrounded: true, workId: 'w1' },
-    { rowId: 2, turnId: 'T1', kind: 'assistantText', text: '已派后台' },
+    { rowId: 1, turnId: 'T1', kind: 'turnHeader', origin: 'userInput' },
+    { rowId: 2, turnId: 'T1', kind: 'userInput', origin: 'realUser' },
+    bash(3, 'T1'),
+    bash(4, 'T1'),
+    { rowId: 5, turnId: 'T1', kind: 'toolCall', toolName: 'Read', status: 'success', input: { file: 'x' } },
+    { rowId: 6, turnId: 'T1', kind: 'assistantText', text: '已派后台', state: 'complete' },
   ];
-  assert.equal(summarizeRows(t1).background, 1);
-  assert.equal(summarizeRows([...t1, { rowId: 3, turnId: 'T2', kind: 'assistantText', text: 'SELFTEST 完成' }]).background, 0);
+  assert.equal(summarizeRows(t1).background, 2);
+  const ret = (rowId, turnId, workId) => ({ rowId, turnId, kind: 'turnHeader', origin: 'backgroundResult',
+    originMeta: { backgroundSource: 'bash', workId } });
+  const oneBack = [...t1, ret(7, 'T2', 'exec_a'), { rowId: 8, turnId: 'T2', kind: 'assistantText', text: '还剩一个', state: 'complete' }];
+  assert.equal(summarizeRows(oneBack).background, 1, 'two launched, one returned');
+  const bothBack = [...oneBack, ret(9, 'T3', 'exec_b'), { rowId: 10, turnId: 'T3', kind: 'assistantText', text: 'SELFTEST 完成' }];
+  assert.equal(summarizeRows(bothBack).background, 0);
+  // 入参对象形式也认。
+  assert.equal(summarizeRows([{ rowId: 1, kind: 'toolCall', toolName: 'Bash', status: 'success', input: { run_in_background: true } }]).background, 1);
 });

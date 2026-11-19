@@ -1,4 +1,4 @@
-// msgbox-bridge v0.3.1 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+// msgbox-bridge v0.3.2 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
 //
 // 与 0.1.0 测试桥的区别（票据 03）：
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
@@ -15,7 +15,7 @@
 //  - 订阅 ctx.sessions.onDidChangeList：首个 snapshot 只建基线；delta 的
 //    running→idle 报 session.idle、转入 needs_attention 报 session.needs_attention，
 //    状态不变不重复报；removed 清基线。基线只存状态、不存正文、不持久化。
-//  - 0.3.1：会话 running→idle 时先 readRows 数一下仍在跑的后台任务（backgrounded
+//  - 0.3.2：会话 running→idle 时先 readRows 数一下仍在跑的后台任务（backgrounded
 //    的子 agent / 命令），随 session.idle 报 data {kind:'stop', background:n}；
 //    hub 据此区分「暂停等回流」和「真停下」。读失败就不带 data（按真停下处理）。
 //    read 新增 view 'activity'：由 readRows 汇总后台任务、正在跑的工具、最后一段
@@ -35,7 +35,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.3.1';
+const PLUGIN_VERSION = '0.3.2';
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
 const CAPABILITIES = ['sessions.read', 'sessions.write', 'sessions.fullAccess'];
@@ -170,6 +170,12 @@ export function rowShapes(rows, max = 40) {
       if (r.originMeta && typeof r.originMeta === 'object') {
         o.originMeta = { backgroundSource: r.originMeta.backgroundSource, workId: r.originMeta.workId };
       }
+      if (r.kind === 'toolCall') {
+        const inBg = (r.input && typeof r.input === 'object' && r.input.run_in_background === true)
+          || (typeof r.inputText === 'string' && /"run_in_background"\s*:\s*true/.test(r.inputText));
+        if (inBg) o.runInBackground = true;
+        o.hasInput = r.input !== undefined;
+      }
       if (r.output && typeof r.output === 'object' && typeof r.output.kind === 'string') {
         o.outputKind = r.output.kind;
         if (typeof r.output.taskStatus === 'string') o.taskStatus = r.output.taskStatus;
@@ -183,20 +189,27 @@ export function summarizeRows(rows) {
     .filter((r) => r && typeof r === 'object')
     .slice()
     .sort((a, b) => (Number(a.rowId) || 0) - (Number(b.rowId) || 0));
-  // 后台结果回流：userInput 行 origin 为 backgroundResult/mailbox，originMeta.workId 指回原任务。
-  const returned = new Set(
-    list
-      .filter((r) => r.kind === 'userInput' && r.originMeta && typeof r.originMeta.workId === 'string')
-      .map((r) => r.originMeta.workId),
-  );
+  // 后台结果回流（2026-11-19 实测）：结果回来时会话开新一轮，turnHeader 的
+  // origin 为 backgroundResult，originMeta 带 backgroundSource 与 workId。
+  const returns = list.filter((r) => r.originMeta && typeof r.originMeta === 'object'
+    && (r.origin === 'backgroundResult' || r.origin === 'mailbox'));
+  const returnedIds = new Set(returns.map((r) => r.originMeta.workId).filter((w) => typeof w === 'string'));
   const FINISHED_BAD = new Set(['error', 'cancelled', 'failed']);
-  const lastTurn = list.length ? list[list.length - 1].turnId : undefined;
+  // 后台命令的 Bash 行一启动就是 success，且不带 backgrounded/workId，只能看入参。
+  const launchedInBackground = (r) => r.kind === 'toolCall' && !FINISHED_BAD.has(r.status) && (
+    r.backgrounded === true
+    || (r.input && typeof r.input === 'object' && r.input.run_in_background === true)
+    || (typeof r.inputText === 'string' && /"run_in_background"\s*:\s*true/.test(r.inputText)));
+  // 没有 workId 的启动按「回来的 bash 结果里对不上已知 workId 的条数」逐个抵消。
+  const knownIds = new Set(list.map((r) => r.workId).filter((w) => typeof w === 'string'));
+  let unmatchedBashReturns = returns.filter((r) => r.originMeta.backgroundSource === 'bash'
+    && !(typeof r.originMeta.workId === 'string' && knownIds.has(r.originMeta.workId))).length;
   const inFlight = (r) => {
     if (r.status === 'running') return true;
-    // 后台命令的 toolCall 一启动就结束，靠 workId 等结果回流。回流消息可能只给模型看、
-    // 不出现在行里，所以再加一条：只认最新一轮里派出的；结果回来后会话开新一轮，旧的就不算了。
-    return typeof r.workId === 'string' && !returned.has(r.workId) && !FINISHED_BAD.has(r.status)
-      && (lastTurn === undefined || r.turnId === lastTurn);
+    if (r.kind === 'subagent') return false;
+    if (typeof r.workId === 'string') return !returnedIds.has(r.workId);
+    if (unmatchedBashReturns > 0) { unmatchedBashReturns -= 1; return false; }
+    return true;
   };
   const background = [];
   const running = [];
@@ -212,7 +225,7 @@ export function summarizeRows(rows) {
       lastTextIdx = i;
     }
     if (r.kind === 'toolCall' || r.kind === 'subagent') {
-      const bg = r.backgrounded === true;
+      const bg = r.kind === 'subagent' ? r.backgrounded === true : launchedInBackground(r);
       if (bg ? inFlight(r) : r.status === 'running') {
         const item = { name: nameOf(r), startedAt: r.startedAt ?? r.createdAt ?? null };
         if (r.kind === 'subagent' && typeof r.summaryText === 'string' && r.summaryText) {
