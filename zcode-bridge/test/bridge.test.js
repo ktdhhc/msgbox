@@ -88,12 +88,12 @@ function rowOf(sessionId, status, extra = {}) {
 
 // ---- 03.1 清单 ----------------------------------------------------------------
 
-test('03.1+票04 清单与本地市场：0.3.2、fullAccess、rows:4，三处版本一致', () => {
+test('03.1+票04 清单与本地市场：0.3.3、fullAccess、rows:4，三处版本一致', () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8'),
   );
   assert.equal(manifest.name, 'msgbox-bridge');
-  assert.equal(manifest.version, '0.3.2');
+  assert.equal(manifest.version, '0.3.3');
   assert.equal(manifest.extension.main, 'extension.mjs');
   assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
   // 依据：上游 EXTENSION_PROTOCOL_VERSIONS = { sessions:1, rows:4 }；isProtocolCompatible
@@ -110,12 +110,12 @@ test('03.1+票04 清单与本地市场：0.3.2、fullAccess、rows:4，三处版
   assert.equal(market.name, 'msgbox-local');
   const entry = market.plugins.find((p) => p.name === 'msgbox-bridge');
   assert.ok(entry, 'marketplace lists msgbox-bridge');
-  assert.equal(entry.version, '0.3.2');
+  assert.equal(entry.version, '0.3.3');
   assert.equal(entry.source, './plugins/msgbox-bridge');
 
   // 桥内报告版本与清单一致。
   const extSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'extension.mjs'), 'utf8');
-  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.2['"]/);
+  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.3['"]/);
 });
 
 // ---- 03.2 连接生命周期 ----------------------------------------------------------
@@ -127,7 +127,7 @@ test('03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→r
     const bridgeRow = env.hub.hub.getBridge('zcode-bridge');
     assert.equal(bridgeRow.online, true);
     assert.equal(bridgeRow.host, 'zcode');
-    assert.equal(bridgeRow.version, '0.3.2');
+    assert.equal(bridgeRow.version, '0.3.3');
     // hosts 报告 = 清单声明的能力（非已授权状态）；fullAccess 声明后仍需重新授权。
     assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
 
@@ -1243,4 +1243,25 @@ test('0.3.2 真实形状：Bash 靠入参 run_in_background；结果回来是新
   assert.equal(summarizeRows(bothBack).background, 0);
   // 入参对象形式也认。
   assert.equal(summarizeRows([{ rowId: 1, kind: 'toolCall', toolName: 'Bash', status: 'success', input: { run_in_background: true } }]).background, 1);
+});
+
+test('0.3.3 D4b 实况：后台 Agent 工具行不重复计、不吃掉 bash 回流；超时的 bash 不算在跑', async () => {
+  const { summarizeRows, BG_BASH_MAX_AGE_MS } = await import('../plugins/msgbox-bridge/extension.mjs');
+  const now = 10_000_000;
+  const rows = [
+    { rowId: 1, turnId: 'T1', kind: 'toolCall', toolName: 'Agent', status: 'success', input: { run_in_background: true }, createdAt: now - 1000 },
+    { rowId: 2, turnId: 'T1', kind: 'toolCall', toolName: 'Bash', status: 'success', input: { run_in_background: true }, createdAt: now - 1000 },
+    { rowId: 3, turnId: 'T1', kind: 'subagent', status: 'success', backgrounded: true, workId: 'agent_1', createdAt: now - 1000 },
+    { rowId: 4, turnId: 'T2', kind: 'turnHeader', origin: 'backgroundResult', originMeta: { backgroundSource: 'bash', workId: 'exec_x' } },
+    { rowId: 5, turnId: 'T3', kind: 'turnHeader', origin: 'backgroundResult', originMeta: { backgroundSource: 'subagent', workId: 'agent_1' } },
+    { rowId: 6, turnId: 'T3', kind: 'assistantText', text: '整单收官', createdAt: now - 10 },
+  ];
+  assert.equal(summarizeRows(rows, { now }).background, 0);
+  // 子 agent 还在跑时只算一个（subagent 行），发起它的 Agent 行不算。
+  const live = [rows[0], { ...rows[2], status: 'running' }];
+  assert.deepEqual(summarizeRows(live, { now }).backgroundTasks.map((t) => t.name), ['subagent:?']);
+  // 没有回流记录的后台命令：一小时内算在跑，超过就不算。
+  const lone = [{ rowId: 1, kind: 'toolCall', toolName: 'Bash', status: 'success', input: { run_in_background: true }, createdAt: now - 5000 }];
+  assert.equal(summarizeRows(lone, { now }).background, 1);
+  assert.equal(summarizeRows(lone, { now: now + BG_BASH_MAX_AGE_MS }).background, 0);
 });

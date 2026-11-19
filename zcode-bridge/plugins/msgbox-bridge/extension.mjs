@@ -1,4 +1,4 @@
-// msgbox-bridge v0.3.2 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+// msgbox-bridge v0.3.3 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
 //
 // 与 0.1.0 测试桥的区别（票据 03）：
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
@@ -20,6 +20,9 @@
 //    hub 据此区分「暂停等回流」和「真停下」。读失败就不带 data（按真停下处理）。
 //    read 新增 view 'activity'：由 readRows 汇总后台任务、正在跑的工具、最后一段
 //    回复文字及时间、之后又调了几次工具。
+//  - 0.3.3：后台子 agent 只按 subagent 行计，发起它的 Agent/Task 工具行不再重复计
+//    （之前还会吃掉 bash 的回流抵消名额）；没有回流记录的后台命令启动超过 1 小时
+//    不再算在跑，避免会话永远卡在「暂停」。
 //  - 日志只含动作、受控错误码与耗时；绝不记录 prompt/会话正文/令牌/
 //    宿主自由文本 reason/异常原文。
 //
@@ -35,7 +38,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.3.2';
+const PLUGIN_VERSION = '0.3.3';
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
 const CAPABILITIES = ['sessions.read', 'sessions.write', 'sessions.fullAccess'];
@@ -184,7 +187,13 @@ export function rowShapes(rows, max = 40) {
     });
 }
 
-export function summarizeRows(rows) {
+// 没有回流记录的后台命令，启动超过这么久就不再算在跑（有的结果被 agent
+// 自己读走或中途结束，不会开新一轮回流；宁可误报做完，也不要永远卡在暂停）。
+export const BG_BASH_MAX_AGE_MS = 60 * 60 * 1000;
+// 后台子 agent 由 subagent 行表示（带 workId 与状态）；发起它的工具行不重复计。
+const AGENT_LAUNCH_TOOLS = new Set(['Agent', 'Task']);
+
+export function summarizeRows(rows, { now = Date.now(), maxBashAgeMs = BG_BASH_MAX_AGE_MS } = {}) {
   const list = (Array.isArray(rows) ? rows : [])
     .filter((r) => r && typeof r === 'object')
     .slice()
@@ -196,7 +205,8 @@ export function summarizeRows(rows) {
   const returnedIds = new Set(returns.map((r) => r.originMeta.workId).filter((w) => typeof w === 'string'));
   const FINISHED_BAD = new Set(['error', 'cancelled', 'failed']);
   // 后台命令的 Bash 行一启动就是 success，且不带 backgrounded/workId，只能看入参。
-  const launchedInBackground = (r) => r.kind === 'toolCall' && !FINISHED_BAD.has(r.status) && (
+  const launchedInBackground = (r) => r.kind === 'toolCall' && !FINISHED_BAD.has(r.status)
+    && !AGENT_LAUNCH_TOOLS.has(r.toolName) && (
     r.backgrounded === true
     || (r.input && typeof r.input === 'object' && r.input.run_in_background === true)
     || (typeof r.inputText === 'string' && /"run_in_background"\s*:\s*true/.test(r.inputText)));
@@ -209,6 +219,8 @@ export function summarizeRows(rows) {
     if (r.kind === 'subagent') return false;
     if (typeof r.workId === 'string') return !returnedIds.has(r.workId);
     if (unmatchedBashReturns > 0) { unmatchedBashReturns -= 1; return false; }
+    const started = Number(r.startedAt ?? r.createdAt);
+    if (Number.isFinite(started) && now - started > maxBashAgeMs) return false;
     return true;
   };
   const background = [];
