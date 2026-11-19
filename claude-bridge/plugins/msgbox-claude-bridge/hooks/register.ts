@@ -3,7 +3,9 @@ import type { Register } from 'claude-code'
 // msgbox Claude Code bridge (docs/bot-bridge-design.md §8).
 //
 // Every open session runs one copy of this module:
-//   - reports `session.idle` at the end of each main-thread turn, and `session.needs_attention`
+//   - reports `session.idle` when the main agent stops (Stop hook), with `data.background` = how
+//     much background work (shells, subagents, monitors, workflows) is still in flight, so the hub
+//     can tell "paused, waiting for background work" from "done"; and `session.needs_attention`
 //     when a permission dialog is about to be shown;
 //   - gives the model two tools, msgbox_notify / msgbox_ask, that wake the Grok bot through the hub.
 // The duty session (chosen with /msgbox-duty) also pulls hub tasks for host `claude` and runs them
@@ -15,7 +17,7 @@ import type { Register } from 'claude-code'
 //
 // Never logs prompts, transcripts or the hub token.
 
-const VERSION = '0.2.0'
+const VERSION = '0.3.0'
 const HOST = 'claude'
 const DUTY_BRIDGE = 'claude-bridge'
 const EVENT_BRIDGE = 'claude-events'
@@ -111,7 +113,7 @@ async function hello($: any, bridgeId: string, capabilities: string[]) {
   helloed.add(bridgeId)
 }
 
-async function postEvent($: any, type: string, data?: { kind: string }) {
+async function postEvent($: any, type: string, data?: { kind: string; [k: string]: unknown }) {
   const id = await myLocalId($)
   const event = { type, session: id ? `${HOST}:${id}` : undefined, at: await $.clock.now(), data }
   try {
@@ -338,10 +340,12 @@ export const register: Register = on => {
     return { text: 'msgbox: this session is now the duty session; it runs hub tasks for host "claude". Keep it open.' }
   })
 
-  on('turn.complete', async ($, e, next) => {
-    const done = await next(e)
-    if (!(e as { agentId?: string }).agentId) void postEvent($, 'session.idle')
-    return done
+  // Stop fires when the main agent ends its turn (subagents use SubagentStop). background_tasks
+  // lists in-flight background work; scheduled wake-ups (session_crons) are not counted.
+  on('classic.Stop', async ($, e, next) => {
+    const tasks = (e as { background_tasks?: unknown[] }).background_tasks
+    void postEvent($, 'session.idle', { kind: 'stop', background: Array.isArray(tasks) ? tasks.length : 0 })
+    return next(e)
   })
 
   // Only when the permission dialog is really about to be shown (tool.check also fires for asks

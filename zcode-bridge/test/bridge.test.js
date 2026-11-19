@@ -88,12 +88,12 @@ function rowOf(sessionId, status, extra = {}) {
 
 // ---- 03.1 清单 ----------------------------------------------------------------
 
-test('03.1+票04 清单与本地市场：0.2.2、fullAccess、rows:4，三处版本一致', () => {
+test('03.1+票04 清单与本地市场：0.3.0、fullAccess、rows:4，三处版本一致', () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8'),
   );
   assert.equal(manifest.name, 'msgbox-bridge');
-  assert.equal(manifest.version, '0.2.2');
+  assert.equal(manifest.version, '0.3.0');
   assert.equal(manifest.extension.main, 'extension.mjs');
   assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
   // 依据：上游 EXTENSION_PROTOCOL_VERSIONS = { sessions:1, rows:4 }；isProtocolCompatible
@@ -110,12 +110,12 @@ test('03.1+票04 清单与本地市场：0.2.2、fullAccess、rows:4，三处版
   assert.equal(market.name, 'msgbox-local');
   const entry = market.plugins.find((p) => p.name === 'msgbox-bridge');
   assert.ok(entry, 'marketplace lists msgbox-bridge');
-  assert.equal(entry.version, '0.2.2');
+  assert.equal(entry.version, '0.3.0');
   assert.equal(entry.source, './plugins/msgbox-bridge');
 
   // 桥内报告版本与清单一致。
   const extSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'extension.mjs'), 'utf8');
-  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0\.2\.2['"]/);
+  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.0['"]/);
 });
 
 // ---- 03.2 连接生命周期 ----------------------------------------------------------
@@ -127,7 +127,7 @@ test('03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→r
     const bridgeRow = env.hub.hub.getBridge('zcode-bridge');
     assert.equal(bridgeRow.online, true);
     assert.equal(bridgeRow.host, 'zcode');
-    assert.equal(bridgeRow.version, '0.2.2');
+    assert.equal(bridgeRow.version, '0.3.0');
     // hosts 报告 = 清单声明的能力（非已授权状态）；fullAccess 声明后仍需重新授权。
     assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
 
@@ -1183,4 +1183,23 @@ test('03.7 桥日志零命中：prompt 正文/令牌/自由文本 reason/异常�
   } finally {
     await env.teardown();
   }
+});
+
+test('0.3.0 summarizeRows：后台/前台、最后一段文字、之后的工具调用', async () => {
+  const { summarizeRows } = await import('../plugins/msgbox-bridge/extension.mjs');
+  const s = summarizeRows([
+    { rowId: 3, kind: 'toolCall', toolName: 'Read', status: 'success', createdAt: 't3' },
+    { rowId: 1, kind: 'assistantText', text: '  开始拆票  ', createdAt: 't1' },
+    { rowId: 2, kind: 'assistantText', text: '', createdAt: 't2' },
+    { rowId: 4, kind: 'subagent', subagentType: 'hy', status: 'running', backgrounded: true, startedAt: 't4', createdAt: 't4' },
+    { rowId: 5, kind: 'toolCall', toolName: 'Bash', status: 'running', createdAt: 't5' },
+  ]);
+  assert.equal(s.background, 1);
+  assert.deepEqual(s.backgroundTasks, [{ name: 'subagent:hy', startedAt: 't4' }]);
+  assert.deepEqual(s.running, [{ name: 'Bash', startedAt: 't5' }]);
+  assert.deepEqual(s.lastText, { text: '开始拆票', at: 't1' });
+  assert.equal(s.toolCallsSinceText, 3);
+  assert.deepEqual(s.recentTools, ['Read', 'subagent:hy', 'Bash']);
+  assert.equal(s.lastActivityAt, 't5');
+  assert.deepEqual(summarizeRows(undefined).background, 0);
 });

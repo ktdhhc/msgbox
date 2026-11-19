@@ -44,6 +44,7 @@ msgbox projects --host <h> [--query <q>]           项目列表（zcode 桥侧�
 msgbox models --host <h> [--query <q>]             模型列表；--query 按 providerName/modelId 子串过滤
 msgbox list --host <h> [--query <q>] [--project <id>] [--limit <n>]
 msgbox read <session> [--messages] [--limit <n>]   默认摘要视图；--messages 读最近消息
+msgbox brief <session>                             进展快照：阶段（running/waiting-you/paused/stopped）、后台任务、最后一段回复及时间、之后的工具调用
 msgbox create --host <h> (--prompt <t> | --prompt-file <p> | --prompt -)
             [--project <id>] [--model <id>] [--mode <build|guarded|yolo>]
             [--notify-on <done,attention>]
@@ -75,7 +76,7 @@ msgbox notify "<内容>" [--session <session>]       宿主 agent 主动汇报/�
 | `list/read` limit | 1–200 | 与正式桥单页上限一致；缺省由宿主决定 |
 | 领取超时重派 | 60 秒 | 以原 requestId 重派 |
 | 任务总寿命 | 24 小时 | 到期 `expired` |
-| 冷启动重试 | 最多 3 次 | 仅 zcode：send/create 明确 rejected 才整次重试，间隔 5 秒；`denied`/`forbidden`/`unsupported`/`not-granted` 等确定性原因不重试；claude 宿主不重试 |
+| 冷启动重试 | 最多 3 次 | 仅 zcode：send/create 明确 rejected 才整次重试，间隔逐次拉长 5/15/30 秒；`denied`/`forbidden`/`unsupported`/`not-granted` 等确定性原因不重试；claude 宿主不重试 |
 | webhook 防抖 | 60 秒 | 键 = 会话引用 + 事件类型 |
 | webhook 重试退避 | 1s·2^(n-1)，封顶 5 分钟 | 24 小时自首次入队算起，到期放弃 |
 | webhook 配置读取 | Windows 逐项注册表优先 | `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY` 两处都有值时以注册表 `HKCU\Environment` 为准，缺失回退进程环境；非 Windows 只读进程环境。成功路径最多缓存 60 秒，任一次非 2xx 或网络错误立即作废缓存、下次发送前重读，无需重启 hub |
@@ -178,7 +179,9 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 
 没有订阅的会话，做完、等审批、提问都**不叫醒**，事件照常入库，Grok 可用 `msgbox events` 查。
 
-**去重**：同一会话这一轮里 agent 已经 `notify`/`ask` 叫醒过 Grok，这一轮结束的“做完”就不再叫醒（日志记 `webhook.absorbed`；`--once` 订阅照样算用掉）。判断依据是事件表：该会话上一个 `session.idle` 之后、本次之前有没有 `agent.ask/notify`（6 小时内）。去重要求两边会话引用一致：Claude 工具自动带本会话；ZCode 里由 `ZCODE_SESSION_ID` 自动补（见 §3）。不带会话的 notify/ask 无法去重。
+**暂停不算做完**：桥在 `session.idle` 里报停下时仍在跑的后台任务数（`data.background`：ZCode 数 readRows 里 backgrounded 且 running 的子 agent/命令，Claude 取 Stop 钩子的 `background_tasks`，不含定时唤醒）。`background>0` 表示主 agent 停下等后台回流：**不叫醒、不消耗 `--once`**（日志 `webhook.paused`）。暂停超过 60 分钟仍没有新的状态事件，hub 兜底叫醒一次，摘要为 `session paused for background tasks and has not resumed`。读不到后台数（旧桥）时按真停下处理。
+
+**去重**：同一会话这一轮里 agent 已经 `notify`/`ask` 叫醒过 Grok，这一轮结束的“做完”就不再叫醒（日志记 `webhook.absorbed`；`--once` 订阅照样算用掉）。判断依据是事件表：该会话上一个真停下的 `session.idle`（暂停的不算）之后、本次之前有没有 `agent.ask/notify`（6 小时内）。去重要求两边会话引用一致：Claude 工具自动带本会话；ZCode 里由 `ZCODE_SESSION_ID` 自动补（见 §3）。不带会话的 notify/ask 无法去重。
 
 其他：
 

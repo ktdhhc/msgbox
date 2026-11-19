@@ -251,8 +251,9 @@ test('01.4 send 明确 rejected 命中原因表→延迟后新 requestId 重试�
       assert.notEqual(current.requestId, previousRequestId);
       previousRequestId = current.requestId;
 
-      // 未到间隔：领不到；到间隔后重新领取。
-      ctx.clock.advance(99);
+      // 未到间隔：领不到；到间隔后重新领取。间隔逐次拉长：基准 ×1、×3、×6。
+      const delay = 100 * [1, 3, 6][i - 1];
+      ctx.clock.advance(delay - 1);
       assert.deepEqual(await claim(ctx, { bridgeId: 'b-z' }), []);
       ctx.clock.advance(1);
       const next = await claim(ctx, { bridgeId: 'b-z' });
@@ -619,7 +620,7 @@ test('B2(复审) 默认通配原因表下第四次拒绝后 result 完整可见'
         ok: false,
         result: finalReceipt,
       });
-      ctx.clock.advance(50);
+      ctx.clock.advance(50 * [1, 3, 6][i]);
     }
     const [task4] = await claim(ctx, { bridgeId: 'b-z' });
     await ctx.post('/bridge/result', {

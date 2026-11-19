@@ -41,6 +41,7 @@ import {
   isControlledCode,
   parseWatchKinds,
   attentionKindOf,
+  backgroundOf,
   HOST_COLD_START_REASONS,
 } from './protocol.js';
 
@@ -345,6 +346,7 @@ export function createHub(options = {}) {
         giveUpMs: webhookOptions.giveUpMs,
         sendTimeoutMs: webhookOptions.sendTimeoutMs,
         fetchImpl: webhookOptions.fetchImpl,
+        pausedFallbackMs: webhookOptions.pausedFallbackMs,
       })
     : null;
   let server = null;
@@ -579,7 +581,10 @@ export function createHub(options = {}) {
         // 票02：叫醒决策不阻塞桥响应；onEvent 内部自捕获异常。
         if (webhook) {
           void webhook
-            .onEvent({ type: ev.type, sessionRef, eventId, at, kind: attentionKindOf(ev.data) })
+            .onEvent({
+              type: ev.type, sessionRef, eventId, at,
+              kind: attentionKindOf(ev.data), background: backgroundOf(ev.data),
+            })
             .catch(() => {});
         }
       }
@@ -808,6 +813,32 @@ export function createHub(options = {}) {
       return sendJson(res, 200, { ok: true, watches: store.listWatchedSessions() });
     }
 
+    // 会话在 hub 眼里的阶段（由最近一次状态事件推出），供 msgbox brief 合成快照。
+    if (pathname === '/api/session-state') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-session-state' });
+      const sessionRef = query.get('session');
+      if (!isSafeSessionRef(sessionRef)) {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-session-state' });
+      }
+      const { lastEvent, lastAgentEvent } = store.sessionState(sessionRef);
+      const background = lastEvent ? backgroundOf(lastEvent.data) : null;
+      let phase = 'unknown';
+      if (lastEvent?.type === 'session.needs_attention') phase = 'waiting-you';
+      else if (lastEvent?.type === 'session.idle') phase = background > 0 ? 'paused' : 'stopped';
+      return sendJson(res, 200, {
+        ok: true,
+        session: sessionRef,
+        phase,
+        lastEvent: lastEvent
+          ? { id: lastEvent.id, type: lastEvent.type, at: lastEvent.at, background, kind: attentionKindOf(lastEvent.data) }
+          : null,
+        lastAgentEvent: lastAgentEvent
+          ? { id: lastAgentEvent.id, type: lastAgentEvent.type, at: lastAgentEvent.at }
+          : null,
+        subscription: store.getSubscription(sessionRef),
+      });
+    }
+
     return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-route' });
   }
 
@@ -839,6 +870,7 @@ export function createHub(options = {}) {
         pathname === '/api/watch' ||
         pathname === '/api/unwatch' ||
         pathname === '/api/watches' ||
+        pathname === '/api/session-state' ||
         pathname.startsWith('/api/task/');
       // /api/* 用客户端契约错误体 {ok:false,error:{code,message}}；
       // /bridge/* 维持票01 的 {ok:false,error:<code>}。

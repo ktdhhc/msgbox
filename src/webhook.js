@@ -14,6 +14,9 @@
 //  - session.idle / session.needs_attention：只在会话有订阅（msgbox watch，
 //    或 create/send --notify-on）且订阅了 done / attention 时叫醒；派活本身不再叫醒。
 //  - 去重：本轮已有 agent.ask/notify 叫醒过 Grok 时，同会话的「做完」不再叫醒。
+//  - 暂停（2026-11-19）：idle 的 data.background>0 表示主 agent 停下等后台任务回流，
+//    不叫醒、不消耗 once；去重的「上一轮」边界只算真停下的 idle。暂停超过
+//    pausedFallbackMs 仍没有新状态事件时由 pump() 兜底叫醒一次。
 //  - bridge.* 不叫醒。
 //  - 防抖键 = 会话引用 + 事件类型，窗口默认 60 秒；合并发送不删事件历史。
 //  - 发送失败入 SQLite 队列，指数退避重试同一队列项，重复事件不生平行项；
@@ -25,6 +28,7 @@ import {
   EVENTS,
   WAKE_SUMMARY,
   ATTENTION_SUMMARY,
+  PAUSED_STALE_SUMMARY,
   sanitizeNotifySummary,
   isWakeType,
   exponentialBackoffMs,
@@ -138,6 +142,7 @@ export function createWebhook({
   giveUpMs = DEFAULTS.WEBHOOK_GIVE_UP_MS,
   configTtlMs = DEFAULTS.WEBHOOK_CONFIG_TTL_MS,
   clientMaxAttempts = DEFAULTS.WEBHOOK_CLIENT_MAX_ATTEMPTS,
+  pausedFallbackMs = DEFAULTS.PAUSED_FALLBACK_MS,
   sendTimeoutMs = DEFAULTS.WEBHOOK_SEND_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
 } = {}) {
@@ -148,6 +153,7 @@ export function createWebhook({
   // 缓存项含 null（首次未配置也按时效过期，便于补齐配置后恢复）。
   let cache = undefined; // { config, at }
   const lastAttemptAt = new Map(); // 防抖键 -> 上次发送/入队时刻（内存态，重启即清）
+  const staleWoken = new Set(); // 已兜底叫醒过的暂停事件 id（内存态）
 
   function resolveConfig() {
     const t = now();
@@ -208,6 +214,7 @@ export function createWebhook({
    */
   async function onEvent({
     type, sessionRef = null, eventId = null, at = null, summary = null, kind = null,
+    background = null, stale = false,
   } = {}) {
     try {
       if (!isWakeType(type)) return { woke: false, reason: 'type-not-wake' };
@@ -220,11 +227,16 @@ export function createWebhook({
         const sub = store.getSubscription(sessionRef);
         const want = type === EVENTS.SESSION_IDLE ? 'done' : 'attention';
         if (!sub || !sub.on.includes(want)) return { woke: false, reason: 'no-interest' };
+        // 暂停等后台回流：不是做完，不叫醒、不消耗 once（兜底见 pump）。
+        if (want === 'done' && !stale && Number.isInteger(background) && background > 0) {
+          log('webhook.paused', { eventType: type });
+          return { woke: false, reason: 'paused' };
+        }
         // once：含 done 的订阅在第一次「做完」后结束；只订 attention 的在第一次叫醒后结束。
-        const ends = sub.once && (want === 'done' || !sub.on.includes('done'));
+        const ends = !stale && sub.once && (want === 'done' || !sub.on.includes('done'));
         if (ends) store.unwatchSession({ sessionRef });
         // 去重：本轮 agent 已主动 notify/ask 叫醒过 Grok，「做完」不再重复叫醒。
-        if (want === 'done' && store.agentWokeThisTurn({ sessionRef, idleEventId: eventId, now: now() })) {
+        if (want === 'done' && !stale && store.agentWokeThisTurn({ sessionRef, idleEventId: eventId, now: now() })) {
           log('webhook.absorbed', { eventType: type });
           return { woke: false, reason: 'absorbed' };
         }
@@ -236,7 +248,7 @@ export function createWebhook({
         return { woke: false, reason: 'unconfigured' };
       }
 
-      const key = `${sessionRef ?? ''}|${type}`;
+      const key = `${sessionRef ?? ''}|${type}${stale ? '|stale' : ''}`;
       const current = now();
       const last = lastAttemptAt.get(key);
       if (last !== undefined && current - last < debounceMs) {
@@ -254,7 +266,7 @@ export function createWebhook({
       const payload = {
         type,
         session: sessionRef ?? null,
-        summary: cleanSummary || attentionSummary || WAKE_SUMMARY[type],
+        summary: (stale ? PAUSED_STALE_SUMMARY : null) || cleanSummary || attentionSummary || WAKE_SUMMARY[type],
         suggestedAction: suggestedActionFor(type, sessionRef, eventId),
         at: at ?? current,
       };
@@ -278,7 +290,26 @@ export function createWebhook({
    * 补发泵：先放弃到期项（24h 自首次入队算起），再补发到期队列项。
    * hub 用真实定时器周期调用；测试可注入时钟后手动调用。
    */
+  /** 暂停兜底：停下等后台超过 pausedFallbackMs 仍没继续的会话，各叫醒一次。 */
+  async function checkPaused() {
+    let woke = 0;
+    try {
+      for (const p of store.listStalePaused({ now: now(), olderThanMs: pausedFallbackMs })) {
+        if (staleWoken.has(p.eventId)) continue;
+        staleWoken.add(p.eventId);
+        const r = await onEvent({
+          type: EVENTS.SESSION_IDLE, sessionRef: p.sessionRef, eventId: p.eventId, at: now(), stale: true,
+        });
+        if (r.woke) woke += 1;
+      }
+    } catch {
+      log('webhook.internal');
+    }
+    return woke;
+  }
+
   async function pump() {
+    await checkPaused();
     try {
       const t = now();
       const abandoned = store.expireDueWebhooks({ now: t });
@@ -341,6 +372,7 @@ export function createWebhook({
   return {
     onEvent,
     pump,
+    checkPaused,
     isConfigured: () => resolveConfig() !== null,
   };
 }

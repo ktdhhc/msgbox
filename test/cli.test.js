@@ -58,7 +58,7 @@ function parseSingleJson(r) {
 
 // 每个用例独立 hub + 假桥 + 数据目录；CLI 子进程经 hub.json 发现连接。
 // bridge:false 时不起假桥（离线宿主场景）。
-async function startCliEnv({ handlers = {}, sessions = null, bridge: withBridge = true } = {}) {
+async function startCliEnv({ handlers = {}, sessions = null, bridge: withBridge = true, host = 'zcode' } = {}) {
   const dir = tempDir('hub');
   const ctx = await startHub({
     dataDir: dir,
@@ -70,6 +70,7 @@ async function startCliEnv({ handlers = {}, sessions = null, bridge: withBridge 
   if (withBridge) {
     bridge = startFakeBridge({
       hub: { port: ctx.port, token: ctx.token },
+      host,
       handlers,
       ...(sessions ? { sessions } : {}),
     });
@@ -1359,6 +1360,78 @@ test('票06 notify 缺内容/空内容/非法 session：受控 JSON 且不建事
       assert.equal(parseSingleJson(r).error.code, 'invalid-input');
     }
     assert.equal(env.ctx.hub.listEvents().length, before);
+  } finally {
+    await env.stop();
+  }
+});
+
+test('brief：合成摘要、hub 状态与会话动态；停下等后台为 paused，停下无后台为 stopped', async () => {
+  let background = 2;
+  let status = 'idle';
+  const env = await startCliEnv({
+    handlers: {
+      read: (task) => {
+        const v = task.input.view;
+        if (v === 'summary') return { ok: true, result: { view: 'summary', summary: { title: 'R5 顶栏', status, updatedAt: 'u1' } } };
+        if (v === 'activity') {
+          return {
+            ok: true,
+            result: {
+              view: 'activity', background, backgroundTasks: background ? [{ name: 'subagent:hy', startedAt: 't' }] : [],
+              running: [], lastText: { text: '派给 hy 了', at: 't1' }, lastActivityAt: 't9',
+              toolCallsSinceText: 4, recentTools: ['Read'], hasMore: false,
+            },
+          };
+        }
+        return { ok: false, result: { error: 'unexpected' } };
+      },
+    },
+  });
+  try {
+    let r = await runCli(['brief', 'zcode:sess_b'], { dataDir: env.dataDir });
+    assert.equal(r.code, 0, r.stdout);
+    let j = parseSingleJson(r);
+    assert.equal(j.phase, 'paused');
+    assert.equal(j.title, 'R5 顶栏');
+    assert.equal(j.background, 2);
+    assert.deepEqual(j.lastText, { text: '派给 hy 了', at: 't1' });
+    assert.equal(j.toolCallsSinceText, 4);
+    assert.match(j.hint, /不算做完/);
+
+    background = 0;
+    j = parseSingleJson(await runCli(['brief', 'zcode:sess_b'], { dataDir: env.dataDir }));
+    assert.equal(j.phase, 'stopped');
+
+    status = 'running';
+    j = parseSingleJson(await runCli(['brief', 'zcode:sess_b'], { dataDir: env.dataDir }));
+    assert.equal(j.phase, 'running');
+
+    const bad = await runCli(['brief', 'no-colon'], { dataDir: env.dataDir });
+    assert.equal(bad.code, 1);
+    assert.equal(parseSingleJson(bad).error.code, 'invalid-input');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('brief：没有 activity 的宿主（Claude）用 hub 记下的后台数与最近事件文本', async () => {
+  const env = await startCliEnv({
+    host: 'claude',
+    handlers: {
+      read: (task) => (task.input.view === 'summary'
+        ? { ok: true, result: { view: 'summary', summary: { title: 'C', status: 'idle' } } }
+        : { ok: true, result: { view: 'messages', text: '最后一段：做完了' } }),
+    },
+  });
+  try {
+    await env.ctx.post('/bridge/hello', { host: 'claude', bridgeId: 'claude-events' });
+    await env.ctx.post('/bridge/event', { bridgeId: 'claude-events', events: [{ type: 'session.idle', session: 'claude:local_c', data: { kind: 'stop', background: 1 } }] });
+    const j = parseSingleJson(await runCli(['brief', 'claude:local_c'], { dataDir: env.dataDir }));
+    assert.equal(j.ok, true, JSON.stringify(j));
+    assert.equal(j.phase, 'paused');
+    assert.equal(j.background, 1);
+    assert.equal(j.lastText.text, '最后一段：做完了');
+    assert.ok(!env.bridge.received.some((t) => t.input.view === 'activity'), 'no activity call for claude');
   } finally {
     await env.stop();
   }

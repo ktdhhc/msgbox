@@ -177,6 +177,15 @@ export const ATTENTION_SUMMARY = Object.freeze({
   approval: 'session is waiting for approval',
   question: 'session is asking the user a question',
 });
+// 暂停：桥在 session.idle 的 data.background 里报「停下时仍在跑的后台任务数」。
+// >0 表示主 agent 只是停下等后台回流，不算做完；缺省或 0 按真停下处理。
+export function backgroundOf(data) {
+  const n = data && typeof data === 'object' ? data.background : undefined;
+  return Number.isInteger(n) && n >= 0 && n <= 1000 ? n : null;
+}
+// 暂停超过兜底时长仍没继续时的叫醒摘要。
+export const PAUSED_STALE_SUMMARY = 'session paused for background tasks and has not resumed';
+
 export function attentionKindOf(data) {
   const k = data && typeof data === 'object' ? data.kind : null;
   return typeof k === 'string' && Object.hasOwn(ATTENTION_SUMMARY, k) ? k : null;
@@ -347,6 +356,8 @@ export const DEFAULTS = Object.freeze({
   // 补充单 A：配置缓存寿命上限 60 秒；指定 4xx 最多发送次数（首次 + 3 次重试）。
   WEBHOOK_CONFIG_TTL_MS: 60_000,
   WEBHOOK_CLIENT_MAX_ATTEMPTS: 4,
+  // 暂停兜底：会话停下等后台任务超过这么久仍没有新的状态事件，叫醒一次。
+  PAUSED_FALLBACK_MS: 60 * 60 * 1000,
 });
 
 // ---- 校验助手 -------------------------------------------------------------
@@ -438,7 +449,7 @@ export function validateCallInput(action, input) {
     case ACTIONS.READ: {
       if (!isSafeSessionRef(input.session)) return ERRORS.INVALID_INPUT;
       if (!isOptionalString(input.view)) return ERRORS.INVALID_INPUT;
-      if (input.view != null && input.view !== 'summary' && input.view !== 'messages') {
+      if (input.view != null && input.view !== 'summary' && input.view !== 'messages' && input.view !== 'activity') {
         return ERRORS.INVALID_INPUT;
       }
       if (!isOptionalLimit(input.limit)) return ERRORS.INVALID_INPUT;

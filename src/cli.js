@@ -31,7 +31,7 @@ const USAGE =
   'msgbox serve | status | hosts | projects --host <h> [--query <q>] | ' +
   'models --host <h> [--query <q>] | ' +
   'list --host <h> [--query <q>] [--project <id>] [--limit <n>] | ' +
-  'read <session> [--messages] [--limit <n>] | ' +
+  'read <session> [--messages] [--limit <n>] | brief <session> | ' +
   'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] [--notify-on <done,attention>] | ' +
   'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--notify-on <done,attention>] | ' +
   'mode <session> <build|guarded|yolo> | ' +
@@ -48,7 +48,7 @@ const FLAG_WITH_VALUE = new Set([
 ]);
 
 const COMMANDS = Object.freeze([
-  'status', 'hosts', 'projects', 'models', 'list', 'read', 'create', 'send', 'mode',
+  'status', 'hosts', 'projects', 'models', 'list', 'read', 'brief', 'create', 'send', 'mode',
   'wait', 'task', 'watch', 'unwatch', 'watches', 'events', 'ask', 'notify',
 ]);
 
@@ -437,6 +437,101 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
   return r.exitCode;
 }
 
+const BRIEF_HINT = Object.freeze({
+  running: '正在跑，还没停下',
+  'waiting-you': '在等用户审批或回答（去应用里处理）',
+  paused: '主 agent 停下等后台任务回流，不算做完',
+  stopped: '已停下：看 lastText 判断是做完、出错，还是在等决定',
+  unknown: '看不出阶段：看 lastText',
+});
+
+function clipText(text, max) {
+  const t = String(text ?? '').trim();
+  return t.length > max ? `…${t.slice(-max)}` : t;
+}
+
+/**
+ * brief：一条命令拿到「这个会话现在到哪了」。合成三路：宿主摘要（标题/状态）、
+ * hub 记下的最近状态事件（停下时的后台任务数）、会话动态（ZCode readRows：后台任务、
+ * 最后一段回复文字及时间、之后又调了几次工具；Claude 用最近事件文本）。
+ * phase：running / waiting-you / paused / stopped / unknown。
+ */
+async function cmdBrief(conn, positional) {
+  if (positional.length !== 1 || !isSafeSessionRef(positional[0])) return emitError(ERRORS.INVALID_INPUT);
+  const session = positional[0];
+  const host = session.slice(0, session.indexOf(':'));
+  const waitMs = callWaitMs();
+  const read = (input) => callHub(conn, {
+    method: 'POST',
+    route: '/api/call',
+    body: { host, action: 'read', input: { session, ...input }, waitMs },
+    timeoutMs: waitMs + 5_000,
+  });
+  const resultOf = (r) => (r.ok && r.body?.status === 'done' && r.body.result && typeof r.body.result === 'object'
+    ? r.body.result
+    : null);
+
+  const [summaryR, stateR, activityR] = await Promise.all([
+    read({ view: 'summary' }),
+    callHub(conn, {
+      method: 'GET', route: `/api/session-state?session=${encodeURIComponent(session)}`, timeoutMs: 10_000,
+    }),
+    host === 'zcode' ? read({ view: 'activity', limit: 200 }) : Promise.resolve(null),
+  ]);
+  const summaryRes = resultOf(summaryR);
+  if (!summaryRes) {
+    emit(summaryR.body);
+    return summaryR.exitCode || 1;
+  }
+  const summary = summaryRes.summary ?? {};
+  const state = stateR.ok ? stateR.body : null;
+  const activity = activityR ? resultOf(activityR) : null;
+
+  let lastText = activity?.lastText ?? null;
+  if (!activity) {
+    // 旧桥或 Claude：从最近消息里取最后一段有文字的内容。
+    const m = resultOf(await read({ view: 'messages', limit: host === 'zcode' ? 50 : 15 }));
+    if (Array.isArray(m?.messages)) {
+      const last = [...m.messages].reverse().find((x) => x && x.role === 'assistant' && String(x.text ?? '').trim());
+      if (last) lastText = { text: clipText(last.text, 600), at: null };
+    } else if (typeof m?.text === 'string' && m.text.trim()) {
+      lastText = { text: clipText(m.text, 800), at: null };
+    }
+  }
+
+  const background = activity ? activity.background : (state?.lastEvent?.background ?? null);
+  let phase;
+  if (summary.status === 'running') phase = 'running';
+  else if (summary.status === 'needs_attention') phase = 'waiting-you';
+  else if (background > 0) phase = 'paused';
+  else if (activity || state?.phase === 'stopped' || state?.phase === 'paused') phase = 'stopped';
+  else phase = state?.phase ?? 'unknown';
+
+  const out = {
+    ok: true,
+    session,
+    title: summary.title ?? null,
+    phase,
+    hint: BRIEF_HINT[phase] ?? BRIEF_HINT.unknown,
+    status: summary.status ?? null,
+    background,
+    lastText,
+    updatedAt: summary.updatedAt ?? null,
+    lastEvent: state?.lastEvent ?? null,
+    subscription: state?.subscription ?? null,
+    checkedAt: new Date().toISOString(),
+  };
+  if (activity) {
+    out.backgroundTasks = activity.backgroundTasks;
+    out.running = activity.running;
+    out.toolCallsSinceText = activity.toolCallsSinceText;
+    out.recentTools = activity.recentTools;
+    out.lastActivityAt = activity.lastActivityAt;
+  }
+  emit(out);
+  return 0;
+}
+
 /** 票03：models --query 的子串过滤放在 CLI 侧。命中 providerName 或 modelId
  *  （不拆 id、不拼 label）；无 query、错误回执、非 done 一律原样返回。 */
 function filterModels(body, flags) {
@@ -646,6 +741,8 @@ export async function run(args = []) {
       return cmdCall(conn, flags, positional, 'list');
     case 'read':
       return cmdCall(conn, flags, positional, 'read');
+    case 'brief':
+      return cmdBrief(conn, positional);
     case 'create':
       return cmdCall(conn, flags, positional, 'create');
     case 'send':

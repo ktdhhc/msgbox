@@ -1,4 +1,4 @@
-// msgbox-bridge v0.2.2 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+// msgbox-bridge v0.3.0 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
 //
 // 与 0.1.0 测试桥的区别（票据 03）：
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
@@ -15,6 +15,11 @@
 //  - 订阅 ctx.sessions.onDidChangeList：首个 snapshot 只建基线；delta 的
 //    running→idle 报 session.idle、转入 needs_attention 报 session.needs_attention，
 //    状态不变不重复报；removed 清基线。基线只存状态、不存正文、不持久化。
+//  - 0.3.0：会话 running→idle 时先 readRows 数一下仍在跑的后台任务（backgrounded
+//    的子 agent / 命令），随 session.idle 报 data {kind:'stop', background:n}；
+//    hub 据此区分「暂停等回流」和「真停下」。读失败就不带 data（按真停下处理）。
+//    read 新增 view 'activity'：由 readRows 汇总后台任务、正在跑的工具、最后一段
+//    回复文字及时间、之后又调了几次工具。
 //  - 日志只含动作、受控错误码与耗时；绝不记录 prompt/会话正文/令牌/
 //    宿主自由文本 reason/异常原文。
 //
@@ -30,7 +35,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.2.2';
+const PLUGIN_VERSION = '0.3.0';
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
 const CAPABILITIES = ['sessions.read', 'sessions.write', 'sessions.fullAccess'];
@@ -68,6 +73,7 @@ const TIMINGS = Object.freeze({
   requestTimeoutMarginMs: 10_000, // pull 请求超时 = pullWaitMs + 此值
   waitMaxMs: 60_000, // waitSessions 单次上限（宿主硬上限 300s，桥限 60s）
   maxInFlight: 4, // 与宿主 per-plugin wait 并发上限一致
+  idleRowsTimeoutMs: 5_000, // 停下时读 readRows 数后台任务的上限
   stopGraceMs: 1_000, // deactivate 等待在途执行收尾的最长时间（waitSessions 跨 RPC 不可取消）
 });
 
@@ -139,6 +145,54 @@ function optLimit(value) {
   const n = Number(value);
   if (!Number.isInteger(n) || n < 1 || n > 200) throw controlled(CODE.INVALID_INPUT);
   return n;
+}
+
+const clip = (text, max) => {
+  const t = String(text ?? '').trim();
+  return t.length > max ? `${t.slice(0, max)}…` : t;
+};
+
+/**
+ * 把 readRows 的行汇总成「会话动态」：后台任务（backgrounded 且仍 running 的
+ * toolCall / subagent）、前台正在跑的工具、最后一段回复文字及其时间、之后的工具调用。
+ * 只取受控字段；不回传工具入参与输出。
+ */
+export function summarizeRows(rows) {
+  const list = (Array.isArray(rows) ? rows : [])
+    .filter((r) => r && typeof r === 'object')
+    .slice()
+    .sort((a, b) => (Number(a.rowId) || 0) - (Number(b.rowId) || 0));
+  const background = [];
+  const running = [];
+  let lastText = null;
+  let lastTextIdx = -1;
+  let lastActivityAt = null;
+  const nameOf = (r) => (r.kind === 'subagent' ? `subagent:${r.subagentType ?? '?'}` : String(r.toolName ?? '?'));
+  list.forEach((r, i) => {
+    if (r.createdAt !== undefined && r.createdAt !== null) lastActivityAt = r.createdAt;
+    if (r.endedAt !== undefined && r.endedAt !== null) lastActivityAt = r.endedAt;
+    if (r.kind === 'assistantText' && typeof r.text === 'string' && r.text.trim()) {
+      lastText = { text: clip(r.text, 600), at: r.createdAt ?? null };
+      lastTextIdx = i;
+    }
+    if ((r.kind === 'toolCall' || r.kind === 'subagent') && r.status === 'running') {
+      const item = { name: nameOf(r), startedAt: r.startedAt ?? r.createdAt ?? null };
+      if (r.kind === 'subagent' && typeof r.summaryText === 'string' && r.summaryText) {
+        item.summary = clip(r.summaryText, 120);
+      }
+      (r.backgrounded === true ? background : running).push(item);
+    }
+  });
+  const after = list.slice(lastTextIdx + 1).filter((r) => r.kind === 'toolCall' || r.kind === 'subagent');
+  return {
+    background: background.length,
+    backgroundTasks: background.slice(0, 10),
+    running: running.slice(0, 10),
+    lastText,
+    lastActivityAt,
+    toolCallsSinceText: after.length,
+    recentTools: after.slice(-5).map(nameOf),
+  };
 }
 
 /** `zcode:<id>` → `<id>`；无前缀（旧式裸 id）原样返回。 */
@@ -432,6 +486,16 @@ export function createBridge(ctx, options = {}) {
       sessionId: toSessionId(reqString(input.session)),
       view: input.view,
     };
+    if (out.view === 'activity') {
+      const limit = optLimit(input.limit) ?? 200;
+      const res = await callSession('readRows', { sessionId: out.sessionId, limit });
+      return {
+        view: 'activity',
+        session: toHostSessionRef(out.sessionId),
+        ...summarizeRows(res?.rows),
+        hasMore: res?.hasMore === true,
+      };
+    }
     if (out.view !== 'summary' && out.view !== 'messages') {
       throw controlled(CODE.INVALID_INPUT);
     }
@@ -668,13 +732,31 @@ export function createBridge(ctx, options = {}) {
     return null;
   }
 
-  function reportEvent(type, sessionId) {
+  /** 停下时还在跑几个后台任务；读不到返回 undefined（hub 按真停下处理）。 */
+  async function idleData(sessionId) {
+    let timer;
+    try {
+      const res = await Promise.race([
+        ctx.sessions.readRows({ sessionId, limit: 200 }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timings.idleRowsTimeoutMs); }),
+      ]);
+      return { kind: 'stop', background: summarizeRows(res?.rows).background };
+    } catch {
+      logWarn('idle-rows-unavailable');
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function reportEvent(type, sessionId, data) {
     if (!Object.values(EVENT_TYPES).includes(type)) return;
     if (!core.connected || !core.cfg) {
       logWarn('event-dropped-offline');
       return;
     }
     const event = { type, session: toHostSessionRef(sessionId), at: Date.now() };
+    if (data) event.data = data;
     postJson(
       core.cfg,
       '/bridge/event',
@@ -706,7 +788,11 @@ export function createBridge(ctx, options = {}) {
         const type = transitionEvent(prev, next);
         if (type) {
           logInfo(`event ${type}`);
-          reportEvent(type, id);
+          if (type === EVENT_TYPES.SESSION_IDLE && typeof ctx.sessions?.readRows === 'function') {
+            void idleData(id).then((data) => reportEvent(type, id, data));
+          } else {
+            reportEvent(type, id);
+          }
         }
       }
       const removed = Array.isArray(ev.removed) ? ev.removed : [];

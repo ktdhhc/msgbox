@@ -421,12 +421,13 @@ export class Store {
   /**
    * 冷启动重试：换新 requestId、retries+1、延迟再派发。
    * 不重置 createdAt/expiresAt；达到上限则标记 failed 终态。
+   * 延迟逐次拉长（基准 ×1、×3、×6，默认 5s/15s/30s）：ZCode 冷会话实测 3×5s 不够。
    */
   retryTaskWithNewRequestId({ taskId, result = null, now = Date.now(), delayMs } = {}) {
-    const delay = delayMs ?? this.config.coldStartRetryDelayMs;
     return this._transaction(() => {
       const row = this.db.prepare('SELECT * FROM tasks WHERE taskId = ?').get(taskId);
       if (!row) return { status: 'not-found' };
+      const delay = delayMs ?? this.config.coldStartRetryDelayMs * [1, 3, 6][Math.min(row.retries, 2)];
       if (isTerminalStatus(row.status)) return { status: 'already-terminal', task: toTask(row) };
 
       if (row.retries >= this.config.maxRetries) {
@@ -723,11 +724,51 @@ export class Store {
           WHERE sessionRef = ? AND type IN ('agent.ask', 'agent.notify')
             AND id < ? AND at >= ?
             AND id > COALESCE((SELECT MAX(id) FROM events
-                                WHERE sessionRef = ? AND type = 'session.idle' AND id < ?), 0)
+                                WHERE sessionRef = ? AND type = 'session.idle' AND id < ?
+                                  AND COALESCE(json_extract(data, '$.background'), 0) = 0), 0)
           LIMIT 1`,
       )
       .get(sessionRef, idleEventId, now - maxAgeMs, sessionRef, idleEventId);
     return Boolean(row);
+  }
+
+  /** 会话最近一次状态事件（idle / needs_attention）与最近一次 agent 主动事件。 */
+  sessionState(sessionRef) {
+    const pick = (types) => {
+      const row = this.db
+        .prepare(
+          `SELECT * FROM events WHERE sessionRef = ? AND type IN (${types.map(() => '?').join(',')})
+            ORDER BY id DESC LIMIT 1`,
+        )
+        .get(sessionRef, ...types);
+      return row
+        ? { id: row.id, type: row.type, at: row.at, data: parseJson(row.data, null) }
+        : null;
+    };
+    return {
+      lastEvent: pick(['session.idle', 'session.needs_attention']),
+      lastAgentEvent: pick(['agent.ask', 'agent.notify']),
+    };
+  }
+
+  /**
+   * 订阅了 done、最近一次状态事件是「暂停等后台」（idle 且 background>0）、
+   * 且已停在那里超过 olderThanMs 的会话。用于暂停兜底叫醒。
+   */
+  listStalePaused({ now = Date.now(), olderThanMs }) {
+    return this.db
+      .prepare(
+        `SELECT e.id AS id, e.sessionRef AS sessionRef, e.at AS at
+           FROM watched_sessions w
+           JOIN events e ON e.id = (SELECT MAX(id) FROM events
+                                     WHERE sessionRef = w.sessionRef
+                                       AND type IN ('session.idle', 'session.needs_attention'))
+          WHERE w.onDone = 1 AND e.type = 'session.idle'
+            AND COALESCE(json_extract(e.data, '$.background'), 0) > 0
+            AND e.at <= ?`,
+      )
+      .all(now - olderThanMs)
+      .map((r) => ({ eventId: r.id, sessionRef: r.sessionRef, at: r.at }));
   }
 
   unwatchSession({ sessionRef }) {

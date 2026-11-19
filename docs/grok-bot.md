@@ -16,6 +16,7 @@ node C:\1projects\message_box\msgbox\bin\msgbox.mjs <命令> ...
 msgbox status                         # hub 端口 + 各桥在线情况
 msgbox hosts                          # 桥能力/版本/在线
 msgbox task <taskId>                  # 查单个任务状态
+msgbox brief <session>                # 进展快照：phase、hint、后台任务、最后一段回复及时间（判断做没做完先用它）
 msgbox events --since <id>            # 事件历史（只返回 id > since）；lastId 供续读
 ```
 
@@ -95,6 +96,7 @@ msgbox send <session> ... --notify-on <done,attention>
 
 - 一律叫醒：`agent.ask`、`agent.notify`（宿主里的 agent 按用户要求主动调用）。
 - `session.idle` / `session.needs_attention`：**只在有订阅时**叫醒（分别要求订阅了 `done` / `attention`）。没订阅不叫醒，事件仍可 `msgbox events` 查到。
+- 暂停：会话停下但还有后台任务（子 agent、后台命令）在跑，不叫醒；暂停超过 60 分钟仍没继续，兜底叫醒一次（摘要 `session paused for background tasks and has not resumed`）。所以收到 `session.idle` 基本就是真停下了，再用 `msgbox brief` 看结论。
 - 去重：同一会话这一轮 agent 已经 notify/ask 过，这一轮的“做完”不再叫醒。
 - `needs_attention` 摘要：`session is waiting for approval`（等审批）、`session is asking the user a question`（在提问，Claude 会话才分得清）、`session needs attention`（ZCode，分不清）。
 - `bridge.online/offline` 不叫醒。

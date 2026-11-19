@@ -21,7 +21,7 @@ function makeLogCollector() {
 /** 直接构造 store + webhook + 假 webhook 的最小环境。 */
 async function makeWebhookEnv({
   url, key, respond, debounceMs = 60_000, backoffMs, giveUpMs = 24 * 60 * 60 * 1000,
-  clockStart = 1_000_000,
+  clockStart = 1_000_000, pausedFallbackMs,
 } = {}) {
   const store = new Store({ dbPath: ':memory:' });
   const log = makeLogCollector();
@@ -36,6 +36,7 @@ async function makeWebhookEnv({
     debounceMs,
     backoffMs: backoffMs ?? ((n) => 50 * 2 ** (n - 1)),
     giveUpMs,
+    pausedFallbackMs,
   });
   const stop = async () => {
     store.close();
@@ -1142,4 +1143,88 @@ test('票06 hub /api/notify → 入库 agent.notify → 假 webhook POST 截断�
     await ctx.stop();
     await fake.stop();
   }
+});
+
+// ---- 暂停 vs 做完（2026-11-19）--------------------------------------------------
+
+test('暂停：idle 带 background>0 不叫醒、不消耗 once；之后真停下才叫醒并结束 once', async () => {
+  const env = await makeWebhookEnv();
+  try {
+    const s = 'zcode:sess_p';
+    env.store.watchSession({ sessionRef: s, on: ['done'], once: true, now: env.clock.now() });
+    const p = env.store.appendEvent({ type: 'session.idle', sessionRef: s, at: env.clock.now(), data: { kind: 'stop', background: 2 } });
+    const r = await env.wh.onEvent({ type: 'session.idle', sessionRef: s, eventId: p, background: 2 });
+    assert.equal(r.woke, false);
+    assert.equal(r.reason, 'paused');
+    assert.ok(env.log.entries.some((l) => l.code === 'webhook.paused'));
+    assert.equal(env.store.isSessionWatched(s), true, 'once not consumed by a pause');
+
+    env.clock.advance(120_000);
+    const d = env.store.appendEvent({ type: 'session.idle', sessionRef: s, at: env.clock.now(), data: { kind: 'stop', background: 0 } });
+    assert.equal((await env.wh.onEvent({ type: 'session.idle', sessionRef: s, eventId: d, background: 0 })).woke, true);
+    assert.equal(env.store.isSessionWatched(s), false);
+    assert.equal(env.fake.callCount, 1);
+  } finally { await env.stop(); }
+});
+
+test('去重边界只算真停下：暂停前的 notify 仍吸收后面那次做完', async () => {
+  const env = await makeWebhookEnv();
+  try {
+    const s = 'zcode:sess_q';
+    env.store.watchSession({ sessionRef: s, now: env.clock.now() });
+    const n = env.store.appendEvent({ type: 'agent.notify', sessionRef: s, at: env.clock.now() });
+    await env.wh.onEvent({ type: 'agent.notify', sessionRef: s, eventId: n, summary: '做完了' });
+    env.clock.advance(1_000);
+    const p = env.store.appendEvent({ type: 'session.idle', sessionRef: s, at: env.clock.now(), data: { background: 1 } });
+    assert.equal((await env.wh.onEvent({ type: 'session.idle', sessionRef: s, eventId: p, background: 1 })).reason, 'paused');
+    env.clock.advance(1_000);
+    const d = env.store.appendEvent({ type: 'session.idle', sessionRef: s, at: env.clock.now() });
+    assert.equal((await env.wh.onEvent({ type: 'session.idle', sessionRef: s, eventId: d })).reason, 'absorbed');
+  } finally { await env.stop(); }
+});
+
+test('暂停兜底：停下等后台超过时长仍没新状态事件，pump 叫醒一次（专用摘要），不重复', async () => {
+  const env = await makeWebhookEnv({ pausedFallbackMs: 10_000 });
+  try {
+    const s = 'zcode:sess_r';
+    env.store.watchSession({ sessionRef: s, on: ['done'], once: true, now: env.clock.now() });
+    env.store.watchSession({ sessionRef: 'zcode:sess_other', on: ['attention'], now: env.clock.now() });
+    const p = env.store.appendEvent({ type: 'session.idle', sessionRef: s, at: env.clock.now(), data: { background: 1 } });
+    env.store.appendEvent({ type: 'session.idle', sessionRef: 'zcode:sess_other', at: env.clock.now(), data: { background: 1 } });
+    await env.wh.onEvent({ type: 'session.idle', sessionRef: s, eventId: p, background: 1 });
+
+    env.clock.advance(9_000);
+    assert.equal(await env.wh.checkPaused(), 0, 'not yet');
+    env.clock.advance(2_000);
+    assert.equal(await env.wh.checkPaused(), 1);
+    assert.equal(env.fake.callCount, 1, 'attention-only subscriber is not woken');
+    assert.equal(env.fake.requests[0].body.summary, 'session paused for background tasks and has not resumed');
+    assert.equal(env.store.isSessionWatched(s), true, 'fallback does not consume once');
+    env.clock.advance(120_000);
+    assert.equal(await env.wh.checkPaused(), 0, 'once per paused event');
+
+    // 有了新的状态事件（真停下）就不再算暂停。
+    env.store.appendEvent({ type: 'session.idle', sessionRef: s, at: env.clock.now() });
+    assert.deepEqual(env.store.listStalePaused({ now: env.clock.now() + 1e9, olderThanMs: 0 }), []);
+  } finally { await env.stop(); }
+});
+
+test('hub /api/session-state：由最近状态事件推出阶段', async () => {
+  const ctx = await startHub();
+  try {
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'zcode-bridge' });
+    const get = (ref) => ctx.post(`/api/session-state?session=${encodeURIComponent(ref)}`, undefined, { method: 'GET', raw: '' });
+    assert.equal((await get('zcode:sess_s')).body.phase, 'unknown');
+    await ctx.post('/bridge/event', { bridgeId: 'zcode-bridge', events: [{ type: 'session.idle', session: 'zcode:sess_s', data: { kind: 'stop', background: 3 } }] });
+    let r = await get('zcode:sess_s');
+    assert.equal(r.body.phase, 'paused');
+    assert.equal(r.body.lastEvent.background, 3);
+    await ctx.post('/bridge/event', { bridgeId: 'zcode-bridge', events: [{ type: 'session.needs_attention', session: 'zcode:sess_s' }] });
+    assert.equal((await get('zcode:sess_s')).body.phase, 'waiting-you');
+    await ctx.post('/bridge/event', { bridgeId: 'zcode-bridge', events: [{ type: 'session.idle', session: 'zcode:sess_s' }] });
+    r = await get('zcode:sess_s');
+    assert.equal(r.body.phase, 'stopped');
+    assert.equal(r.body.subscription, null);
+    assert.equal((await get('bad ref')).status, 400);
+  } finally { await ctx.stop(); }
 });

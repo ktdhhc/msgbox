@@ -214,3 +214,41 @@ test('03.5 订阅错误经 onError 记受控日志；事件类型只取自常量
     await env.teardown();
   }
 });
+
+test('0.3.0 idle 时读 readRows：报 data.background = 仍在跑的后台任务数', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    env.fake.setBehavior('readRows', () => ({
+      logEpoch: 'e', revision: 3, hasMore: false,
+      rows: [
+        { rowId: 1, kind: 'assistantText', text: '派出两个子 agent', createdAt: '2026-11-19T06:00:00Z' },
+        { rowId: 2, kind: 'subagent', subagentType: 'hy', status: 'running', backgrounded: true, summaryText: 's' },
+        { rowId: 3, kind: 'toolCall', toolName: 'Bash', status: 'running', backgrounded: true },
+        { rowId: 4, kind: 'subagent', subagentType: 'grok', status: 'success', backgrounded: true },
+      ],
+    }));
+    env.fake.emitListEvent({ kind: 'snapshot', rev: 1, sessions: [rowOf('sess_8', 'running')] });
+    env.fake.emitListEvent({ kind: 'delta', rev: 2, upserted: [rowOf('sess_8', 'idle')], removed: [] });
+    await waitFor(() => env.hub.hub.listEvents().length === 1, 'idle event');
+    const ev = env.hub.hub.listEvents()[0];
+    assert.equal(ev.type, 'session.idle');
+    assert.deepEqual(ev.data, { kind: 'stop', background: 2 });
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('0.3.0 readRows 失败：idle 照报，不带 data', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    env.fake.setBehavior('readRows', () => { throw Object.assign(new Error('x'), { code: 'unavailable' }); });
+    env.fake.emitListEvent({ kind: 'snapshot', rev: 1, sessions: [rowOf('sess_9', 'running')] });
+    env.fake.emitListEvent({ kind: 'delta', rev: 2, upserted: [rowOf('sess_9', 'idle')], removed: [] });
+    await waitFor(() => env.hub.hub.listEvents().length === 1, 'idle event');
+    assert.equal(env.hub.hub.listEvents()[0].data ?? null, null);
+  } finally {
+    await env.teardown();
+  }
+});
