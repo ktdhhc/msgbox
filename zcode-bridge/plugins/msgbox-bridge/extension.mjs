@@ -1,4 +1,4 @@
-// msgbox-bridge v0.3.0 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+// msgbox-bridge v0.3.1 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
 //
 // 与 0.1.0 测试桥的区别（票据 03）：
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
@@ -15,7 +15,7 @@
 //  - 订阅 ctx.sessions.onDidChangeList：首个 snapshot 只建基线；delta 的
 //    running→idle 报 session.idle、转入 needs_attention 报 session.needs_attention，
 //    状态不变不重复报；removed 清基线。基线只存状态、不存正文、不持久化。
-//  - 0.3.0：会话 running→idle 时先 readRows 数一下仍在跑的后台任务（backgrounded
+//  - 0.3.1：会话 running→idle 时先 readRows 数一下仍在跑的后台任务（backgrounded
 //    的子 agent / 命令），随 session.idle 报 data {kind:'stop', background:n}；
 //    hub 据此区分「暂停等回流」和「真停下」。读失败就不带 data（按真停下处理）。
 //    read 新增 view 'activity'：由 readRows 汇总后台任务、正在跑的工具、最后一段
@@ -35,7 +35,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.3.0';
+const PLUGIN_VERSION = '0.3.1';
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
 const CAPABILITIES = ['sessions.read', 'sessions.write', 'sessions.fullAccess'];
@@ -157,11 +157,47 @@ const clip = (text, max) => {
  * toolCall / subagent）、前台正在跑的工具、最后一段回复文字及其时间、之后的工具调用。
  * 只取受控字段；不回传工具入参与输出。
  */
+/** 调试：每行只留结构字段（不含文字、入参、输出正文），用来核对真实行形状。 */
+export function rowShapes(rows, max = 40) {
+  return (Array.isArray(rows) ? rows : [])
+    .filter((r) => r && typeof r === 'object')
+    .slice(-max)
+    .map((r) => {
+      const o = { rowId: r.rowId, kind: r.kind };
+      for (const k of ['status', 'backgrounded', 'workId', 'origin', 'toolName', 'subagentType', 'turnId', 'state']) {
+        if (r[k] !== undefined) o[k] = typeof r[k] === 'string' ? r[k].slice(0, 80) : r[k];
+      }
+      if (r.originMeta && typeof r.originMeta === 'object') {
+        o.originMeta = { backgroundSource: r.originMeta.backgroundSource, workId: r.originMeta.workId };
+      }
+      if (r.output && typeof r.output === 'object' && typeof r.output.kind === 'string') {
+        o.outputKind = r.output.kind;
+        if (typeof r.output.taskStatus === 'string') o.taskStatus = r.output.taskStatus;
+      }
+      return o;
+    });
+}
+
 export function summarizeRows(rows) {
   const list = (Array.isArray(rows) ? rows : [])
     .filter((r) => r && typeof r === 'object')
     .slice()
     .sort((a, b) => (Number(a.rowId) || 0) - (Number(b.rowId) || 0));
+  // 后台结果回流：userInput 行 origin 为 backgroundResult/mailbox，originMeta.workId 指回原任务。
+  const returned = new Set(
+    list
+      .filter((r) => r.kind === 'userInput' && r.originMeta && typeof r.originMeta.workId === 'string')
+      .map((r) => r.originMeta.workId),
+  );
+  const FINISHED_BAD = new Set(['error', 'cancelled', 'failed']);
+  const lastTurn = list.length ? list[list.length - 1].turnId : undefined;
+  const inFlight = (r) => {
+    if (r.status === 'running') return true;
+    // 后台命令的 toolCall 一启动就结束，靠 workId 等结果回流。回流消息可能只给模型看、
+    // 不出现在行里，所以再加一条：只认最新一轮里派出的；结果回来后会话开新一轮，旧的就不算了。
+    return typeof r.workId === 'string' && !returned.has(r.workId) && !FINISHED_BAD.has(r.status)
+      && (lastTurn === undefined || r.turnId === lastTurn);
+  };
   const background = [];
   const running = [];
   let lastText = null;
@@ -175,12 +211,15 @@ export function summarizeRows(rows) {
       lastText = { text: clip(r.text, 600), at: r.createdAt ?? null };
       lastTextIdx = i;
     }
-    if ((r.kind === 'toolCall' || r.kind === 'subagent') && r.status === 'running') {
-      const item = { name: nameOf(r), startedAt: r.startedAt ?? r.createdAt ?? null };
-      if (r.kind === 'subagent' && typeof r.summaryText === 'string' && r.summaryText) {
-        item.summary = clip(r.summaryText, 120);
+    if (r.kind === 'toolCall' || r.kind === 'subagent') {
+      const bg = r.backgrounded === true;
+      if (bg ? inFlight(r) : r.status === 'running') {
+        const item = { name: nameOf(r), startedAt: r.startedAt ?? r.createdAt ?? null };
+        if (r.kind === 'subagent' && typeof r.summaryText === 'string' && r.summaryText) {
+          item.summary = clip(r.summaryText, 120);
+        }
+        (bg ? background : running).push(item);
       }
-      (r.backgrounded === true ? background : running).push(item);
     }
   });
   const after = list.slice(lastTextIdx + 1).filter((r) => r.kind === 'toolCall' || r.kind === 'subagent');
@@ -494,6 +533,7 @@ export function createBridge(ctx, options = {}) {
         session: toHostSessionRef(out.sessionId),
         ...summarizeRows(res?.rows),
         hasMore: res?.hasMore === true,
+        ...(input.debug === true ? { rowShapes: rowShapes(res?.rows) } : {}),
       };
     }
     if (out.view !== 'summary' && out.view !== 'messages') {

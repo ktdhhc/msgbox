@@ -31,7 +31,7 @@ const USAGE =
   'msgbox serve | status | hosts | projects --host <h> [--query <q>] | ' +
   'models --host <h> [--query <q>] | ' +
   'list --host <h> [--query <q>] [--project <id>] [--limit <n>] | ' +
-  'read <session> [--messages] [--limit <n>] | brief <session> | ' +
+  'read <session> [--messages | --activity [--debug]] [--limit <n>] | brief <session> | ' +
   'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] [--notify-on <done,attention>] | ' +
   'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--notify-on <done,attention>] | ' +
   'mode <session> <build|guarded|yolo> | ' +
@@ -403,7 +403,12 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
     }
   }
   if (action === 'read') {
-    input.view = flags.messages ? 'messages' : 'summary';
+    if (flags.messages && flags.activity) return emitError(ERRORS.INVALID_INPUT);
+    input.view = flags.messages ? 'messages' : flags.activity ? 'activity' : 'summary';
+    if (flags.debug) {
+      if (!flags.activity) return emitError(ERRORS.INVALID_INPUT);
+      input.debug = true; // 只给结构字段（ZCode 行形状），不含正文
+    }
     if (flags.limit !== undefined) {
       if (!/^\d+$/.test(flags.limit)) return emitError(ERRORS.INVALID_INPUT);
       const n = Number(flags.limit);
@@ -712,7 +717,7 @@ export async function run(args = []) {
         const v = rest[++i];
         if (v === undefined || v.startsWith('--')) return emitError(ERRORS.INVALID_INPUT);
         flags[name] = v;
-      } else if (name === 'messages' || name === 'once') {
+      } else if (name === 'messages' || name === 'once' || name === 'activity' || name === 'debug') {
         flags[name] = true;
       } else {
         return emitError(ERRORS.INVALID_INPUT);
