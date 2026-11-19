@@ -143,6 +143,10 @@ export function createWebhook({
   configTtlMs = DEFAULTS.WEBHOOK_CONFIG_TTL_MS,
   clientMaxAttempts = DEFAULTS.WEBHOOK_CLIENT_MAX_ATTEMPTS,
   pausedFallbackMs = DEFAULTS.PAUSED_FALLBACK_MS,
+  // 复查：(sessionRef) => Promise<{ background, status } | null>，由 hub 向桥实时读取；不给则不复查。
+  recheckSession = null,
+  recheckAfterMs = 10 * 60 * 1000,
+  recheckEveryMs = 10 * 60 * 1000,
   sendTimeoutMs = DEFAULTS.WEBHOOK_SEND_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
 } = {}) {
@@ -153,7 +157,9 @@ export function createWebhook({
   // 缓存项含 null（首次未配置也按时效过期，便于补齐配置后恢复）。
   let cache = undefined; // { config, at }
   const lastAttemptAt = new Map(); // 防抖键 -> 上次发送/入队时刻（内存态，重启即清）
-  const staleWoken = new Set(); // 已兜底叫醒过的暂停事件 id（内存态）
+  const staleWoken = new Set(); // 本进程已兜底过的暂停事件 id（持久去重靠事件上的 stale-* 结论）
+  const rechecked = new Map(); // 暂停事件 id -> 上次复查时刻（内存态，限频）
+  let checking = false;
 
   function resolveConfig() {
     const t = now();
@@ -212,7 +218,23 @@ export function createWebhook({
    * 事件到达时的叫醒决策。返回 { woke, reason? }；永不抛错、永不阻塞调用方
    * 的业务响应（hub 以 fire-and-forget 调用，测试可直接 await）。
    */
-  async function onEvent({
+  // 把叫醒结论记到事件上（管理页据此解释为什么叫醒/没叫醒）；记录失败不影响决策。
+  function recordWake(eventId, wake) {
+    try {
+      if (Number.isInteger(eventId) && typeof store.setEventWake === 'function') store.setEventWake(eventId, wake);
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  async function onEvent(ev = {}) {
+    const r = await decide(ev);
+    const wake = r.woke ? 'woke' : r.reason;
+    recordWake(ev.eventId, ev.stale ? (r.woke ? 'stale-woke' : `stale-${r.reason}`) : wake);
+    return r;
+  }
+
+  async function decide({
     type, sessionRef = null, eventId = null, at = null, summary = null, kind = null,
     background = null, stale = false,
   } = {}) {
@@ -290,10 +312,42 @@ export function createWebhook({
    * 补发泵：先放弃到期项（24h 自首次入队算起），再补发到期队列项。
    * hub 用真实定时器周期调用；测试可注入时钟后手动调用。
    */
-  /** 暂停兜底：停下等后台超过 pausedFallbackMs 仍没继续的会话，各叫醒一次。 */
+  /**
+   * 暂停复查与兜底（pump 每轮调用，不会并发执行）：
+   * 1. 复查：暂停超过 recheckAfterMs 的会话（含没订阅的），向桥实时问一次后台数；
+   *    已经没有后台任务了（旧插件误算、回流漏报），补记一条 kind=recheck 的停下事件，
+   *    按正常「做完」规则处理（有订阅才叫醒），状态也随之纠正。
+   * 2. 兜底：暂停超过 pausedFallbackMs 仍没继续的已订阅会话，各叫醒一次；
+   *    结论落库（stale-*），hub 重启后不再重复。
+   */
   async function checkPaused() {
+    if (checking) return 0;
+    checking = true;
     let woke = 0;
     try {
+      if (typeof recheckSession === 'function') {
+        const t = now();
+        for (const p of store.listStalePaused({ now: t, olderThanMs: recheckAfterMs, all: true })) {
+          const lastTry = rechecked.get(p.eventId);
+          if (lastTry !== undefined && t - lastTry < recheckEveryMs) continue;
+          rechecked.set(p.eventId, t);
+          let live = null;
+          try {
+            live = await recheckSession(p.sessionRef);
+          } catch {
+            live = null;
+          }
+          if (!live || live.status === 'running' || live.background !== 0) continue;
+          const at = now();
+          const id = store.appendEvent({
+            type: EVENTS.SESSION_IDLE, sessionRef: p.sessionRef, at, data: { kind: 'recheck', background: 0 },
+          });
+          recordWake(p.eventId, 'stale-resolved');
+          log('webhook.recheck-resolved', { eventType: EVENTS.SESSION_IDLE });
+          const r = await onEvent({ type: EVENTS.SESSION_IDLE, sessionRef: p.sessionRef, eventId: id, at, background: 0 });
+          if (r.woke) woke += 1;
+        }
+      }
       for (const p of store.listStalePaused({ now: now(), olderThanMs: pausedFallbackMs })) {
         if (staleWoken.has(p.eventId)) continue;
         staleWoken.add(p.eventId);
@@ -304,6 +358,8 @@ export function createWebhook({
       }
     } catch {
       log('webhook.internal');
+    } finally {
+      checking = false;
     }
     return woke;
   }
@@ -315,6 +371,7 @@ export function createWebhook({
       const abandoned = store.expireDueWebhooks({ now: t });
       for (const item of abandoned) {
         log('webhook.abandoned', { attempt: item.attempts, eventCount: 1 });
+        recordWake(item.sourceEventId, 'gave-up');
       }
       const initial = resolveConfig();
       if (!initial) return { abandoned: abandoned.length, sent: 0, failed: 0, skipped: 'unconfigured' };
@@ -345,11 +402,13 @@ export function createWebhook({
         const attempted = item.attempts + 1; // 本次是第几次发送（首次在 onEvent 计为 1）
         if (result.ok) {
           store.markWebhookSent(item.id, { now: t2 });
+          recordWake(item.sourceEventId, 'woke-retry');
           log('webhook.sent', { attempt: attempted });
           sent += 1;
         } else if (isClientErrorStatus(result.httpStatus) && attempted >= clientMaxAttempts) {
           // 指定 4xx：有限重试耗尽 → 受控终态，后续 pump（含重启后）不再发送。
           store.markWebhookGaveUp(item.id, { now: t2, attempts: attempted });
+          recordWake(item.sourceEventId, 'gave-up');
           log('webhook.gave-up', { httpStatus: result.httpStatus, attempts: attempted });
           failed += 1;
         } else {

@@ -11,6 +11,7 @@
 //    会话正文/令牌/webhook URL 与密钥/宿主 reason/异常 message 原文。
 
 import http from 'node:http';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -219,6 +220,31 @@ function makeLogger({ sink, fileLog, dataDir, now }) {
   return log;
 }
 
+// 管理页静态文件：页面本身不含任何数据，免令牌；数据经 /api/* 由页面带令牌读取。
+const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ui');
+const UI_FILES = {
+  '/ui': { file: 'index.html', type: 'text/html; charset=utf-8' },
+  '/ui/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
+};
+
+function sendUiFile(res, entry) {
+  let body;
+  try {
+    body = fs.readFileSync(path.join(UI_DIR, entry.file));
+  } catch {
+    return sendJson(res, 404, { ok: false, error: 'not-found' });
+  }
+  res.writeHead(200, {
+    'Content-Type': entry.type,
+    'Content-Length': body.length,
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
+}
+
 function sendJson(res, status, obj) {
   if (res.headersSent) return;
   const body = JSON.stringify(obj);
@@ -347,8 +373,49 @@ export function createHub(options = {}) {
         sendTimeoutMs: webhookOptions.sendTimeoutMs,
         fetchImpl: webhookOptions.fetchImpl,
         pausedFallbackMs: webhookOptions.pausedFallbackMs,
+        recheckSession: webhookOptions.recheckSession === undefined
+          ? (ref) => recheckSession(ref)
+          : webhookOptions.recheckSession,
+        recheckAfterMs: webhookOptions.recheckAfterMs,
+        recheckEveryMs: webhookOptions.recheckEveryMs,
       })
     : null;
+
+  /** 向桥下一个 read 任务并等结果（真实时钟，最多 timeoutMs）；失败/超时返回 null。 */
+  async function readViaBridge(host, input, timeoutMs = 15_000) {
+    const task = store.submitTask({
+      host, action: 'read', input, sessionRef: input.session, now: config.now(),
+    });
+    const deadline = Date.now() + timeoutMs;
+    let current = task;
+    while (!isTerminalStatus(current.status)) {
+      if (Date.now() >= deadline) return null;
+      await sleep(config.pollIntervalMs);
+      current = store.getTask(task.taskId, { now: config.now() });
+      if (!current) return null;
+    }
+    return current.status === STATUS.DONE && current.result && typeof current.result === 'object'
+      ? current.result
+      : null;
+  }
+
+  /**
+   * 暂停复查：实时问 ZCode 桥这个会话现在还有几个后台任务、是否在跑。
+   * 只对在线、版本带 activity 视图（0.3.0+）的 ZCode 桥做；Claude 的后台数由 Stop 钩子直接给，不复查。
+   */
+  async function recheckSession(sessionRef) {
+    const host = typeof sessionRef === 'string' ? sessionRef.slice(0, sessionRef.indexOf(':')) : '';
+    if (host !== 'zcode') return null;
+    const bridge = store.listBridges({ now: config.now() }).find((b) => b.host === 'zcode' && b.online);
+    const [major, minor] = String(bridge?.version ?? '0.0').split('.').map(Number);
+    if (!bridge || !(major > 0 || minor >= 3)) return null;
+    const [summary, activity] = await Promise.all([
+      readViaBridge(host, { session: sessionRef, view: 'summary' }),
+      readViaBridge(host, { session: sessionRef, view: 'activity', limit: 200 }),
+    ]);
+    if (!activity || !Number.isInteger(activity.background)) return null;
+    return { background: activity.background, status: summary?.summary?.status ?? summary?.status ?? null };
+  }
   let server = null;
   let pumpTimer = null;
   let actualPort = requestedPort;
@@ -813,6 +880,31 @@ export function createHub(options = {}) {
       return sendJson(res, 200, { ok: true, watches: store.listWatchedSessions() });
     }
 
+    // 管理页一次取齐：桥、订阅、最近事件（新→旧，含叫醒结论）。
+    if (pathname === '/api/overview') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-overview' });
+      let limit = 300;
+      const rawLimit = query.get('limit');
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 1000) {
+          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-overview' });
+        }
+        limit = Number(rawLimit);
+      }
+      const hosts = store.listBridges({ now: config.now() }).map((b) => ({
+        host: b.host, bridgeId: b.bridgeId, version: b.version, online: b.online, lastSeen: b.lastSeen,
+      }));
+      return sendJson(res, 200, {
+        ok: true,
+        now: config.now(),
+        port: actualPort,
+        webhookConfigured: webhook ? webhook.isConfigured() : false,
+        hosts,
+        watches: store.listWatchedSessions(),
+        events: store.recentEvents({ limit }),
+      });
+    }
+
     // 会话在 hub 眼里的阶段（由最近一次状态事件推出），供 msgbox brief 合成快照。
     if (pathname === '/api/session-state') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-session-state' });
@@ -871,6 +963,7 @@ export function createHub(options = {}) {
         pathname === '/api/unwatch' ||
         pathname === '/api/watches' ||
         pathname === '/api/session-state' ||
+        pathname === '/api/overview' ||
         pathname.startsWith('/api/task/');
       // /api/* 用客户端契约错误体 {ok:false,error:{code,message}}；
       // /bridge/* 维持票01 的 {ok:false,error:<code>}。
@@ -879,6 +972,8 @@ export function createHub(options = {}) {
       if (!isValidHostHeader(req.headers.host, actualPort)) {
         return routeFail(res, ERRORS.BAD_HOST, { action: 'route' });
       }
+      const uiEntry = UI_FILES[pathname === '/' ? '/ui' : pathname];
+      if (uiEntry && req.method === 'GET') return sendUiFile(res, uiEntry);
       const provided = bearerToken(req.headers.authorization);
       if (!tokenEquals(provided, token)) {
         return routeFail(res, ERRORS.UNAUTHORIZED, { action: 'route' });

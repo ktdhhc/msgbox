@@ -1,0 +1,346 @@
+// msgbox 控制台：只读页面。令牌从链接 #token=… 读入 sessionStorage 后立即从地址栏抹掉。
+'use strict';
+
+const TOKEN_KEY = 'msgbox.token';
+const $ = (id) => document.getElementById(id);
+
+function readToken() {
+  const m = /(?:^|[#&])token=([^&]+)/.exec(location.hash);
+  if (m) {
+    const t = decodeURIComponent(m[1]);
+    try { sessionStorage.setItem(TOKEN_KEY, t); } catch { /* 忽略 */ }
+    history.replaceState(null, '', location.pathname);
+    return t;
+  }
+  try { return sessionStorage.getItem(TOKEN_KEY); } catch { return null; }
+}
+const token = readToken();
+
+async function api(path, init = {}) {
+  const res = await fetch(path, {
+    ...init,
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(init.headers || {}) },
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || body.ok === false) {
+    const code = typeof body.error === 'object' ? body.error?.code : body.error;
+    throw new Error(code || `HTTP ${res.status}`);
+  }
+  return body;
+}
+
+// ---- 文案 -------------------------------------------------------------------
+
+const BRIDGE_NAMES = {
+  'zcode-bridge': ['ZCode 桥', '派活、读会话、报停下事件'],
+  'claude-bridge': ['Claude 值班会话', '替 hub 在 Claude 桌面端派活'],
+  'claude-events': ['Claude 事件', '所有 Claude 会话停下/等审批时上报'],
+};
+
+// 叫醒结论：[短标签, 颜色, 解释]
+const WAKE = {
+  'woke': ['叫醒了', 'green', '已把事件推给 Grok'],
+  'woke-retry': ['补发后叫醒', 'green', '第一次推送失败，后来补发成功'],
+  'stale-woke': ['兜底叫醒', 'amber', '暂停等后台超过 60 分钟一直没继续，兜底叫醒一次'],
+  'stale-resolved': ['复查：已做完', 'green', '暂停太久，hub 向桥实时复查，发现后台任务其实已经没了，补记了一条“停下”事件按做完处理'],
+  'paused': ['暂停，没叫醒', 'amber', '停下时还有后台任务在跑，等它们回来、真做完再叫醒'],
+  'no-interest': ['没订阅', '', '这个会话没订阅这类事件，按规则不叫醒'],
+  'absorbed': ['已去重', 'blue', '这一轮 agent 已主动 notify/ask 过 Grok，做完不再重复叫醒'],
+  'debounced': ['合并', 'blue', '60 秒内同会话同类事件已推过一次，合并'],
+  'queued': ['推送失败，排队重试', 'red', '推给 Grok 失败，正在退避重试'],
+  'gave-up': ['推送放弃', 'red', '重试用尽或超过 24 小时，没送到 Grok'],
+  'unconfigured': ['未配置 webhook', 'red', 'hub 没有 Grok 的 webhook 地址/密钥，只记录不推送'],
+  'no-session': ['无会话', '', '事件没带会话，无法匹配订阅'],
+  'type-not-wake': ['不叫醒类', '', '桥上下线这类事件从不叫醒'],
+  'internal': ['内部错误', 'red', 'hub 决策时出错，看 hub 日志'],
+};
+function wakeInfo(ev) {
+  if (ev.wake) {
+    if (WAKE[ev.wake]) return WAKE[ev.wake];
+    if (ev.wake.startsWith('stale-')) return ['兜底未叫醒', '', `暂停兜底检查：${(WAKE[ev.wake.slice(6)] || [ev.wake])[0]}`];
+    return [ev.wake, '', ''];
+  }
+  if (ev.type === 'bridge.online' || ev.type === 'bridge.offline') return WAKE['type-not-wake'];
+  return ['—', '', '这条事件发生在 hub 开始记录结论之前'];
+}
+
+function describe(ev) {
+  const d = ev.data || {};
+  switch (ev.type) {
+    case 'session.idle': {
+      const bg = Number.isInteger(d.background) ? d.background : null;
+      if (d.kind === 'recheck') return ['复查确认：已经停下（没有后台任务）', 'green'];
+      if (bg > 0) return [`停下了，还有 ${bg} 个后台任务在跑`, 'amber'];
+      return [bg === 0 ? '停下了（没有后台任务）' : '停下了', 'green'];
+    }
+    case 'session.needs_attention': {
+      if (d.kind === 'question') return ['在等你回答问题', 'red'];
+      if (d.kind === 'approval') return ['在等你审批', 'red'];
+      return ['需要你处理（审批或提问）', 'red'];
+    }
+    case 'agent.notify': return [`agent 主动汇报：${d.message ?? ''}`, 'blue'];
+    case 'agent.ask': return [`agent 提问：${d.message ?? ''}`, 'blue'];
+    case 'bridge.online': return ['桥上线', ''];
+    case 'bridge.offline': return ['桥离线', 'red'];
+    default: return [ev.type, ''];
+  }
+}
+
+function ago(ms, now) {
+  const s = Math.max(0, Math.round((now - ms) / 1000));
+  if (s < 60) return `${s} 秒前`;
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+  return `${Math.floor(s / 86400)} 天前`;
+}
+function clock(ms) {
+  const d = new Date(ms);
+  const today = new Date();
+  const hhmmss = d.toLocaleTimeString('zh-CN', { hour12: false });
+  return d.toDateString() === today.toDateString() ? hhmmss : `${d.getMonth() + 1}/${d.getDate()} ${hhmmss}`;
+}
+
+// ---- DOM 小工具（只用 textContent，不拼 HTML）-------------------------------
+
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v == null) continue;
+    if (k === 'class') node.className = v;
+    else if (k === 'title') node.title = v;
+    else if (k === 'onclick') node.addEventListener('click', v);
+    else node.setAttribute(k, v);
+  }
+  for (const c of children.flat()) {
+    if (c == null || c === false) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+const chip = (text, color, title) => el('span', { class: `chip ${color || ''}`, title }, text);
+
+// ---- 会话名（向两个桥要列表，1 分钟一次）--------------------------------------
+
+const titles = new Map(); // sessionRef -> { title, status }
+let titlesAt = 0;
+async function loadTitles(hosts) {
+  if (Date.now() - titlesAt < 60000) return;
+  titlesAt = Date.now();
+  // 只问在线的派活桥（离线桥的 list 会排队干等）。
+  const online = new Set(hosts.filter((b) => b.online && b.bridgeId !== 'claude-events').map((b) => b.host));
+  for (const host of online) {
+    try {
+      const r = await api('/api/call', { method: 'POST', body: JSON.stringify({ host, action: 'list', input: { limit: 200 }, waitMs: 8000 }) });
+      for (const s of r.result?.sessions || []) {
+        const ref = typeof s.session === 'string' ? s.session : s.session?.sessionId ? `${host}:${s.session.sessionId}` : null;
+        if (ref) titles.set(ref, { title: s.title, status: s.status });
+      }
+    } catch { /* 桥离线时只显示会话 id */ }
+  }
+}
+const HOST_LABEL = { zcode: 'ZCode', claude: 'Claude' };
+const hostOf = (ref) => (ref ? ref.split(':')[0] : null);
+function hostTag(host) {
+  if (!host) return null;
+  return el('span', { class: `host ${host}` }, HOST_LABEL[host] || host);
+}
+/** 事件的宿主：有会话按前缀；桥上下线等无会话事件按 data.host。 */
+const eventHost = (e) => hostOf(e.sessionRef) || e.data?.host || null;
+
+function sessionLabel(ref, fallbackHost) {
+  if (!ref) return el('div', {}, hostTag(fallbackHost), el('span', { class: 'ref' }, '（无会话）'));
+  const t = titles.get(ref);
+  return el('div', {},
+    el('div', { class: 'title' }, hostTag(hostOf(ref)), t?.title || ''),
+    el('div', { class: 'ref' }, ref));
+}
+function shortName(ref) {
+  const t = titles.get(ref);
+  return t?.title ? `${t.title}（${ref.split(':')[0]}）` : ref;
+}
+
+// ---- 渲染 -------------------------------------------------------------------
+
+let selected = '';
+let hostFilter = '';
+let last = null;
+let tab = 'sessions';
+const PAGE = { sessions: 15, events: 25 };
+const page = { sessions: 0, events: 0 };
+
+try { tab = sessionStorage.getItem('msgbox.tab') || tab; } catch { /* 忽略 */ }
+function showTab(name) {
+  tab = name;
+  try { sessionStorage.setItem('msgbox.tab', name); } catch { /* 忽略 */ }
+  try { hostFilter = sessionStorage.getItem('msgbox.host') || ''; } catch { /* 忽略 */ }
+for (const sel of document.querySelectorAll('.hostFilter')) {
+  sel.value = hostFilter;
+  sel.addEventListener('change', (e) => {
+    hostFilter = e.target.value;
+    try { sessionStorage.setItem('msgbox.host', hostFilter); } catch { /* 忽略 */ }
+    for (const other of document.querySelectorAll('.hostFilter')) other.value = hostFilter;
+    page.sessions = 0; page.events = 0; render();
+  });
+}
+for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.tab === name);
+  for (const p of document.querySelectorAll('[data-panel]')) p.hidden = p.dataset.panel !== name;
+}
+
+/** 取第 n 页并画翻页条；页码越界时夹回。 */
+function paginate(kind, list) {
+  const size = PAGE[kind];
+  const pages = Math.max(1, Math.ceil(list.length / size));
+  page[kind] = Math.min(page[kind], pages - 1);
+  const p = page[kind];
+  const bar = $(`${kind}Pager`);
+  bar.replaceChildren();
+  if (list.length > size) {
+    const go = (n) => { page[kind] = n; render(); };
+    bar.append(
+      el('button', { onclick: () => go(0), ...(p === 0 ? { disabled: '' } : {}) }, '« 最新'),
+      el('button', { onclick: () => go(p - 1), ...(p === 0 ? { disabled: '' } : {}) }, '‹ 上一页'),
+      el('span', {}, `第 ${p + 1} / ${pages} 页`),
+      el('button', { onclick: () => go(p + 1), ...(p >= pages - 1 ? { disabled: '' } : {}) }, '下一页 ›'));
+  }
+  return list.slice(p * size, (p + 1) * size);
+}
+
+function renderBridges(data) {
+  const box = $('bridges');
+  box.replaceChildren();
+  const off = data.hosts.filter((b) => !b.online).length;
+  $('countBridges').textContent = off ? `${off} 离线` : `${data.hosts.length}`;
+  if (!data.hosts.length) box.append(el('div', { class: 'empty' }, '还没有桥连上来'));
+  for (const b of data.hosts) {
+    const [name, role] = BRIDGE_NAMES[b.bridgeId] || [b.bridgeId, b.host];
+    box.append(el('div', { class: 'card' },
+      el('div', { class: 'name' }, el('span', { class: `dot ${b.online ? 'on' : 'off'}` }), hostTag(b.host), name, ' ',
+        chip(b.online ? '在线' : '离线', b.online ? 'green' : 'red')),
+      el('div', { class: 'sub' }, role),
+      el('div', { class: 'sub' }, `版本 ${b.version || '?'} · 最后心跳 ${ago(b.lastSeen, data.now)}`)));
+  }
+}
+
+function phaseOf(ref, events) {
+  const live = titles.get(ref)?.status;
+  const status = events.find((e) => e.sessionRef === ref && (e.type === 'session.idle' || e.type === 'session.needs_attention'));
+  if (live === 'running') return ['在跑', 'blue', '宿主报告会话正在运行'];
+  if (!status) return ['未知', '', '还没收到它的停下事件'];
+  if (status.type === 'session.needs_attention') return ['等你处理', 'red', '最近一次是等审批/提问'];
+  const bg = status.data?.background;
+  if (bg > 0) return [`暂停 · 后台 ${bg}`, 'amber', '主 agent 停下了，后台任务还没回来'];
+  return ['已停下', 'green', '最近一次停下时没有后台任务'];
+}
+
+function subText(w) {
+  if (!w) return chip('无订阅', '', '这个会话停下/等审批都不会叫醒 Grok（agent 主动 notify/ask 仍会）');
+  const kinds = w.on.map((k) => (k === 'done' ? '做完' : k === 'attention' ? '等审批/提问' : k)).join(' + ');
+  return el('span', {}, chip(kinds, 'blue'), ' ', el('span', { class: 'why' }, w.once ? '一次性' : '持续'));
+}
+
+function renderSessions(data) {
+  const watches = new Map(data.watches.map((w) => [w.sessionRef, w]));
+  const refs = [];
+  const seen = new Set();
+  for (const e of data.events) {
+    if (e.sessionRef && !seen.has(e.sessionRef)) { seen.add(e.sessionRef); refs.push(e.sessionRef); }
+  }
+  for (const w of data.watches) if (!seen.has(w.sessionRef)) { seen.add(w.sessionRef); refs.push(w.sessionRef); }
+  const lastAt = new Map();
+  for (const e of data.events) if (e.sessionRef) lastAt.set(e.sessionRef, Math.max(lastAt.get(e.sessionRef) ?? 0, e.at));
+  refs.sort((a, b) => (lastAt.get(b) ?? 0) - (lastAt.get(a) ?? 0));
+  const shown = hostFilter ? refs.filter((r) => hostOf(r) === hostFilter) : refs;
+
+  const body = $('sessions');
+  body.replaceChildren();
+  $('countSessions').textContent = `${shown.length}`;
+  if (!shown.length) body.append(el('tr', {}, el('td', { colspan: 5, class: 'empty' }, '没有符合条件的会话')));
+  for (const ref of paginate('sessions', shown)) {
+    const lastEv = data.events.find((e) => e.sessionRef === ref);
+    const lastWake = data.events.find((e) => e.sessionRef === ref && e.wake);
+    const [pl, pc, pt] = phaseOf(ref, data.events);
+    const wi = lastWake ? wakeInfo(lastWake) : null;
+    body.append(el('tr', {
+      class: `clickable ${selected === ref ? 'selected' : ''}`,
+      onclick: () => { selected = ref; page.events = 0; $('sessionFilter').value = ref; showTab('events'); render(); },
+    },
+    el('td', {}, sessionLabel(ref)),
+    el('td', {}, chip(pl, pc, pt)),
+    el('td', {}, subText(watches.get(ref))),
+    el('td', {}, wi ? el('div', {}, chip(wi[0], wi[1], wi[2]), el('div', { class: 'why' }, `#${lastWake.id} · ${ago(lastWake.at, data.now)}`)) : el('span', { class: 'why' }, '—')),
+    el('td', { class: 'time' }, lastEv ? `${clock(lastEv.at)}（${ago(lastEv.at, data.now)}）` : '—')));
+  }
+
+  const sel = $('sessionFilter');
+  const keep = sel.value;
+  sel.replaceChildren(el('option', { value: '' }, '全部'), ...shown.map((r) => el('option', { value: r }, shortName(r))));
+  sel.value = shown.includes(keep) ? keep : '';
+  if (sel.value !== selected) selected = sel.value;
+}
+
+function renderEvents(data) {
+  const hideBridge = $('hideBridge').checked;
+  const onlyWoke = $('onlyWoke').checked;
+  const list = data.events.filter((e) =>
+    (!selected || e.sessionRef === selected) &&
+    (!hostFilter || eventHost(e) === hostFilter) &&
+    (!hideBridge || !e.type.startsWith('bridge.')) &&
+    (!onlyWoke || /woke/.test(e.wake || '')));
+  $('eventCount').textContent = `符合 ${list.length} / 最近 ${data.events.length} 条`;
+  $('countEvents').textContent = `${data.events.length}`;
+  const body = $('events');
+  body.replaceChildren();
+  if (!list.length) body.append(el('tr', {}, el('td', { colspan: 5, class: 'empty' }, '没有符合条件的事件')));
+  for (const e of paginate('events', list)) {
+    const [what, wc] = describe(e);
+    const [wl, wcol, wt] = wakeInfo(e);
+    body.append(el('tr', {},
+      el('td', { class: 'time', title: new Date(e.at).toLocaleString('zh-CN') }, clock(e.at)),
+      el('td', { class: 'id' }, e.id),
+      el('td', {}, sessionLabel(e.sessionRef, eventHost(e))),
+      el('td', {}, el('div', { class: 'msg' }, chip(what.split('：')[0], wc), what.includes('：') ? ` ${what.slice(what.indexOf('：') + 1)}` : '')),
+      el('td', {}, chip(wl, wcol, wt), el('div', { class: 'why' }, wt))));
+  }
+}
+
+function renderLegend() {
+  const box = $('legend');
+  box.replaceChildren(...Object.values(WAKE).map(([l, c, t]) => el('div', {}, chip(l, c), ' ', el('span', { class: 'why' }, t))));
+}
+
+function render() {
+  if (!last) return;
+  renderBridges(last);
+  renderSessions(last);
+  renderEvents(last);
+}
+
+async function refresh() {
+  if (!token) { $('needToken').hidden = false; $('hubState').replaceChildren(el('span', { class: 'dot off' }), '缺少令牌'); return; }
+  try {
+    last = await api('/api/overview?limit=300');
+    $('error').hidden = true;
+    $('hubState').replaceChildren(el('span', { class: 'dot on' }), `hub 运行中 · 端口 ${last.port}`);
+    $('webhookState').replaceChildren(last.webhookConfigured ? 'Grok webhook 已配置' : chip('Grok webhook 未配置', 'red'));
+    $('refreshed').textContent = `刷新于 ${clock(last.now)}`;
+    render();
+    loadTitles(last.hosts).then(render, () => {});
+  } catch (err) {
+    const msg = err.message === 'unauthorized'
+      ? '令牌无效：hub 可能换了令牌，请用最新的链接重新打开。'
+      : `连不上 hub（${err.message}）。hub 可能没在运行。`;
+    $('error').textContent = msg;
+    $('error').hidden = false;
+    $('hubState').replaceChildren(el('span', { class: 'dot off' }), '未连接');
+  }
+}
+
+$('refresh').addEventListener('click', () => { titlesAt = 0; refresh(); });
+$('sessionFilter').addEventListener('change', (e) => { selected = e.target.value; page.events = 0; render(); });
+$('hideBridge').addEventListener('change', () => { page.events = 0; render(); });
+$('onlyWoke').addEventListener('change', () => { page.events = 0; render(); });
+for (const b of document.querySelectorAll('#tabs button')) b.addEventListener('click', () => showTab(b.dataset.tab));
+showTab(tab);
+renderLegend();
+refresh();
+setInterval(() => { if ($('auto').checked && !document.hidden) refresh(); }, 5000);

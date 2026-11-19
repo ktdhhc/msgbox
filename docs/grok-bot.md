@@ -96,7 +96,7 @@ msgbox send <session> ... --notify-on <done,attention>
 
 - 一律叫醒：`agent.ask`、`agent.notify`（宿主里的 agent 按用户要求主动调用）。
 - `session.idle` / `session.needs_attention`：**只在有订阅时**叫醒（分别要求订阅了 `done` / `attention`）。没订阅不叫醒，事件仍可 `msgbox events` 查到。
-- 暂停：会话停下但还有后台任务（子 agent、后台命令）在跑，不叫醒；暂停超过 60 分钟仍没继续，兜底叫醒一次（摘要 `session paused for background tasks and has not resumed`）。所以收到 `session.idle` 基本就是真停下了，再用 `msgbox brief` 看结论。
+- 暂停：会话停下但还有后台任务（子 agent、后台命令）在跑，不叫醒。暂停超过 10 分钟，hub 会向 ZCode 桥实时复查一次（之后每 10 分钟一次）；复查发现后台其实已经没了，就补记一条停下事件，按正常“做完”处理。暂停超过 60 分钟仍没继续，兜底叫醒一次（摘要 `session paused for background tasks and has not resumed`），同一次暂停只兜底一次，hub 重启也不重复。所以收到 `session.idle` 基本就是真停下了，再用 `msgbox brief` 看结论。
 - 去重：同一会话这一轮 agent 已经 notify/ask 过，这一轮的“做完”不再叫醒。
 - `needs_attention` 摘要：`session is waiting for approval`（等审批）、`session is asking the user a question`（在提问，Claude 会话才分得清）、`session needs attention`（ZCode，分不清）。
 - `bridge.online/offline` 不叫醒。

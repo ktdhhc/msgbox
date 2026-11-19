@@ -30,7 +30,7 @@ msgbox 在单台 Windows 机器上提供：
 msgbox serve [--port <n>]
 ```
 
-前台运行；就绪时向 stdout 输出一行 `{"ok":true,"command":"serve","port":…,"state":"listening"}`，此后运行日志只落文件、不进 stdout。`SIGINT`/`SIGTERM` 优雅关闭并输出 `state:"stopped"` 一行。
+前台运行；就绪时向 stdout 输出一行 `{"ok":true,"command":"serve","port":…,"state":"listening"}`；在交互终端里还会多打一行 `管理页面：http://127.0.0.1:<port>/ui#token=…`（输出被重定向到文件或管道时不打印，避免令牌落盘）。此后运行日志只落文件、不进 stdout。`SIGINT`/`SIGTERM` 优雅关闭并输出 `state:"stopped"` 一行。
 
 ## 3. 命令与默认值
 
@@ -61,6 +61,7 @@ msgbox watches                                     列出全部订阅
 msgbox events [--since <id>]                       事件历史（持久化递增 ID）
 msgbox ask "<问题>" [--session <session>]          宿主 agent 主动提问，等 Grok 决定
 msgbox notify "<内容>" [--session <session>]       宿主 agent 主动汇报/定时回调，不要求决定
+msgbox ui                                          用默认浏览器打开管理页（链接带令牌，不打印令牌）
 ```
 
 `ask`/`notify` 未给 `--session` 时，若环境变量 `ZCODE_SESSION_ID`（ZCode 给 agent 运行的命令设置）是 `sess_…`，自动补 `--session zcode:<id>`，供 hub 去重。
@@ -179,7 +180,7 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 
 没有订阅的会话，做完、等审批、提问都**不叫醒**，事件照常入库，Grok 可用 `msgbox events` 查。
 
-**暂停不算做完**：桥在 `session.idle` 里报停下时仍在跑的后台任务数（`data.background`：ZCode 数 readRows 里 backgrounded 且 running 的子 agent/命令，Claude 取 Stop 钩子的 `background_tasks`，不含定时唤醒）。`background>0` 表示主 agent 停下等后台回流：**不叫醒、不消耗 `--once`**（日志 `webhook.paused`）。暂停超过 60 分钟仍没有新的状态事件，hub 兜底叫醒一次，摘要为 `session paused for background tasks and has not resumed`。读不到后台数（旧桥）时按真停下处理。
+**暂停不算做完**：桥在 `session.idle` 里报停下时仍在跑的后台任务数（`data.background`：ZCode 数 readRows 里 backgrounded 且 running 的子 agent/命令，Claude 取 Stop 钩子的 `background_tasks`，不含定时唤醒）。`background>0` 表示主 agent 停下等后台回流：**不叫醒、不消耗 `--once`**（日志 `webhook.paused`）。暂停超过 10 分钟，hub 向 ZCode 桥实时复查后台数（每 10 分钟最多一次，含没订阅的会话，只看 3 天内）；复查为 0 且不在运行，就补记一条 `data.kind:"recheck"` 的停下事件，按正常“做完”规则处理（结论 `stale-resolved`），纠正旧插件误算或回流漏报。暂停超过 60 分钟仍没有新的状态事件，hub 兜底叫醒一次，摘要为 `session paused for background tasks and has not resumed`；兜底结论记在事件上，hub 重启不会重复兜底。读不到后台数（旧桥）时按真停下处理。
 
 **去重**：同一会话这一轮里 agent 已经 `notify`/`ask` 叫醒过 Grok，这一轮结束的“做完”就不再叫醒（日志记 `webhook.absorbed`；`--once` 订阅照样算用掉）。判断依据是事件表：该会话上一个真停下的 `session.idle`（暂停的不算）之后、本次之前有没有 `agent.ask/notify`（6 小时内）。去重要求两边会话引用一致：Claude 工具自动带本会话；ZCode 里由 `ZCODE_SESSION_ID` 自动补（见 §3）。不带会话的 notify/ask 无法去重。
 
@@ -242,6 +243,18 @@ node C:\1projects\message_box\msgbox\bin\msgbox.mjs serve
 ```
 
 输出 `{"ok":true,"command":"serve","port":47831,"state":"listening"}` 即启动成功。窗口要一直开着，关窗或 Ctrl+C 即停止。
+
+下一行 `管理页面：…` 就是管理页链接，Ctrl+单击即可在浏览器打开。后台运行时没有这行，改用 `msgbox ui` 打开。
+
+### 管理页（/ui）
+
+只读的网页，用来查看和判断问题：
+
+- **桥**：各插件在不在线、版本、最后心跳。
+- **会话**：每个会话现在是在跑、暂停等后台、已停下还是等你处理；订阅了什么；最近一次叫醒结论。点一行只看它的事件。
+- **事件时间线**：新的在上，每条写明 hub 的结论：叫醒了 Grok，或为什么没叫醒（暂停、没订阅、已去重、合并、推送失败……），页底有对照说明。
+
+页面本身不含数据、不需要令牌；数据经 `/api/overview` 带令牌读取。令牌从链接 `#token=` 读入当前标签页后立即从地址栏抹掉（`#` 后的内容不会发给服务器）。
 
 ### 方式二：后台运行（不占窗口）
 

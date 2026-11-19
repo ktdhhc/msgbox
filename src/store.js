@@ -95,6 +95,9 @@ function migrateSubscriptions(db) {
   if (!w.includes('once')) db.exec('ALTER TABLE watched_sessions ADD COLUMN once INTEGER NOT NULL DEFAULT 0');
   const t = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
   if (!t.includes('notifyOn')) db.exec('ALTER TABLE tasks ADD COLUMN notifyOn TEXT');
+  // 每条事件的叫醒结论（woke / paused / no-interest …），供管理页解释「为什么叫醒或没叫醒」。
+  const e = db.prepare('PRAGMA table_info(events)').all().map((c) => c.name);
+  if (!e.includes('wake')) db.exec('ALTER TABLE events ADD COLUMN wake TEXT');
 }
 
 function subscriptionOf(row) {
@@ -555,7 +558,28 @@ export class Store {
         sessionRef: row.sessionRef ?? null,
         at: row.at,
         data: parseJson(row.data, null),
+        wake: row.wake ?? null,
       }));
+  }
+
+  /** 最近 limit 条事件（新→旧），管理页用。 */
+  recentEvents({ limit = 200 } = {}) {
+    return this.db
+      .prepare('SELECT * FROM events ORDER BY id DESC LIMIT ?')
+      .all(limit)
+      .map((row) => ({
+        id: row.id,
+        type: row.type,
+        sessionRef: row.sessionRef ?? null,
+        at: row.at,
+        data: parseJson(row.data, null),
+        wake: row.wake ?? null,
+      }));
+  }
+
+  setEventWake(eventId, wake) {
+    if (!Number.isInteger(eventId)) return;
+    this.db.prepare('UPDATE events SET wake = ? WHERE id = ?').run(wake, eventId);
   }
 
   // ---- webhook_queue（票02：入队、补发、退避、到期放弃）-------------------
@@ -755,20 +779,29 @@ export class Store {
    * 订阅了 done、最近一次状态事件是「暂停等后台」（idle 且 background>0）、
    * 且已停在那里超过 olderThanMs 的会话。用于暂停兜底叫醒。
    */
-  listStalePaused({ now = Date.now(), olderThanMs }) {
+  /**
+   * 停下等后台已久、之后再没新状态事件的会话（每会话只看最近一次状态事件）。
+   * 兜底叫醒过（wake 以 stale- 开头）的不再列出，重启 hub 也不会重复叫醒。
+   * all=true 时连没订阅的也列出（只用于复查纠正状态，不叫醒），只看 maxAgeMs 内的。
+   */
+  listStalePaused({ now = Date.now(), olderThanMs, all = false, maxAgeMs = 3 * 24 * 60 * 60 * 1000 }) {
     return this.db
       .prepare(
-        `SELECT e.id AS id, e.sessionRef AS sessionRef, e.at AS at
-           FROM watched_sessions w
-           JOIN events e ON e.id = (SELECT MAX(id) FROM events
-                                     WHERE sessionRef = w.sessionRef
-                                       AND type IN ('session.idle', 'session.needs_attention'))
-          WHERE w.onDone = 1 AND e.type = 'session.idle'
+        `SELECT e.id AS id, e.sessionRef AS sessionRef, e.at AS at, w.sessionRef AS watched
+           FROM (SELECT sessionRef, MAX(id) AS id FROM events
+                  WHERE sessionRef IS NOT NULL AND type IN ('session.idle', 'session.needs_attention')
+                  GROUP BY sessionRef) last
+           JOIN events e ON e.id = last.id
+           LEFT JOIN watched_sessions w ON w.sessionRef = e.sessionRef AND w.onDone = 1
+          WHERE e.type = 'session.idle'
             AND COALESCE(json_extract(e.data, '$.background'), 0) > 0
-            AND e.at <= ?`,
+            AND COALESCE(e.wake, '') NOT LIKE ?
+            AND e.at <= ? AND e.at >= ?
+            AND (? = 1 OR w.sessionRef IS NOT NULL)`,
       )
-      .all(now - olderThanMs)
-      .map((r) => ({ eventId: r.id, sessionRef: r.sessionRef, at: r.at }));
+      // 兜底跳过所有 stale-*；复查只跳过已复查纠正过的（兜底叫醒过的仍可被复查纠正状态）。
+      .all(all ? 'stale-resolved' : 'stale-%', now - olderThanMs, all ? now - maxAgeMs : 0, all ? 1 : 0)
+      .map((r) => ({ eventId: r.id, sessionRef: r.sessionRef, at: r.at, subscribed: r.watched != null }));
   }
 
   unwatchSession({ sessionRef }) {

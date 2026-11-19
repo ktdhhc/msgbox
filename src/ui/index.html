@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>msgbox 控制台</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --line: #e3e6eb; --text: #1d2330; --muted: #6b7383;
+    --green: #1f8a4c; --green-bg: #e3f4ea; --amber: #a46200; --amber-bg: #fdf1dc;
+    --red: #b42318; --red-bg: #fde8e6; --blue: #2457c5; --blue-bg: #e5edfd; --gray-bg: #eef0f3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171c; --panel: #1c2027; --line: #2c323c; --text: #e6e9ee; --muted: #959dab;
+      --green: #5fd08f; --green-bg: #183626; --amber: #f0b35a; --amber-bg: #3a2c14;
+      --red: #ff8a80; --red-bg: #3d1d1b; --blue: #8fb1ff; --blue-bg: #1c2a4a; --gray-bg: #262b33;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px;
+    padding: 14px 20px 10px; background: var(--panel); }
+  header h1 { font-size: 17px; margin: 0; }
+  header .meta { color: var(--muted); font-size: 13px; display: flex; gap: 16px; flex-wrap: wrap; }
+  header .spacer { flex: 1; }
+  button, select, input { font: inherit; color: inherit; }
+  button { background: var(--gray-bg); border: 1px solid var(--line); border-radius: 6px;
+    padding: 4px 12px; cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  main { max-width: 1280px; margin: 0 auto; padding: 16px 20px 60px; display: grid; gap: 18px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  section h2 { font-size: 15px; margin: 0 0 4px; }
+  section .hint { color: var(--muted); font-size: 12.5px; margin: 0 0 10px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .card .name { font-weight: 600; }
+  .card .sub { color: var(--muted); font-size: 12.5px; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; font-size: 12.5px; white-space: nowrap; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover td { background: var(--gray-bg); }
+  tr.selected td { background: var(--blue-bg); }
+  td.time { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
+  td.id { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .title { font-weight: 500; }
+  .ref { color: var(--muted); font-size: 12px; word-break: break-all; }
+  .chip { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12.5px; white-space: nowrap;
+    background: var(--gray-bg); color: var(--muted); }
+  .chip.green { background: var(--green-bg); color: var(--green); }
+  .chip.amber { background: var(--amber-bg); color: var(--amber); }
+  .chip.red { background: var(--red-bg); color: var(--red); }
+  .chip.blue { background: var(--blue-bg); color: var(--blue); }
+  .host { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 0 6px; border-radius: 4px;
+    margin-right: 6px; border: 1px solid currentColor; vertical-align: 1px; }
+  .host.zcode { color: #7a4fd6; } .host.claude { color: #c2603a; }
+  @media (prefers-color-scheme: dark) { .host.zcode { color: #b79bff; } .host.claude { color: #f0a07e; } }
+  .why { color: var(--muted); font-size: 12.5px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
+  .dot.on { background: var(--green); } .dot.off { background: var(--red); }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-bottom: 8px; }
+  .toolbar label { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); }
+  .empty { color: var(--muted); padding: 10px 0; }
+  .banner { padding: 12px 14px; border-radius: 8px; background: var(--red-bg); color: var(--red); }
+  .legend { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 6px 18px; }
+  .legend div { font-size: 13px; }
+  .msg { max-width: 520px; white-space: pre-wrap; word-break: break-word; }
+  nav.tabs { display: flex; gap: 4px; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--line);
+    position: sticky; top: 0; z-index: 2; overflow-x: auto; }
+  nav.tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none;
+    padding: 9px 14px; color: var(--muted); white-space: nowrap; }
+  nav.tabs button.active { color: var(--text); border-bottom-color: var(--blue); font-weight: 600; }
+  nav.tabs .count { margin-left: 6px; font-size: 12px; color: var(--muted); }
+  .pager { display: flex; gap: 10px; align-items: center; justify-content: flex-end; margin-top: 10px; color: var(--muted); font-size: 13px; }
+  .pager button:disabled { opacity: .4; cursor: default; }
+  #tokenForm { display: grid; gap: 8px; max-width: 560px; }
+  #tokenForm input { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+</style>
+</head>
+<body>
+<header>
+  <h1>msgbox 控制台</h1>
+  <div class="meta">
+    <span id="hubState"><span class="dot"></span>连接中…</span>
+    <span id="webhookState"></span>
+    <span id="refreshed"></span>
+  </div>
+  <div class="spacer"></div>
+  <label class="meta"><input type="checkbox" id="auto" checked> 每 5 秒自动刷新</label>
+  <button id="refresh">刷新</button>
+</header>
+<nav class="tabs" id="tabs">
+  <button data-tab="sessions" class="active">会话<span class="count" id="countSessions"></span></button>
+  <button data-tab="events">事件<span class="count" id="countEvents"></span></button>
+  <button data-tab="bridges">桥<span class="count" id="countBridges"></span></button>
+  <button data-tab="legend">怎么读</button>
+</nav>
+<main>
+  <section id="needToken" hidden>
+    <h2>需要访问令牌</h2>
+    <p class="hint">请用 hub 启动时终端里打印的链接打开本页，或运行 <code>msgbox ui</code>。</p>
+  </section>
+  <div id="error" class="banner" hidden></div>
+
+  <section data-panel="bridges" hidden>
+    <h2>桥</h2>
+    <p class="hint">hub 和各宿主插件之间的连接。离线时派活会排队，叫醒事件也收不到。</p>
+    <div class="cards" id="bridges"></div>
+  </section>
+
+  <section data-panel="sessions">
+    <h2>会话</h2>
+    <p class="hint">有订阅或最近有事件的会话。“现在”一列是 hub 根据最近一次停下事件推断的；点一行跳到“事件”只看它的。</p>
+    <div class="toolbar">
+      <label>宿主 <select class="hostFilter"><option value="">全部</option><option value="zcode">ZCode</option><option value="claude">Claude</option></select></label>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>会话</th><th>现在</th><th>订阅（谁会叫醒 Grok）</th><th>最近一次结论</th><th>最近事件</th></tr></thead>
+      <tbody id="sessions"></tbody>
+    </table></div>
+    <div class="pager" id="sessionsPager"></div>
+  </section>
+
+  <section data-panel="events" hidden>
+    <h2>事件时间线</h2>
+    <p class="hint">新的在上。每一条都写了 hub 的结论：叫醒了 Grok，还是为什么没叫醒。</p>
+    <div class="toolbar">
+      <label>宿主 <select class="hostFilter"><option value="">全部</option><option value="zcode">ZCode</option><option value="claude">Claude</option></select></label>
+      <label>会话 <select id="sessionFilter"><option value="">全部</option></select></label>
+      <label><input type="checkbox" id="hideBridge" checked> 隐藏桥上下线</label>
+      <label><input type="checkbox" id="onlyWoke"> 只看叫醒了 Grok 的</label>
+      <span class="why" id="eventCount"></span>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>时间</th><th>#</th><th>会话</th><th>发生了什么</th><th>Grok</th></tr></thead>
+      <tbody id="events"></tbody>
+    </table></div>
+    <div class="pager" id="eventsPager"></div>
+  </section>
+
+  <section data-panel="legend" hidden>
+    <h2>怎么读</h2>
+    <div class="legend" id="legend"></div>
+  </section>
+</main>
+<script src="/ui/app.js"></script>
+</body>
+</html>

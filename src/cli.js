@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { createHub } from './hub.js';
 import {
   DEFAULTS,
@@ -39,7 +40,7 @@ const USAGE =
   'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
   'watch <session> [--on <done,attention>] [--once] | unwatch <session> | watches | events [--since <id>] | ' +
   'ask "<问题>" [--session <session>] | ' +
-  'notify "<内容>" [--session <session>]';
+  'notify "<内容>" [--session <session>] | ui';
 
 const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
@@ -49,7 +50,7 @@ const FLAG_WITH_VALUE = new Set([
 
 const COMMANDS = Object.freeze([
   'status', 'hosts', 'projects', 'models', 'list', 'read', 'brief', 'create', 'send', 'mode',
-  'wait', 'task', 'watch', 'unwatch', 'watches', 'events', 'ask', 'notify',
+  'wait', 'task', 'watch', 'unwatch', 'watches', 'events', 'ask', 'notify', 'ui',
 ]);
 
 /**
@@ -202,6 +203,25 @@ async function resolvePrompt(flags) {
   return { prompt };
 }
 
+function uiUrl(port) {
+  return `http://127.0.0.1:${port}/ui`;
+}
+
+/** msgbox ui：用默认浏览器打开管理页（链接带令牌，但不打印到输出）。 */
+function cmdUi(conn) {
+  const url = `${uiUrl(conn.port)}#token=${encodeURIComponent(conn.token)}`;
+  try {
+    const [cmd, args] = process.platform === 'win32'
+      ? ['rundll32.exe', ['url.dll,FileProtocolHandler', url]]
+      : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
+    spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  } catch {
+    return emitError(ERRORS.INTERNAL);
+  }
+  emit({ ok: true, command: 'ui', opened: true, url: uiUrl(conn.port) });
+  return 0;
+}
+
 // ---- serve（票01 就有；票02 打开 webhook 管线，运行日志只落文件）-----------
 
 async function serve(rest) {
@@ -212,8 +232,13 @@ async function serve(rest) {
   }
   const hub = createHub(options);
   try {
-    const { port } = await hub.start();
+    const { port, token } = await hub.start();
     emit({ ok: true, command: 'serve', port, state: 'listening' });
+    // 管理页链接只在交互终端里打印（含令牌）；被重定向到文件/管道时不打印，避免令牌落盘。
+    if (process.stdout.isTTY) {
+      process.stdout.write(`管理页面：${uiUrl(port)}#token=${encodeURIComponent(token)}
+`);
+    }
   } catch {
     // 启动失败（含 ACL 失败中止）：受控错误码，不含异常原文。
     return emitError(ERRORS.INTERNAL);
@@ -770,6 +795,8 @@ export async function run(args = []) {
       return cmdAsk(conn, flags, positional);
     case 'notify':
       return cmdNotify(conn, flags, positional);
+    case 'ui':
+      return cmdUi(conn);
     default:
       return emitError(CLIENT_ERRORS.UNKNOWN_COMMAND);
   }
