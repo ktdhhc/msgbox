@@ -15,7 +15,7 @@ import type { Register } from 'claude-code'
 //
 // Never logs prompts, transcripts or the hub token.
 
-const VERSION = '0.1.0'
+const VERSION = '0.2.0'
 const HOST = 'claude'
 const DUTY_BRIDGE = 'claude-bridge'
 const EVENT_BRIDGE = 'claude-events'
@@ -179,8 +179,46 @@ async function runRead($: any, input: any) {
   }
 }
 
+/**
+ * Switch the target's model before sending (send --model). The desktop asks the user before
+ * changing another session's model unless a permission rule allows it; plugin code cannot show
+ * that prompt, so a refusal comes back as `deny`. Returns null when the switch went through.
+ */
+async function switchModel($: any, id: string, model: string): Promise<null | { status: 'failed'; reason: string; detail: string }> {
+  const res = await $.tool.call({ tool: 'mcp__ccd_session_mgmt__set_session_model', session_id: id, model })
+  if (res?.deny !== undefined) return { status: 'failed', reason: 'model-denied', detail: String(res.deny).slice(0, 300) }
+  const text = toolText(res)
+  if (res?.isError === true || /not one of|unknown model|invalid model|must be one of/i.test(text)) {
+    return { status: 'failed', reason: 'model-invalid', detail: text.slice(0, 1200) }
+  }
+  return null
+}
+
+/**
+ * The desktop has no "list models" tool, but set_session_model answers an unknown id with the
+ * picker's list ("Unknown model "x". Available: "a", "b", …") and changes nothing. Ask about
+ * another session (it refuses this one) with an id that cannot exist, and parse the list.
+ */
+async function runModels($: any) {
+  const self = await myLocalId($)
+  const raw = JSON.parse(toolText(await $.tool.call({ tool: 'mcp__ccd_session_mgmt__list_sessions', limit: 20 })))
+  const other = (Array.isArray(raw) ? raw : []).find((s: any) => s.sessionId && s.sessionId !== self)
+  if (!other) throw new Error('no-session-to-ask')
+  const res = await $.tool.call({ tool: 'mcp__ccd_session_mgmt__set_session_model', session_id: other.sessionId, model: '__msgbox_list_models__' })
+  if (res?.deny !== undefined) throw new Error('models-denied')
+  const text = toolText(res)
+  const tail = text.split(/Available:/i)[1] ?? ''
+  const ids = [...tail.matchAll(/"([^"]+)"/g)].map(m => m[1])
+  if (ids.length === 0) throw new Error('models-unparsed')
+  return { models: ids.map(id => ({ id, providerId: 'anthropic', modelId: id, label: id, providerName: 'Claude' })) }
+}
+
 async function runSend($: any, input: any) {
   const id = stripHost(input.session)
+  if (typeof input.model === 'string' && input.model) {
+    const refused = await switchModel($, id, cleanText(input.model))
+    if (refused) return refused
+  }
   const res = await $.tool.call({ tool: 'mcp__ccd_session_mgmt__send_message', session_id: id, message: cleanText(input.prompt) })
   // status 'failed' (not 'rejected'): the hub retries every 'rejected' as a cold start, which a
   // refusal or a closed target is not.
@@ -198,6 +236,7 @@ async function runTask($: any, task: any): Promise<{ ok: boolean; result: unknow
     case 'list': return { ok: true, result: await runList($, input) }
     case 'projects': return { ok: true, result: await runProjects($, input) }
     case 'read': return { ok: true, result: await runRead($, input) }
+    case 'models': return { ok: true, result: await runModels($) }
     case 'send': { const r = await runSend($, input); return { ok: r.status === 'accepted', result: r } }
     case 'create':
       return {
@@ -219,7 +258,7 @@ async function pullOnce($: any) {
     if (!(await isDuty($))) return
     const now = await $.clock.now()
     if (!helloed.has(DUTY_BRIDGE) || now - lastHelloAt > HEARTBEAT_EVERY_MS) {
-      await hello($, DUTY_BRIDGE, ['sessions.read', 'sessions.send'])
+      await hello($, DUTY_BRIDGE, ['sessions.read', 'sessions.send', 'models'])
       // The duty session also keeps the shared event identity alive, so `msgbox status`
       // shows claude-events online while Claude Code is running with a duty session.
       await hello($, EVENT_BRIDGE, ['events'])

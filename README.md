@@ -89,6 +89,8 @@ msgbox create --host zcode --prompt "hi" --model vendor/glm-4.5-air
 msgbox send zcode:s1 --prompt "again" --model vendor/glm-4.5-air
 ```
 
+Claude 宿主（桥 0.2.0 起）同样支持 `models --host claude` 与 `send --model <id>`：id 是桌面端模型选择器里的名字（如 `claude-sonnet-5-5`），没有 `/`；`send --model` 先切目标会话的模型（从下一轮起生效）再发消息，切换被拒或 id 无效时不发，回执 `reason` 为 `model-denied` / `model-invalid`。Claude 不支持 `create`，也不支持 `mode`。
+
 **权限模式**（`create --mode` 与 `mode` 命令）：三档文案与宿主权限菜单一致——
 
 - `build`（默认）：按规则询问，变更前确认。

@@ -27,7 +27,9 @@ msgbox create --host zcode --prompt "..." --model <id>
 msgbox send zcode:s1 --prompt "..." --model <id>
 ```
 
-`--model <id>` 取自 `models` 返回的 `id` 字段，**原样填入**（形如 `<providerId>/<modelId>`，modelId 内可能含 `/`，不要拆）。桥调无参模型列表，`--query` 只是 CLI 侧过滤。
+`--model <id>` 取自 `models` 返回的 `id` 字段，**原样填入**（ZCode 形如 `<providerId>/<modelId>`，modelId 内可能含 `/`，不要拆）。桥调无参模型列表，`--query` 只是 CLI 侧过滤。
+
+Claude 会话也可以：`msgbox models --host claude` 列出桌面端可选模型（如 `claude-sonnet-5-5`），`msgbox send claude:<id> --prompt-file … --model <id>` 先换模型再发消息（从这一条起生效）。切换被拒回执 `model-denied`，id 无效回执 `model-invalid` 并附可用列表。Claude 不能 `create`、不能 `mode`。
 
 ## 建会话与权限模式（票04）
 
