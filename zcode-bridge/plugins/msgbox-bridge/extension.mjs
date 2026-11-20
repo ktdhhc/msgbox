@@ -23,6 +23,9 @@
 //  - 0.3.3：后台子 agent 只按 subagent 行计，发起它的 Agent/Task 工具行不再重复计
 //    （之前还会吃掉 bash 的回流抵消名额）；没有回流记录的后台命令启动超过 1 小时
 //    不再算在跑，避免会话永远卡在「暂停」。
+//  - 0.3.4：数后台任务时按 beforeRowId 往回翻页（最多 15 页×200 行），不再只看
+//    最近 200 行——长会话里早先启动、仍在跑的子 agent 会被挤出最近一页而漏算成 0。
+//    read --activity 回执多一个 rowsScanned。
 //  - 日志只含动作、受控错误码与耗时；绝不记录 prompt/会话正文/令牌/
 //    宿主自由文本 reason/异常原文。
 //
@@ -38,7 +41,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.3.3';
+const PLUGIN_VERSION = '0.3.4';
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
 const CAPABILITIES = ['sessions.read', 'sessions.write', 'sessions.fullAccess'];
@@ -76,7 +79,7 @@ const TIMINGS = Object.freeze({
   requestTimeoutMarginMs: 10_000, // pull 请求超时 = pullWaitMs + 此值
   waitMaxMs: 60_000, // waitSessions 单次上限（宿主硬上限 300s，桥限 60s）
   maxInFlight: 4, // 与宿主 per-plugin wait 并发上限一致
-  idleRowsTimeoutMs: 5_000, // 停下时读 readRows 数后台任务的上限
+  idleRowsTimeoutMs: 8_000, // 停下时往回翻 readRows 数后台任务的总上限
   stopGraceMs: 1_000, // deactivate 等待在途执行收尾的最长时间（waitSessions 跨 RPC 不可取消）
 });
 
@@ -190,6 +193,50 @@ export function rowShapes(rows, max = 40) {
 // 没有回流记录的后台命令，启动超过这么久就不再算在跑（有的结果被 agent
 // 自己读走或中途结束，不会开新一轮回流；宁可误报做完，也不要永远卡在暂停）。
 export const BG_BASH_MAX_AGE_MS = 60 * 60 * 1000;
+// 数后台任务要往回翻多少行：readRows 每页最多 200 行，长会话里早先启动、
+// 仍在跑的子 agent 会被后来的行挤出最近一页（0.3.3 只看一页，会漏算成 0）。
+export const ROWS_PAGE_SIZE = 200;
+export const ROWS_MAX_PAGES = 15;
+
+/**
+ * 按 beforeRowId 往回翻页读行，直到没有更早的行、翻满 maxPages 或超过 deadline。
+ * 返回 { rows, hasMore, pages }；第一页失败照常抛错，后续页失败就用已读到的。
+ */
+export async function readRowsDeep(readRows, sessionId, {
+  pageSize = ROWS_PAGE_SIZE, maxPages = ROWS_MAX_PAGES, deadline = Infinity,
+} = {}) {
+  const rows = [];
+  const seen = new Set();
+  let before;
+  let hasMore = false;
+  let pages = 0;
+  while (pages < maxPages) {
+    let res;
+    try {
+      res = await readRows({ sessionId, limit: pageSize, ...(before !== undefined ? { beforeRowId: before } : {}) });
+    } catch (err) {
+      if (pages === 0) throw err;
+      break;
+    }
+    pages += 1;
+    const page = Array.isArray(res?.rows) ? res.rows : [];
+    for (const r of page) {
+      const id = Number(r?.rowId);
+      if (Number.isFinite(id) && seen.has(id)) continue; // beforeRowId 若含边界行，去重
+      if (Number.isFinite(id)) seen.add(id);
+      rows.push(r);
+    }
+    hasMore = res?.hasMore === true;
+    const ids = page.map((r) => Number(r?.rowId)).filter(Number.isFinite);
+    if (!hasMore || ids.length === 0) break;
+    const min = Math.min(...ids);
+    if (before !== undefined && min >= before) break; // 宿主不支持翻页：防死循环
+    before = min;
+    if (Date.now() >= deadline) break;
+  }
+  return { rows, hasMore, pages };
+}
+
 // 后台子 agent 由 subagent 行表示（带 workId 与状态）；发起它的工具行不重复计。
 const AGENT_LAUNCH_TOOLS = new Set(['Agent', 'Task']);
 
@@ -551,14 +598,16 @@ export function createBridge(ctx, options = {}) {
       view: input.view,
     };
     if (out.view === 'activity') {
-      const limit = optLimit(input.limit) ?? 200;
-      const res = await callSession('readRows', { sessionId: out.sessionId, limit });
+      const res = await readRowsDeep((q) => callSession('readRows', q), out.sessionId, {
+        deadline: Date.now() + 10_000,
+      });
       return {
         view: 'activity',
         session: toHostSessionRef(out.sessionId),
-        ...summarizeRows(res?.rows),
-        hasMore: res?.hasMore === true,
-        ...(input.debug === true ? { rowShapes: rowShapes(res?.rows) } : {}),
+        ...summarizeRows(res.rows),
+        hasMore: res.hasMore,
+        rowsScanned: res.rows.length,
+        ...(input.debug === true ? { rowShapes: rowShapes(res.rows) } : {}),
       };
     }
     if (out.view !== 'summary' && out.view !== 'messages') {
@@ -802,7 +851,9 @@ export function createBridge(ctx, options = {}) {
     let timer;
     try {
       const res = await Promise.race([
-        ctx.sessions.readRows({ sessionId, limit: 200 }),
+        readRowsDeep((q) => ctx.sessions.readRows(q), sessionId, {
+          deadline: Date.now() + timings.idleRowsTimeoutMs - 1_000,
+        }),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timings.idleRowsTimeoutMs); }),
       ]);
       return { kind: 'stop', background: summarizeRows(res?.rows).background };

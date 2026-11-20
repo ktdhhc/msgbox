@@ -88,12 +88,12 @@ function rowOf(sessionId, status, extra = {}) {
 
 // ---- 03.1 清单 ----------------------------------------------------------------
 
-test('03.1+票04 清单与本地市场：0.3.3、fullAccess、rows:4，三处版本一致', () => {
+test('03.1+票04 清单与本地市场：0.3.4、fullAccess、rows:4，三处版本一致', () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8'),
   );
   assert.equal(manifest.name, 'msgbox-bridge');
-  assert.equal(manifest.version, '0.3.3');
+  assert.equal(manifest.version, '0.3.4');
   assert.equal(manifest.extension.main, 'extension.mjs');
   assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
   // 依据：上游 EXTENSION_PROTOCOL_VERSIONS = { sessions:1, rows:4 }；isProtocolCompatible
@@ -110,12 +110,12 @@ test('03.1+票04 清单与本地市场：0.3.3、fullAccess、rows:4，三处版
   assert.equal(market.name, 'msgbox-local');
   const entry = market.plugins.find((p) => p.name === 'msgbox-bridge');
   assert.ok(entry, 'marketplace lists msgbox-bridge');
-  assert.equal(entry.version, '0.3.3');
+  assert.equal(entry.version, '0.3.4');
   assert.equal(entry.source, './plugins/msgbox-bridge');
 
   // 桥内报告版本与清单一致。
   const extSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'extension.mjs'), 'utf8');
-  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.3['"]/);
+  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.4['"]/);
 });
 
 // ---- 03.2 连接生命周期 ----------------------------------------------------------
@@ -127,7 +127,7 @@ test('03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→r
     const bridgeRow = env.hub.hub.getBridge('zcode-bridge');
     assert.equal(bridgeRow.online, true);
     assert.equal(bridgeRow.host, 'zcode');
-    assert.equal(bridgeRow.version, '0.3.3');
+    assert.equal(bridgeRow.version, '0.3.4');
     // hosts 报告 = 清单声明的能力（非已授权状态）；fullAccess 声明后仍需重新授权。
     assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
 
@@ -1264,4 +1264,34 @@ test('0.3.3 D4b 实况：后台 Agent 工具行不重复计、不吃掉 bash 回
   const lone = [{ rowId: 1, kind: 'toolCall', toolName: 'Bash', status: 'success', input: { run_in_background: true }, createdAt: now - 5000 }];
   assert.equal(summarizeRows(lone, { now }).background, 1);
   assert.equal(summarizeRows(lone, { now: now + BG_BASH_MAX_AGE_MS }).background, 0);
+});
+
+test('0.3.4 拖动对齐实况：早先启动的子 agent 被挤出最近一页，往回翻页仍能数到', async () => {
+  const { summarizeRows, readRowsDeep } = await import('../plugins/msgbox-bridge/extension.mjs');
+  // 共 650 行：rowId 10 是仍在跑的后台子 agent，之后全是主 agent 的巡检行。
+  const all = [{ rowId: 10, kind: 'subagent', status: 'running', backgrounded: true, workId: 'agent_old', subagentType: 'deepseek-agent' }];
+  for (let i = 11; i < 660; i++) all.push({ rowId: i, kind: 'toolCall', toolName: 'Bash', status: 'success' });
+  const calls = [];
+  const readRows = async ({ limit, beforeRowId }) => {
+    calls.push(beforeRowId);
+    const older = all.filter((r) => beforeRowId === undefined || r.rowId < beforeRowId);
+    const page = older.slice(-limit);
+    return { rows: page, hasMore: older.length > page.length };
+  };
+  // 只看最近一页（0.3.3 的做法）会漏算。
+  assert.equal(summarizeRows((await readRows({ limit: 200 })).rows).background, 0);
+  calls.length = 0;
+  const deep = await readRowsDeep(readRows, 's1');
+  assert.equal(deep.rows.length, all.length);
+  assert.equal(deep.hasMore, false);
+  assert.equal(summarizeRows(deep.rows).background, 1);
+  assert.deepEqual(calls, [undefined, 460, 260, 60]);
+
+  // 翻页上限：只翻 2 页就停，hasMore 保留 true。
+  const capped = await readRowsDeep(readRows, 's1', { maxPages: 2 });
+  assert.equal(capped.pages, 2);
+  assert.equal(capped.hasMore, true);
+  // 宿主不支持 beforeRowId（每次都回同一页）：不死循环，行不重复。
+  const same = await readRowsDeep(async () => ({ rows: all.slice(-200), hasMore: true }), 's1');
+  assert.equal(same.rows.length, 200);
 });
