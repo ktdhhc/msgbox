@@ -21,14 +21,32 @@ msgbox 把本机的几个 AI 宿主连在一起，各方固定这样称呼：
 node C:\1projects\message_box\msgbox\bin\msgbox.mjs whoami
 ```
 
-经 msgbox 派来的消息末尾会附一段 `[msgbox] …` 的说明，写了是谁发来的、怎么回报，照做即可。
+## 消息末尾的 `<msgbox_reminder>`
+
+经 msgbox 送进本会话的消息，末尾都有一段两行的说明，写成伪命令的样子。它不是要你原样执行的命令，也不是正文的一部分，是 hub 告诉你“这条消息从哪来、回报往哪去”：
+
+```
+<msgbox_reminder>
+msgbox recv [--kind report|question] --from <发送方> [--session <发送方会话> --direct] --as <你的身份>
+msgbox reply notify|ask --to <回报送到哪>        或        msgbox reply send <发送方会话>
+</msgbox_reminder>
+```
+
+- `recv`：这条消息的来历。
+  - `--from`：谁发的（调度员 / 产品经理 / 施工方）。
+  - `--session … --direct`：对方从它自己的会话直接发来，没有经过调度员。
+  - `--kind report`：这是对方给你的回报；`--kind question`：这是对方问你的问题。没有 `--kind` 就是普通的消息或派活。
+  - `--as`：你在 msgbox 里的身份。
+- `reply`：要回应时怎么做（真正的命令都要写完整路径，见下面“命令”）。
+  - `notify|ask --to <X>`：正文要求做完回报时，用 `notify`（汇报）或 `ask`（提问），会自动送到 X，不用自己加 `--to`。X 是调度员，或者是直接发来的那个会话。
+  - `send <会话>`：对方的回报或提问。要回话（比如回答它的问题），用 `send` 发到这个会话；只是知会你的回报，不用回。
 
 ## 回报送到谁
 
 notify / ask 送给**最近给本会话发消息的那一方**，由 hub 自动判断：
 
 - 调度员派来的活（或没人经 msgbox 派过）→ 送调度员。
-- 产品经理（Claude）从它的会话**直接**发来的 → 送回产品经理的那个会话，**不经调度员**。说明里会写“经 msgbox 直接发来，没有经过调度员”。
+- 产品经理（Claude）从它的会话**直接**发来的（`<msgbox_reminder>` 里有 `--direct`）→ 送回产品经理的那个会话，**不经调度员**。
 - 这时还要另外告诉调度员，加 `--to 调度员`：
 
 ```

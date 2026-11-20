@@ -7,9 +7,6 @@
 //
 // 新宿主接入：在 /bridge/hello 里带 role（必须是表内角色），或按 host 默认映射。
 
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
 /** 默认角色表。name 是正式称呼；aliases 只用于容错识别，说明里一律用 name。 */
 export const DEFAULT_ROLES = Object.freeze([
   Object.freeze({
@@ -40,8 +37,6 @@ export const DEFAULT_ROLES = Object.freeze([
 
 export const ROLE_IDS = Object.freeze(DEFAULT_ROLES.map((r) => r.role));
 
-const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'msgbox.mjs');
-
 /** 某宿主默认的角色（表里没有返回 null）。 */
 export function roleForHost(host, roles = DEFAULT_ROLES) {
   return roles.find((r) => r.hosts.includes(host)) ?? null;
@@ -60,85 +55,63 @@ export function resolveRole(text, roles = DEFAULT_ROLES) {
   return roles.find((r) => [r.role, r.name, ...r.aliases].some((n) => norm(n) === t)) ?? null;
 }
 
-/** 收件宿主里怎么回报：ZCode 用命令完整路径，Claude 用插件工具。target 是回报送到谁。 */
-function callbackLines(host, target) {
-  if (host === 'claude') {
-    return [
-      `汇报用 msgbox_notify 工具，要对方决定用 msgbox_ask 工具，都会送到${target}。`,
-    ];
-  }
-  return [
-    `汇报：node ${BIN} notify "<一句话结果>"`,
-    `要对方决定：node ${BIN} ask "<问题>"`,
-    `两者都会送到${target}。查各方称呼：node ${BIN} whoami`,
-  ];
-}
-
 /**
- * 各方直接沟通时附的说明：发送方是产品经理/施工方且带了自己的会话。
- * 回报（notify/ask）由 hub 送回发送方会话，不经调度员；也可以直接 send 回话。
- */
-function peerLines({ host, from, fromSession, peerKind, dName, roles }) {
-  const head = peerKind === 'ask'
-    ? `[msgbox] 这是${from.name}（${fromSession}）经 msgbox 直接问你的问题，没有经过${dName}。`
-    : peerKind === 'notify'
-      ? `[msgbox] 这是${from.name}（${fromSession}）经 msgbox 直接给你的回报，没有经过${dName}。`
-      : `[msgbox] 这条消息由${from.name}（${fromSession}）经 msgbox 直接发来，没有经过${dName}。`;
-  const to = roleForHost(host, roles);
-  return [
-    '',
-    '---',
-    `${head}${to ? `你在 msgbox 里的身份是${to.name}。` : ''}`,
-    `回话：node ${BIN} send ${fromSession} --prompt "<内容>"`,
-    ...(peerKind === null
-      ? [`正文要求“完成后通知/回报${from.name}”时：`, ...callbackLines(host, `${from.name}的这个会话`)]
-      : []),
-  ];
-}
-
-/**
- * 附在转发正文末尾的身份说明。fromRole 为发送方角色 id；未知发送方按调度员。
- * 只陈述事实与回报方式，不判断对方要不要回报（那由正文决定）。
+ * 附在转发正文末尾的身份说明：两行伪命令，包在 <msgbox_reminder> 里，含义写在两边插件的 skill 里。
+ *
+ *   msgbox recv [--kind report|question] --from <发送方> [--session <发送方会话> --direct] --as <收件方>
+ *   msgbox reply <notify|ask --to <回报送到哪>> | <send <发送方会话>>
+ *
+ * 调度员发的（或没带发送方会话）：回报 notify/ask 送调度员。产品经理/施工方直接发来的：
+ * notify/ask 由 hub 送回发送方会话。hub 代送的回报/提问（--kind）：要回话就 send 回去。
+ * fromRole 为发送方角色 id；未知发送方按调度员。只陈述事实，不判断对方要不要回报。
  */
 export function identityFooter({ host, fromRole, fromSession = null, peerKind = null }, roles = DEFAULT_ROLES) {
   const dispatcher = roleById('dispatcher', roles);
   const from = roleById(fromRole, roles) ?? dispatcher;
   const to = roleForHost(host, roles);
-  const dName = dispatcher?.name ?? '调度员';
-  if (fromSession && from && from.role !== 'dispatcher') {
-    return peerLines({ host, from, fromSession, peerKind, dName, roles }).join('\n');
-  }
-  const aliasNote = dispatcher?.aliases?.length ? `（别名：${dispatcher.aliases.slice(0, 3).join('、')}）` : '';
-  const lines = [
-    '',
-    '---',
-    `[msgbox] 这条消息由${from?.name ?? dName}经 msgbox 转发${to ? `，你在 msgbox 里的身份是${to.name}` : ''}。`,
-    `正文要求“完成后通知/回报${dName}${aliasNote}”时：`,
-    ...callbackLines(host, dName),
-  ];
-  return lines.join('\n');
+  const fromName = from?.name ?? '调度员';
+  const peer = Boolean(fromSession && from && from.role !== 'dispatcher');
+  const kind = peer && peerKind === 'notify' ? ' --kind report' : peer && peerKind === 'ask' ? ' --kind question' : '';
+  const recv = `msgbox recv${kind} --from ${fromName}${peer ? ` --session ${fromSession} --direct` : ''}${to ? ` --as ${to.name}` : ''}`;
+  const reply = !peer
+    ? `msgbox reply notify|ask --to ${dispatcher?.name ?? '调度员'}` // 没带发送方会话：回报总是送调度员
+    : peerKind
+      ? `msgbox reply send ${fromSession}`
+      : `msgbox reply notify|ask --to ${fromSession}`;
+  return ['', REMINDER_OPEN, recv, reply, REMINDER_CLOSE].join(NL);
 }
+
+const NL = String.fromCharCode(10);
+const REMINDER_OPEN = '<msgbox_reminder>';
+const REMINDER_CLOSE = '</msgbox_reminder>';
+// 旧格式（2026-11-20 之前的转发记录）：正文后接空行、"---"、"[msgbox] 这条消息由…经 msgbox 转发…"
+const OLD_MARK = `${NL}${NL}---${NL}[msgbox] `;
+const NEW_RE = /msgbox recv\b.*?--from (\S+)/;
+const OLD_RE = /\[msgbox\] (?:这条消息由|这是)(.+?)(?:（[^）]*）)?经 msgbox /;
 
 /**
  * 拆出正文与身份说明：返回 { body, fromRole }。fromRole 从说明里的发送方名推回角色 id，
- * 供旧记录（任务表还没有 fromRole 列时）补发送方；没有说明返回 null。
+ * 供旧记录（任务表还没有 fromRole 列时）补发送方；没有说明返回 null。新旧两种格式都认。
  */
 export function splitIdentityFooter(prompt, roles = DEFAULT_ROLES) {
   if (typeof prompt !== 'string') return { body: '', fromRole: null };
-  const i = prompt.indexOf(FOOTER_MARK);
+  const ni = prompt.lastIndexOf(`${NL}${NL}${REMINDER_OPEN}`);
+  if (ni >= 0) {
+    const m = NEW_RE.exec(prompt.slice(ni));
+    return { body: prompt.slice(0, ni), fromRole: m ? resolveRole(m[1], roles)?.role ?? null : null };
+  }
+  const i = prompt.indexOf(OLD_MARK);
   if (i < 0) return { body: prompt, fromRole: null };
-  const m = /\[msgbox\] (?:这条消息由|这是)(.+?)(?:（[^）]*）)?经 msgbox /.exec(prompt.slice(i));
+  const m = OLD_RE.exec(prompt.slice(i));
   return { body: prompt.slice(0, i), fromRole: m ? resolveRole(m[1], roles)?.role ?? null : null };
 }
 
-const FOOTER_MARK = '\n\n---\n[msgbox] ';
-
 /** 已附过说明的正文不再重复附（重试、转发链）。 */
 export function hasIdentityFooter(prompt) {
-  return typeof prompt === 'string' && prompt.includes(FOOTER_MARK.slice(1));
+  return typeof prompt === 'string' && (prompt.includes(REMINDER_OPEN) || prompt.includes(OLD_MARK.slice(1)));
 }
 
 export function withIdentityFooter(prompt, opts, roles = DEFAULT_ROLES) {
   if (typeof prompt !== 'string' || hasIdentityFooter(prompt)) return prompt;
-  return `${prompt}\n${identityFooter(opts, roles)}`;
+  return `${prompt}${NL}${identityFooter(opts, roles)}`;
 }

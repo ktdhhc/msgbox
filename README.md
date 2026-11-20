@@ -185,12 +185,21 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 
 - `msgbox whoami`（`GET /api/whoami`）：调用方的角色（按 `ZCODE_SESSION_ID` / `CLAUDECODE` 推断宿主）＋整张角色表与各宿主在线情况。
 - 桥在 `/bridge/hello` 带 `role`（必须是表内角色 id：`dispatcher`/`pm`/`builder`），没带或不认识的按 host 默认映射；`/api/hosts`、`/api/overview` 里每个桥都带 `role`。zcode-bridge 0.3.6、msgbox-claude-bridge 0.3.1 起声明角色。
-- **转发身份说明**：`create`/`send` 的正文末尾由 hub 附一段 `[msgbox] 这条消息由<发送方>经 msgbox 转发，你在 msgbox 里的身份是<收件方>`，并给出回报方式（ZCode：`notify`/`ask`/`whoami` 的完整命令；Claude：`msgbox_notify`/`msgbox_ask` 工具）。已附过的不重复附；`--no-identity`（`identity:false`）单条关闭；hub 选项 `identityFooter:false` 全局关闭。
+- **转发身份说明**：hub 转发进会话的每条正文（`create`/`send`，以及代送的回报/提问）末尾附两行伪命令，包在 `<msgbox_reminder>` 里：
+
+  ```
+  <msgbox_reminder>
+  msgbox recv [--kind report|question] --from <发送方> [--session <发送方会话> --direct] --as <收件方>
+  msgbox reply notify|ask --to <回报送到哪>   或   msgbox reply send <发送方会话>
+  </msgbox_reminder>
+  ```
+
+  含义写在两边插件的 skill 里（Claude：`skills/msgbox`；ZCode：`skills/msgbox-callback`），这里不再写回报命令，约 100–150 字。2026-11-20 前的转发记录是旧的多行 `[msgbox] 这条消息由…` 格式，读取时两种都认。已附过的不重复附；`--no-identity`（`identity:false`）单条关闭；hub 选项 `identityFooter:false` 全局关闭。
 - 发送方：`--from <称呼>`（正式名/别名/id 都认，不认识报 `invalid-input`）；不写时按调用环境推断，推断不出按调度员。
 
 ### 各方直接沟通（不经调度员）
 
-- 产品经理/施工方从自己会话里 `send`/`create`（Claude 里也可以用插件工具 `msgbox_send`）时，CLI 带上发送方会话（`fromSession`），hub 只在该会话所在宿主的角色就是发送方角色时才认。身份说明改成“<发送方>（<会话>）经 msgbox 直接发来，没有经过调度员”，并给出回话命令 `msgbox send <发送方会话> --prompt …`。
+- 产品经理/施工方从自己会话里 `send`/`create`（Claude 里也可以用插件工具 `msgbox_send`）时，CLI 带上发送方会话（`fromSession`），hub 只在该会话所在宿主的角色就是发送方角色时才认。身份说明里 `recv` 带 `--session <发送方会话> --direct`，`reply` 是 `notify|ask --to <发送方会话>`；hub 代送的回报/提问带 `--kind report|question`，`reply` 是 `send <发送方会话>`。
 - **回报送给谁**：会话调 `notify`/`ask` 时，hub 看送进这个会话的最近一条已送达转发（24 小时内）。它带发送方会话，就把回报/提问作为一条转发送进那个会话（任务表 `peerKind` = notify/ask），**不叫醒调度员、不抄送**，事件叫醒结论记 `peer`；否则照旧叫醒调度员。`--to 调度员`（`to:"dispatcher"`）强制送调度员。回执多带 `to`（对方角色）、`routedTo`（对方会话）、`taskId`。
 - 送回去的回报不算“本轮已叫醒调度员”，不会吞掉调度员订阅的“做完”。
 - **调度员查记录**：`msgbox talks`（`GET /api/talks?session=&limit=`，默认 50、上限 500）按时间旧→新列出这些沟通：`kind`（message / new-session / report / question）、`from`/`to`（角色、称呼、会话）、送达情况、正文（去掉身份说明）。`--session` 只看发送方或收件方是它的。控制台时间线里也能看到这些转发。

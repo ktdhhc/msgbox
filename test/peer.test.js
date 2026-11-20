@@ -13,16 +13,19 @@ function api(ctx, route, opts = {}) {
 
 test('身份说明：直接发来的消息写明发送方会话与回话命令；拆得回正文和发送方', () => {
   const f = identityFooter({ host: 'zcode', fromRole: 'pm', fromSession: 'claude:local_a' });
-  assert.match(f, /产品经理（claude:local_a）经 msgbox 直接发来，没有经过调度员/);
-  assert.match(f, /send claude:local_a --prompt/);
-  assert.match(f, /都会送到产品经理的这个会话/);
+  assert.match(f, /msgbox recv --from 产品经理 --session claude:local_a --direct --as 施工方/);
+  assert.match(f, /msgbox reply notify\|ask --to claude:local_a/);
+  assert.equal(f.split('\n').length, 5); // 空行 + 开标签 + 两行 + 闭标签
   const split = splitIdentityFooter(`正文\n${f}`);
   assert.equal(split.body, '正文');
   assert.equal(split.fromRole, 'pm');
   // 调度员发的、或没带会话的，仍是原来的说明。
-  assert.match(identityFooter({ host: 'zcode', fromRole: 'pm' }), /这条消息由产品经理经 msgbox 转发/);
+  assert.match(identityFooter({ host: 'zcode', fromRole: 'pm' }), /msgbox recv --from 产品经理 --as 施工方\nmsgbox reply notify\|ask --to 调度员/);
   const r = identityFooter({ host: 'claude', fromRole: 'builder', fromSession: 'zcode:s1', peerKind: 'notify' });
-  assert.match(r, /施工方（zcode:s1）经 msgbox 直接给你的回报/);
+  assert.match(r, /msgbox recv --kind report --from 施工方 --session zcode:s1 --direct --as 产品经理\nmsgbox reply send zcode:s1/);
+  // 旧格式记录照样拆得开。
+  const old = splitIdentityFooter('旧正文\n\n---\n[msgbox] 这条消息由施工方经 msgbox 转发，你在 msgbox 里的身份是产品经理。\n汇报…');
+  assert.deepEqual(old, { body: '旧正文', fromRole: 'builder' });
   assert.equal(splitIdentityFooter(`好了\n${r}`).fromRole, 'builder');
 });
 

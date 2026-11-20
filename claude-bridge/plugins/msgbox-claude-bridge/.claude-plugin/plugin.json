@@ -1,5 +1,5 @@
 {
   "name": "msgbox-claude-bridge",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Connects Claude Code desktop sessions to the local msgbox hub: reports turn ends, lets agents message 施工方 (ZCode) or other sessions directly and notify/ask 调度员 (the Grok bot) or whoever messaged them, with a msgbox skill on how; the duty session runs hub tasks with the desktop session tools."
 }

@@ -15,7 +15,7 @@ import { createBridge } from '../zcode-bridge/plugins/msgbox-bridge/extension.mj
 import { createFakeCtx } from '../zcode-bridge/test/helpers/fake-ctx.mjs';
 
 // hub 在 send/create 正文末尾附身份说明（roles.js）；断言调用方正文原样在前。
-const bodyOf = (p) => String(p).split('\n\n---\n[msgbox] ')[0];
+const bodyOf = (p) => String(p).split('\n\n<msgbox_reminder>')[0];
 
 const BIN = fileURLToPath(new URL('../bin/msgbox.mjs', import.meta.url));
 
@@ -935,7 +935,7 @@ test('02.3 --prompt 提交中文、空格、引号，假桥收到预期正文', 
     const delivered = env.bridge.received[env.bridge.received.length - 1];
     assert.equal(delivered.action, 'send');
     assert.equal(bodyOf(delivered.input.prompt), text);
-    assert.match(delivered.input.prompt, /\[msgbox\] 这条消息由/);
+    assert.match(delivered.input.prompt, /<msgbox_reminder>/);
     assert.equal(delivered.input.session, 'zcode:s1');
   } finally {
     await env.stop();
@@ -955,7 +955,7 @@ test('02.3 --prompt-file 按 UTF-8 读取（含中文、换行、引号）', asy
     assert.equal(r.code, 0);
     const delivered = env.bridge.received[env.bridge.received.length - 1];
     assert.equal(bodyOf(delivered.input.prompt), content);
-    assert.match(delivered.input.prompt, /\[msgbox\] 这条消息由/);
+    assert.match(delivered.input.prompt, /<msgbox_reminder>/);
   } finally {
     await env.stop();
   }
@@ -971,7 +971,7 @@ test('02.3 --prompt - 从 stdin 读取完整正文', async () => {
     assert.equal(r.code, 0);
     const delivered = env.bridge.received[env.bridge.received.length - 1];
     assert.equal(bodyOf(delivered.input.prompt), content);
-    assert.match(delivered.input.prompt, /\[msgbox\] 这条消息由/);
+    assert.match(delivered.input.prompt, /<msgbox_reminder>/);
   } finally {
     await env.stop();
   }

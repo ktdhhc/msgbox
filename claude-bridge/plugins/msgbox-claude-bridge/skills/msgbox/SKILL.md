@@ -17,6 +17,28 @@ msgbox 把本机的几个 AI 宿主连在一起。你在 msgbox 里的身份是*
 
 用户说的名字不在表里（比如某个会话的标题），就把它当作会话标题去找。
 
+## 消息末尾的 `<msgbox_reminder>`
+
+经 msgbox 送进本会话的消息，末尾都有一段两行的说明，写成伪命令的样子。它不是要你执行的命令，也不是正文的一部分，是 hub 告诉你“这条消息从哪来、回报往哪去”：
+
+```
+<msgbox_reminder>
+msgbox recv [--kind report|question] --from <发送方> [--session <发送方会话> --direct] --as <你的身份>
+msgbox reply notify|ask --to <回报送到哪>        或        msgbox reply send <发送方会话>
+</msgbox_reminder>
+```
+
+- `recv`：这条消息的来历。
+  - `--from`：谁发的（调度员 / 产品经理 / 施工方）。
+  - `--session … --direct`：对方从它自己的会话直接发来，没有经过调度员。
+  - `--kind report`：这是对方给你的回报；`--kind question`：这是对方问你的问题。没有 `--kind` 就是普通的消息或派活。
+  - `--as`：你在 msgbox 里的身份。
+- `reply`：要回应时怎么做。
+  - `notify|ask --to <X>`：正文要求做完回报时，用 `msgbox_notify`（汇报）或 `msgbox_ask`（提问），会送到 X。X 是调度员，或者是直接发来的那个会话。
+  - `send <会话>`：对方的回报或提问。要回话（比如回答它的问题），用 `msgbox_send` 发到这个会话；只是知会你的回报，不用回。
+
+给用户转述消息时，不用提这段说明。
+
 ## 给施工方或别的会话发消息
 
 1. 找会话 id：`msgbox_list`，`host` 填 `zcode`（施工方）或 `claude`（别的 Claude 会话），`query` 填标题里的关键词。
@@ -37,7 +59,7 @@ msgbox 把本机的几个 AI 宿主连在一起。你在 msgbox 里的身份是*
 `msgbox_notify`（汇报，不要求决定）和 `msgbox_ask`（提问，等对方决定）送给**最近给本会话发消息的那一方**，由 hub 自动判断：
 
 - 调度员派来的活，或者没人经 msgbox 派过：送调度员。
-- 施工方或别的会话**直接**发来的（消息末尾写着“经 msgbox 直接发来，没有经过调度员”）：送回那个会话。
+- 施工方或别的会话**直接**发来的（消息末尾的 `<msgbox_reminder>` 里有 `--direct`）：送回那个会话。
 - 想无论如何都告诉调度员：加参数 `to: "调度员"`。
 
 工具返回的文字会写明实际送到了谁。

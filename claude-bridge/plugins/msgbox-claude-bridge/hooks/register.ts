@@ -17,6 +17,7 @@ import type { Register } from 'claude-code'
 //     and notify/ask here go back to whoever sent this session its latest msgbox message
 //     (to: "调度员" forces the dispatcher). 调度员 reads these talks with `msgbox talks`.
 //   - 0.3.4: msgbox_list shows ZCode session ids (ZCode rows carry session as an object).
+//   - 0.3.5: the msgbox skill explains the <msgbox_reminder> footer the hub now adds.
 // The duty session (chosen with /msgbox-duty) also pulls hub tasks for host `claude` and runs them
 // with the desktop's own session tools: list / projects / read / send. Only one copy pulls, so a
 // host-level task never runs in a random session.
@@ -26,7 +27,7 @@ import type { Register } from 'claude-code'
 //
 // Never logs prompts, transcripts or the hub token.
 
-const VERSION = '0.3.4'
+const VERSION = '0.3.5'
 // This host's role in msgbox (see msgbox/src/roles.js): 产品经理.
 const ROLE = 'pm'
 const HOST = 'claude'

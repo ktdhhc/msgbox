@@ -21,15 +21,13 @@ test('角色表：正式名、别名、id 都能认出，宿主默认映射', ()
   assert.equal(roleForHost('other'), null);
 });
 
-test('身份说明：ZCode 给命令完整路径，Claude 给插件工具；只附一次', () => {
+test('身份说明：两行伪命令包在 msgbox_reminder 里；没带会话的回报都送调度员；只附一次', () => {
   const z = identityFooter({ host: 'zcode', fromRole: 'dispatcher' });
-  assert.match(z, /这条消息由调度员经 msgbox 转发，你在 msgbox 里的身份是施工方/);
-  assert.match(z, /node .+msgbox\.mjs notify/);
-  assert.match(z, /whoami/);
+  assert.equal(z, '\n<msgbox_reminder>\nmsgbox recv --from 调度员 --as 施工方\nmsgbox reply notify|ask --to 调度员\n</msgbox_reminder>');
   assert.doesNotMatch(z, /agent/i, '不点名任何宿主里的 agent');
   const c = identityFooter({ host: 'claude', fromRole: 'pm' });
-  assert.match(c, /由产品经理经 msgbox 转发/);
-  assert.match(c, /msgbox_notify/);
+  assert.match(c, /msgbox recv --from 产品经理 --as 产品经理/);
+  assert.match(c, /msgbox reply notify\|ask --to 调度员/);
   const once = withIdentityFooter('做 X，完成后通知调度bot', { host: 'zcode', fromRole: 'dispatcher' });
   assert.equal(withIdentityFooter(once, { host: 'zcode', fromRole: 'dispatcher' }), once);
   assert.ok(once.startsWith('做 X，完成后通知调度bot\n'));
@@ -47,13 +45,13 @@ test('/api/call：send/create 正文附说明，from 决定发送方；identity:
   try {
     const sent = await call(ctx, { host: 'zcode', action: 'send', input: { session: 'zcode:sess_a', prompt: 'P' } });
     assert.ok(sent.input.prompt.startsWith('P\n'));
-    assert.match(sent.input.prompt, /由调度员经 msgbox 转发/);
+    assert.match(sent.input.prompt, /<msgbox_reminder>\nmsgbox recv --from 调度员 --as 施工方/);
 
     const fromPm = await call(ctx, { host: 'claude', action: 'send', from: 'pm', input: { session: 'claude:local_x', prompt: 'P' } });
-    assert.match(fromPm.input.prompt, /由产品经理经 msgbox 转发，你在 msgbox 里的身份是产品经理/);
+    assert.match(fromPm.input.prompt, /msgbox recv --from 产品经理 --as 产品经理/);
 
     const unknownFrom = await call(ctx, { host: 'zcode', action: 'create', from: 'nobody', input: { prompt: 'P' } });
-    assert.match(unknownFrom.input.prompt, /由调度员经 msgbox 转发/);
+    assert.match(unknownFrom.input.prompt, /msgbox recv --from 调度员 --as 施工方/);
 
     const off = await call(ctx, { host: 'zcode', action: 'send', identity: false, input: { session: 'zcode:sess_a', prompt: 'P' } });
     assert.equal(off.input.prompt, 'P');

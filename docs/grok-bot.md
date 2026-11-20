@@ -24,7 +24,7 @@ node C:\1projects\message_box\msgbox\bin\msgbox.mjs <命令> ...
 msgbox whoami                          # 角色表（含别名）与各方宿主是否在线
 ```
 
-- 你用 `create`/`send` 派出的正文，hub 会在末尾自动附一段身份说明：这条消息由谁转发、收件方是什么身份、要回报时用哪个命令（ZCode 给 `notify`/`ask` 的完整路径，Claude 给 `msgbox_notify`/`msgbox_ask` 工具）。所以派活时写“完成后通知调度员”即可，不用自己教对方怎么回报。
+- 你用 `create`/`send` 派出的正文，hub 会在末尾自动附两行身份说明（`<msgbox_reminder>…</msgbox_reminder>`）：谁发的、收件方是什么身份、回报送到哪。怎么回报由对方插件的 skill 讲。所以派活时写“完成后通知调度员”即可，不用自己教对方怎么回报。`msgbox talks` 和管理页显示正文时会去掉这段。
 - 已附过说明的正文不会重复附。个别不需要说明的派活加 `--no-identity`。
 - 发送方默认按调用环境推断（在 ZCode 里跑是施工方、在 Claude Code 里跑是产品经理、其余是调度员）；需要时用 `--from <称呼>` 指定，正式名、别名都认。
 
