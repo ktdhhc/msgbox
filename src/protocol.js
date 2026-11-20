@@ -185,6 +185,8 @@ export function backgroundOf(data) {
 }
 // 暂停超过兜底时长仍没继续时的叫醒摘要。
 export const PAUSED_STALE_SUMMARY = 'session paused for background tasks and has not resumed';
+// 宿主重启（ZCode 主进程换了）：暂停中的会话后台任务已被杀掉，按停下处理时的叫醒摘要。
+export const HOST_RESTART_SUMMARY = 'host restarted; background tasks of this paused session were stopped';
 
 export function attentionKindOf(data) {
   const k = data && typeof data === 'object' ? data.kind : null;

@@ -88,12 +88,12 @@ function rowOf(sessionId, status, extra = {}) {
 
 // ---- 03.1 清单 ----------------------------------------------------------------
 
-test('03.1+票04 清单与本地市场：0.3.6、fullAccess、rows:4，三处版本一致', () => {
+test('03.1+票04 清单与本地市场：0.3.7、fullAccess、rows:4，三处版本一致', () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8'),
   );
   assert.equal(manifest.name, 'msgbox-bridge');
-  assert.equal(manifest.version, '0.3.6');
+  assert.equal(manifest.version, '0.3.7');
   assert.equal(manifest.extension.main, 'extension.mjs');
   assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
   // 依据：上游 EXTENSION_PROTOCOL_VERSIONS = { sessions:1, rows:4 }；isProtocolCompatible
@@ -110,12 +110,12 @@ test('03.1+票04 清单与本地市场：0.3.6、fullAccess、rows:4，三处版
   assert.equal(market.name, 'msgbox-local');
   const entry = market.plugins.find((p) => p.name === 'msgbox-bridge');
   assert.ok(entry, 'marketplace lists msgbox-bridge');
-  assert.equal(entry.version, '0.3.6');
+  assert.equal(entry.version, '0.3.7');
   assert.equal(entry.source, './plugins/msgbox-bridge');
 
   // 桥内报告版本与清单一致。
   const extSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'extension.mjs'), 'utf8');
-  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.6['"]/);
+  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.7['"]/);
 });
 
 // ---- 03.2 连接生命周期 ----------------------------------------------------------
@@ -127,7 +127,7 @@ test('03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→r
     const bridgeRow = env.hub.hub.getBridge('zcode-bridge');
     assert.equal(bridgeRow.online, true);
     assert.equal(bridgeRow.host, 'zcode');
-    assert.equal(bridgeRow.version, '0.3.6');
+    assert.equal(bridgeRow.version, '0.3.7');
     assert.equal(bridgeRow.role, 'builder');
     // hosts 报告 = 清单声明的能力（非已授权状态）；fullAccess 声明后仍需重新授权。
     assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
@@ -1363,5 +1363,59 @@ test('0.3.5 其他拒绝原因不读 readRows；唤醒失败不影响回执', as
     assert.ok(countLog(env.fake, 'cold-session-warm-failed') >= 1);
   } finally {
     await env.teardown();
+  }
+});
+
+test('0.3.7 summarizeRows since：ZCode 本次启动前开始的后台任务不算在跑', async () => {
+  const { summarizeRows } = await import('../plugins/msgbox-bridge/extension.mjs');
+  const now = 10_000_000;
+  const since = now - 5 * 60 * 1000;
+  const rows = [
+    { rowId: 1, kind: 'toolCall', toolName: 'Bash', status: 'success', input: { run_in_background: true }, startedAt: since - 60_000 },
+    { rowId: 2, kind: 'subagent', subagentType: 'w', status: 'running', backgrounded: true, workId: 'w1', startedAt: since - 60_000 },
+    { rowId: 3, kind: 'toolCall', toolName: 'Bash', status: 'success', input: { run_in_background: true }, startedAt: since + 60_000 },
+  ];
+  assert.equal(summarizeRows(rows, { now }).background, 3, '不知道重启时刻时照旧计');
+  assert.equal(summarizeRows(rows, { now, since }).background, 1, '只剩重启后启动的那个');
+  assert.equal(summarizeRows(rows, { now, since: null }).background, 3);
+});
+
+test('0.3.7 握手带 hostPid；ZCode 重启后 hub 回 hostStartedAt，桥数后台时丢掉重启前的', async () => {
+  const hub = await startHub({ clockStart: Date.now() }) // 桥用真实时间算后台年龄，hub 时钟也从真实时间起;
+  const ticker = setInterval(() => hub.clock.advance(25), 25);
+  if (typeof ticker.unref === 'function') ticker.unref();
+  const configPath = path.join(hub.dir, 'hub.json');
+  const startedLong = hub.clock.now() - 10 * 60 * 1000; // 重启前开始的后台命令
+  const behaviors = {
+    readRows: () => ({ rows: [
+      { rowId: 1, kind: 'toolCall', toolName: 'Bash', status: 'success', input: { run_in_background: true }, startedAt: startedLong },
+    ], hasMore: false }),
+  };
+  let bridge = null;
+  try {
+    // 上一次 ZCode：主进程 pid 111。
+    const fake1 = createFakeCtx({ defaultBehaviors: behaviors });
+    bridge = createBridge(fake1, { configPath, timings: TEST_TIMINGS, hostPid: 111 });
+    bridge.start();
+    await waitFor(() => hub.hub.getBridge('zcode-bridge')?.hostPid === 111, 'first hostPid');
+    const readActivity = async () => {
+      const t = hub.hub.submitTask({ host: 'zcode', action: 'read', input: { session: 'zcode:sess_1', view: 'activity' }, sessionRef: 'zcode:sess_1' });
+      await waitFor(() => hub.hub.getTask(t.taskId).status === 'done', 'activity read');
+      return hub.hub.getTask(t.taskId).result;
+    };
+    assert.equal((await readActivity()).background, 1, '第一次见 pid，不知道启动时刻，照旧计');
+    await bridge.stop();
+
+    // ZCode 重启：新主进程 pid 222。
+    const fake2 = createFakeCtx({ defaultBehaviors: behaviors });
+    bridge = createBridge(fake2, { configPath, timings: TEST_TIMINGS, hostPid: 222 });
+    bridge.start();
+    await waitFor(() => hub.hub.getBridge('zcode-bridge')?.hostPid === 222, 'second hostPid');
+    assert.ok(hub.hub.getBridge('zcode-bridge').hostStartedAt > startedLong);
+    assert.equal((await readActivity()).background, 0, '重启前的后台命令已被杀掉，不再算');
+  } finally {
+    if (bridge) await bridge.stop();
+    clearInterval(ticker);
+    await hub.stop();
   }
 });

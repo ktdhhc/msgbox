@@ -511,7 +511,17 @@ export function createHub(options = {}) {
       });
       store.markBridgesOffline({ now: config.now(), timeoutMs: config.onlineTimeoutMs });
       log('bridge.hello', { action: 'hello', bridgeId, host });
-      return sendJson(res, 200, okBody());
+      // 宿主主进程 pid（ZCode 桥 0.3.7+）：换了就是宿主重启过，之前暂停的会话后台已被杀掉。
+      let hostStartedAt = null;
+      if (Number.isInteger(body.hostPid) && body.hostPid > 0) {
+        const r = store.noteBridgeHostPid({ bridgeId, hostPid: body.hostPid, now: config.now() });
+        hostStartedAt = r.hostStartedAt;
+        if (r.restarted) {
+          log('bridge.host-restarted', { action: 'hello', bridgeId, host });
+          webhook?.resolveHostRestart({ host, before: r.hostStartedAt });
+        }
+      }
+      return sendJson(res, 200, okBody(hostStartedAt == null ? {} : { hostStartedAt }));
     }
 
     if (pathname === '/bridge/pull') {

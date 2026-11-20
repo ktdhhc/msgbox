@@ -1,4 +1,4 @@
-// msgbox-bridge v0.3.6 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+// msgbox-bridge v0.3.7 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
 //
 // 与 0.1.0 测试桥的区别（票据 03）：
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
@@ -30,6 +30,9 @@
 //    时先 readRows 读一行把会话唤醒，回执带 warmed:true；hub 的冷启动重试随后送达。
 //  - 0.3.6：握手声明角色 role:'builder'（施工方，见 msgbox/src/roles.js）；回调技能
 //    改用正式称呼“调度员”。
+//  - 0.3.7：握手带 hostPid（ZCode 主进程 pid = 插件进程的 ppid；插件更新只换插件进程，
+//    主进程不变）。hub 发现 pid 变了就认定 ZCode 重启过，回 hostStartedAt；之后数后台
+//    任务时，早于它启动的一律不算（重启已把它们杀掉）。
 //  - 日志只含动作、受控错误码与耗时；绝不记录 prompt/会话正文/令牌/
 //    宿主自由文本 reason/异常原文。
 //
@@ -45,7 +48,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.3.6';
+const PLUGIN_VERSION = '0.3.7';
 const ROLE = 'builder'; // 本宿主在 msgbox 里的角色：施工方
 const SESSION_NOT_FOUND = 'proto.sessionNotFound'; // 宿主冷会话拒收码（0.3.5 实测）
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
@@ -247,7 +250,12 @@ export async function readRowsDeep(readRows, sessionId, {
 // 后台子 agent 由 subagent 行表示（带 workId 与状态）；发起它的工具行不重复计。
 const AGENT_LAUNCH_TOOLS = new Set(['Agent', 'Task']);
 
-export function summarizeRows(rows, { now = Date.now(), maxBashAgeMs = BG_BASH_MAX_AGE_MS } = {}) {
+export function summarizeRows(rows, { now = Date.now(), maxBashAgeMs = BG_BASH_MAX_AGE_MS, since = null } = {}) {
+  // since：宿主这次启动的时刻；早于它启动的后台任务已随上次宿主进程退出。
+  const startedBeforeHost = (r) => {
+    const started = Number(r.startedAt ?? r.createdAt);
+    return Number.isFinite(since) && Number.isFinite(started) && started < since;
+  };
   const list = (Array.isArray(rows) ? rows : [])
     .filter((r) => r && typeof r === 'object')
     .slice()
@@ -292,7 +300,7 @@ export function summarizeRows(rows, { now = Date.now(), maxBashAgeMs = BG_BASH_M
     }
     if (r.kind === 'toolCall' || r.kind === 'subagent') {
       const bg = r.kind === 'subagent' ? r.backgrounded === true : launchedInBackground(r);
-      if (bg ? inFlight(r) : r.status === 'running') {
+      if (bg ? (!startedBeforeHost(r) && inFlight(r)) : r.status === 'running') {
         const item = { name: nameOf(r), startedAt: r.startedAt ?? r.createdAt ?? null };
         if (r.kind === 'subagent' && typeof r.summaryText === 'string' && r.summaryText) {
           item.summary = clip(r.summaryText, 120);
@@ -456,6 +464,8 @@ export function createBridge(ctx, options = {}) {
     ctx,
     timings,
     configPath,
+    hostPid: Number.isInteger(options.hostPid) ? options.hostPid : process.ppid,
+    hostStartedAt: null, // hub 回的宿主本次启动时刻；未知为 null
     baseline: new Map(), // sessionId → status（仅状态；不存正文、不持久化）
     started: false,
     stopped: false,
@@ -611,7 +621,7 @@ export function createBridge(ctx, options = {}) {
       return {
         view: 'activity',
         session: toHostSessionRef(out.sessionId),
-        ...summarizeRows(res.rows),
+        ...summarizeRows(res.rows, { since: core.hostStartedAt }),
         hasMore: res.hasMore,
         rowsScanned: res.rows.length,
         ...(input.debug === true ? { rowShapes: rowShapes(res.rows) } : {}),
@@ -810,13 +820,17 @@ export function createBridge(ctx, options = {}) {
 
   // ---- 连接循环 -------------------------------------------------------------
   async function helloOnce(cfg) {
-    await postJson(
+    const res = await postJson(
       cfg,
       '/bridge/hello',
-      { host: HOST_NAME, bridgeId: BRIDGE_ID, version: PLUGIN_VERSION, capabilities: CAPABILITIES, role: ROLE },
+      {
+        host: HOST_NAME, bridgeId: BRIDGE_ID, version: PLUGIN_VERSION, capabilities: CAPABILITIES, role: ROLE,
+        ...(Number.isInteger(core.hostPid) && core.hostPid > 0 ? { hostPid: core.hostPid } : {}),
+      },
       timings.helloTimeoutMs,
       core.aborts,
     );
+    if (Number.isFinite(res?.hostStartedAt)) core.hostStartedAt = res.hostStartedAt;
   }
 
   async function pullCycle(cfg) {
@@ -890,7 +904,7 @@ export function createBridge(ctx, options = {}) {
         }),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timings.idleRowsTimeoutMs); }),
       ]);
-      return { kind: 'stop', background: summarizeRows(res?.rows).background };
+      return { kind: 'stop', background: summarizeRows(res?.rows, { since: core.hostStartedAt }).background };
     } catch {
       logWarn('idle-rows-unavailable');
       return undefined;

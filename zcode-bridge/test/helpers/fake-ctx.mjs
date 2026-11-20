@@ -127,7 +127,7 @@ export function createFakeCtx(options = {}) {
   return {
     extension: {
       id: 'msgbox-bridge',
-      version: '0.3.6',
+      version: '0.3.7',
       path: options.path ?? '<fake-path>',
       dataPath: options.dataPath ?? '<fake-dataPath>',
     },

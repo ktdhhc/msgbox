@@ -148,3 +148,61 @@ test('暂停复查：桥说后台已归零 → 补记停下事件、按做完叫
     await fake.stop();
   }
 });
+
+test('ZCode 重启（握手 hostPid 变了）：之前暂停的 ZCode 会话补记停下并按订阅叫醒；插件更新（pid 不变）不动', async () => {
+  const fake = await startFakeWebhook();
+  const clock = createClock(5_000_000);
+  const ctx = await startHub({ clock, webhook: { url: fake.url, key: 'k', debounceMs: 0, recheckSession: null } });
+  const hello = (hostPid) => ctx.post('/bridge/hello', {
+    host: 'zcode', bridgeId: 'zcode-bridge', version: '0.3.7', capabilities: [], role: 'builder', hostPid,
+  });
+  const idle = (session, background) => ctx.post('/bridge/event', {
+    bridgeId: 'zcode-bridge', events: [{ type: 'session.idle', session, data: { kind: 'stop', background } }],
+  });
+  const tick = () => new Promise((r) => setTimeout(r, 50));
+  try {
+    // 第一次见到 pid：不知道 ZCode 何时启动，不回 hostStartedAt。
+    const first = await hello(111);
+    assert.equal(first.body.hostStartedAt, undefined);
+    await ctx.post('/api/watch', { session: 'zcode:sess_a', on: ['done'] });
+    await idle('zcode:sess_a', 3); // 已订阅、暂停
+    await idle('zcode:sess_b', 1); // 没订阅、暂停
+    await idle('zcode:sess_c', 0); // 真停下，不受影响
+    await tick();
+    assert.equal(fake.callCount, 0, 'sess_a 暂停、sess_b 和 sess_c 没订阅，都不叫醒');
+    const before = fake.callCount;
+
+    // 插件更新：插件进程换了，主进程 pid 不变 → 什么都不动。
+    clock.advance(60_000);
+    const same = await hello(111);
+    assert.equal(same.body.hostStartedAt, undefined);
+    await tick();
+    assert.equal(fake.callCount, before);
+
+    // ZCode 重启：pid 变了 → 回 hostStartedAt，暂停的会话补记 kind=restart 停下事件。
+    clock.advance(60_000);
+    const again = await hello(222);
+    assert.equal(again.body.hostStartedAt, clock.now());
+    await tick();
+    const ov = await ctx.post('/api/overview', undefined, { method: 'GET' });
+    const restartEv = (ref) => ov.body.events.find((e) => e.sessionRef === ref && e.data?.kind === 'restart');
+    assert.equal(restartEv('zcode:sess_a').wake, 'woke');
+    assert.equal(restartEv('zcode:sess_b').wake, 'no-interest');
+    assert.equal(restartEv('zcode:sess_c'), undefined);
+    const last = fake.requests.at(-1).body;
+    assert.equal(last.session, 'zcode:sess_a');
+    assert.match(last.summary, /host restarted/);
+    assert.equal(ctx.hub.getBridge('zcode-bridge').hostPid, 222);
+
+    // 之后的心跳 hello 继续回同一个 hostStartedAt，不重复补记。
+    clock.advance(15_000);
+    const beat = await hello(222);
+    assert.equal(beat.body.hostStartedAt, again.body.hostStartedAt);
+    await tick();
+    const ov2 = await ctx.post('/api/overview', undefined, { method: 'GET' });
+    assert.equal(ov2.body.events.filter((e) => e.data?.kind === 'restart').length, 2);
+  } finally {
+    await ctx.stop();
+    await fake.stop();
+  }
+});

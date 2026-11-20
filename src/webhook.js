@@ -29,6 +29,7 @@ import {
   WAKE_SUMMARY,
   ATTENTION_SUMMARY,
   PAUSED_STALE_SUMMARY,
+  HOST_RESTART_SUMMARY,
   sanitizeNotifySummary,
   isWakeType,
   exponentialBackoffMs,
@@ -288,7 +289,9 @@ export function createWebhook({
       const payload = {
         type,
         session: sessionRef ?? null,
-        summary: (stale ? PAUSED_STALE_SUMMARY : null) || cleanSummary || attentionSummary || WAKE_SUMMARY[type],
+        summary: (stale ? PAUSED_STALE_SUMMARY : null)
+          || (type === EVENTS.SESSION_IDLE && kind === 'restart' ? HOST_RESTART_SUMMARY : null)
+          || cleanSummary || attentionSummary || WAKE_SUMMARY[type],
         suggestedAction: suggestedActionFor(type, sessionRef, eventId),
         at: at ?? current,
       };
@@ -428,10 +431,41 @@ export function createWebhook({
     }
   }
 
+  /**
+   * 宿主重启：host 上在 before 之前停下暂停的会话，后台任务已随宿主进程退出。
+   * 各补记一条 kind=restart 的停下事件，按正常「做完」规则处理（有订阅才叫醒）。
+   */
+  async function resolveHostRestart({ host, before }) {
+    let woke = 0;
+    let resolved = 0;
+    try {
+      const prefix = host + ':';
+      const list = store.listStalePaused({ now: now(), olderThanMs: 0, all: true })
+        .filter((p) => p.sessionRef.startsWith(prefix) && p.at < before);
+      for (const p of list) {
+        const at = now();
+        const id = store.appendEvent({
+          type: EVENTS.SESSION_IDLE, sessionRef: p.sessionRef, at, data: { kind: 'restart', background: 0 },
+        });
+        recordWake(p.eventId, 'stale-resolved');
+        resolved += 1;
+        const r = await onEvent({
+          type: EVENTS.SESSION_IDLE, sessionRef: p.sessionRef, eventId: id, at, background: 0, kind: 'restart',
+        });
+        if (r.woke) woke += 1;
+      }
+      if (resolved) log('webhook.restart-resolved', { eventType: EVENTS.SESSION_IDLE });
+    } catch {
+      log('webhook.internal');
+    }
+    return { resolved, woke };
+  }
+
   return {
     onEvent,
     pump,
     checkPaused,
+    resolveHostRestart,
     isConfigured: () => resolveConfig() !== null,
   };
 }

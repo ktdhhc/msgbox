@@ -103,6 +103,9 @@ function migrateSubscriptions(db) {
   // 桥握手声明的角色（dispatcher / pm / builder…）；旧桥不带则为 null，按 host 默认映射。
   const b = db.prepare('PRAGMA table_info(bridges)').all().map((c) => c.name);
   if (!b.includes('role')) db.exec('ALTER TABLE bridges ADD COLUMN role TEXT');
+  // 宿主主进程 pid 与「看到它换了」的时刻：pid 变了说明宿主重启过，之前的后台任务都已结束。
+  if (!b.includes('hostPid')) db.exec('ALTER TABLE bridges ADD COLUMN hostPid INTEGER');
+  if (!b.includes('hostStartedAt')) db.exec('ALTER TABLE bridges ADD COLUMN hostStartedAt INTEGER');
 }
 
 function subscriptionOf(row) {
@@ -523,9 +526,26 @@ export class Store {
       capabilities: parseJson(row.capabilities, null),
       sessions: parseJson(row.sessions, null),
       role: row.role ?? null,
+      hostPid: row.hostPid ?? null,
+      hostStartedAt: row.hostStartedAt ?? null,
       lastSeen: row.lastSeen,
       online: Boolean(row.online),
     };
+  }
+
+  /**
+   * 记录桥报来的宿主主进程 pid。pid 和上次不同 → 宿主重启过，hostStartedAt 记为 now；
+   * 第一次见到（之前没有 pid）不知道宿主何时启动，hostStartedAt 留空。
+   * 返回 { restarted, hostStartedAt }。
+   */
+  noteBridgeHostPid({ bridgeId, hostPid, now = Date.now() }) {
+    const row = this.db.prepare('SELECT hostPid, hostStartedAt FROM bridges WHERE bridgeId = ?').get(bridgeId);
+    if (!row) return { restarted: false, hostStartedAt: null };
+    const restarted = row.hostPid != null && row.hostPid !== hostPid;
+    const hostStartedAt = restarted ? now : (row.hostPid == null ? null : row.hostStartedAt ?? null);
+    this.db.prepare('UPDATE bridges SET hostPid = ?, hostStartedAt = ? WHERE bridgeId = ?')
+      .run(hostPid, hostStartedAt, bridgeId);
+    return { restarted, hostStartedAt };
   }
 
   listBridges({ now } = {}) {

@@ -199,6 +199,8 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 
 **暂停不算做完**：桥在 `session.idle` 里报停下时仍在跑的后台任务数（`data.background`：ZCode 数 readRows 里 backgrounded 且 running 的子 agent/命令，Claude 取 Stop 钩子的 `background_tasks`，不含定时唤醒）。`background>0` 表示主 agent 停下等后台回流：**不叫醒、不消耗 `--once`**（日志 `webhook.paused`）。暂停超过 10 分钟，hub 向 ZCode 桥实时复查后台数（每 10 分钟最多一次，含没订阅的会话，只看 3 天内）；复查为 0 且不在运行，就补记一条 `data.kind:"recheck"` 的停下事件，按正常“做完”规则处理（结论 `stale-resolved`），纠正旧插件误算或回流漏报。暂停超过 60 分钟仍没有新的状态事件，hub 兜底叫醒一次，摘要为 `session paused for background tasks and has not resumed`；兜底结论记在事件上，hub 重启不会重复兜底。读不到后台数（旧桥）时按真停下处理。
 
+**ZCode 重启清空暂停**（ZCode 桥 0.3.7+）：桥握手带 `hostPid`（ZCode 主进程 pid，即插件进程的 ppid；更新插件只换插件进程，主进程不变）。hub 发现同一个桥的 `hostPid` 和上次不同，就认定 ZCode 重启过：重启前停下暂停的每个 ZCode 会话补记一条 `data.kind:"restart"` 的停下事件，按正常“做完”规则处理（有订阅才叫醒，摘要 `host restarted; background tasks of this paused session were stopped`），原暂停事件结论记为 `stale-resolved`。hub 在握手回执里返回 `hostStartedAt`，桥之后数后台任务时不再计入早于它启动的任务。第一次见到 `hostPid` 时不知道 ZCode 何时启动，什么都不动。
+
 **去重**：同一会话这一轮里 agent 已经 `notify`/`ask` 叫醒过 Grok，这一轮结束的“做完”就不再叫醒（日志记 `webhook.absorbed`；`--once` 订阅照样算用掉）。判断依据是事件表：该会话上一个真停下的 `session.idle`（暂停的不算）之后、本次之前有没有 `agent.ask/notify`（6 小时内）。去重要求两边会话引用一致：Claude 工具自动带本会话；ZCode 里由 `ZCODE_SESSION_ID` 自动补（见 §3）。不带会话的 notify/ask 无法去重。
 
 其他：

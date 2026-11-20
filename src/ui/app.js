@@ -42,7 +42,7 @@ const WAKE = {
   'woke': ['叫醒了', 'green', '已把事件推给调度员'],
   'woke-retry': ['补发后叫醒', 'green', '第一次推送失败，后来补发成功'],
   'stale-woke': ['兜底叫醒', 'amber', '暂停等后台超过 60 分钟一直没继续，兜底叫醒一次'],
-  'stale-resolved': ['复查：已做完', 'green', '暂停太久，hub 向桥实时复查，发现后台任务其实已经没了，补记了一条“停下”事件按做完处理'],
+  'stale-resolved': ['已停下', 'green', '暂停中的后台任务其实已经没了（hub 复查发现，或 ZCode 重启把它们结束了），补记了一条“停下”事件按做完处理'],
   'paused': ['暂停，没叫醒', 'amber', '停下时还有后台任务在跑，等它们回来、真做完再叫醒'],
   'no-interest': ['没订阅', '', '这个会话没订阅这类事件，按规则不叫醒'],
   'absorbed': ['已去重', 'blue', '这一轮 agent 已主动 notify/ask 过调度员，做完不再重复叫醒'],
@@ -70,6 +70,7 @@ function describe(ev) {
     case 'session.idle': {
       const bg = Number.isInteger(d.background) ? d.background : null;
       if (d.kind === 'recheck') return ['复查确认：已经停下（没有后台任务）', 'green'];
+      if (d.kind === 'restart') return ['ZCode 重启：后台任务已被结束，按停下处理', 'amber'];
       if (bg > 0) return [`停下了，还有 ${bg} 个后台任务在跑`, 'amber'];
       return [bg === 0 ? '停下了（没有后台任务）' : '停下了', 'green'];
     }
