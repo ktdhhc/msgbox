@@ -261,7 +261,7 @@ test('02.1 /api/hosts 报告桥能力与在线情况', async () => {
       assert.equal(h.online, true);
       assert.deepEqual(h.capabilities, ['sessions.read']);
       assert.deepEqual(Object.keys(h).sort(), [
-        'bridgeId', 'capabilities', 'host', 'lastSeen', 'online', 'sessions', 'version',
+        'bridgeId', 'capabilities', 'host', 'lastSeen', 'online', 'role', 'sessions', 'version',
       ]);
     } finally {
       bridge.stop();

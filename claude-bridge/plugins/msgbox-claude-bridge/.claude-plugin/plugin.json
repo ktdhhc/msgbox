@@ -1,5 +1,5 @@
 {
   "name": "msgbox-claude-bridge",
-  "version": "0.3.0",
-  "description": "Connects Claude Code desktop sessions to the local msgbox hub: reports turn ends, lets agents notify/ask the Grok bot, and (in the duty session) runs hub tasks with the desktop session tools."
+  "version": "0.3.1",
+  "description": "Connects Claude Code desktop sessions to the local msgbox hub: reports turn ends, lets agents notify/ask 调度员 (the Grok bot), and (in the duty session) runs hub tasks with the desktop session tools."
 }

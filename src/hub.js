@@ -19,6 +19,7 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { Store } from './store.js';
 import { createWebhook } from './webhook.js';
+import { DEFAULT_ROLES, roleById, roleForHost, withIdentityFooter } from './roles.js';
 import {
   DEFAULTS,
   ERRORS,
@@ -324,6 +325,9 @@ export function createHub(options = {}) {
     maxBodyBytes: options.maxBodyBytes ?? DEFAULTS.MAX_BODY_BYTES,
     // 默认按宿主：只有 zcode 做冷启动重试（Claude 的拒绝是确定性的）。
     coldStartReasons: options.coldStartReasons ?? HOST_COLD_START_REASONS,
+    // 各方身份（见 roles.js）；identityFooter=false 时转发正文不附身份说明。
+    roles: options.roles ?? DEFAULT_ROLES,
+    identityFooter: options.identityFooter ?? true,
     // /api/call 等待（票02 02.1）：默认 30 秒、上限 60 秒，测试可注入缩短。
     callWaitDefaultMs: options.callWaitDefaultMs ?? DEFAULTS.CALL_WAIT_DEFAULT_MS,
     callWaitMaxMs: options.callWaitMaxMs ?? DEFAULTS.CALL_WAIT_MAX_MS,
@@ -380,6 +384,11 @@ export function createHub(options = {}) {
         recheckEveryMs: webhookOptions.recheckEveryMs,
       })
     : null;
+
+  /** 桥的角色：握手声明优先，否则按 host 默认映射。 */
+  function roleOfBridge(b) {
+    return b.role ?? roleForHost(b.host, config.roles)?.role ?? null;
+  }
 
   /** 向桥下一个 read 任务并等结果（真实时钟，最多 timeoutMs）；失败/超时返回 null。 */
   async function readViaBridge(host, input, timeoutMs = 15_000) {
@@ -462,6 +471,8 @@ export function createHub(options = {}) {
         version: typeof body.version === 'string' ? body.version : null,
         capabilities: Array.isArray(body.capabilities) ? body.capabilities : null,
         sessions: Array.isArray(body.sessions) ? body.sessions : null,
+        // 只收表内角色；没带或不认识的按 host 默认映射（见 roleOfBridge）。
+        role: roleById(body.role, config.roles) ? body.role : null,
         now: config.now(),
       });
       store.markBridgesOffline({ now: config.now(), timeoutMs: config.onlineTimeoutMs });
@@ -487,6 +498,7 @@ export function createHub(options = {}) {
         version: bridge.version,
         capabilities: bridge.capabilities,
         sessions: Array.isArray(body.sessions) ? body.sessions : bridge.sessions,
+        role: bridge.role, // 心跳不改握手声明的角色
         now: config.now(),
       });
       store.markBridgesOffline({ now: config.now(), timeoutMs: config.onlineTimeoutMs });
@@ -623,6 +635,7 @@ export function createHub(options = {}) {
         version: bridge.version,
         capabilities: bridge.capabilities,
         sessions: bridge.sessions,
+        role: bridge.role,
         now: config.now(),
       });
       let count = 0;
@@ -696,10 +709,22 @@ export function createHub(options = {}) {
       const rawWait = Number.isFinite(body.waitMs) ? body.waitMs : config.callWaitDefaultMs;
       const waitMs = Math.max(0, Math.min(rawWait, config.callWaitMaxMs));
       const sessionRef = sessionRefForAction(body.action, body.input);
+      // 派活正文末尾附身份说明（谁发来的、怎么回报）；from 不认识按调度员。
+      // body.identity === false 可单条关闭（如纯机器对机器的探测）。
+      let input = body.input;
+      if (
+        config.identityFooter &&
+        body.identity !== false &&
+        (body.action === 'create' || body.action === 'send') &&
+        typeof input?.prompt === 'string'
+      ) {
+        const fromRole = roleById(body.from, config.roles) ? body.from : 'dispatcher';
+        input = { ...input, prompt: withIdentityFooter(input.prompt, { host: hostName, fromRole }, config.roles) };
+      }
       const task = store.submitTask({
         host: hostName,
         action: body.action,
-        input: body.input,
+        input,
         sessionRef,
         notifyOn,
         now: config.now(),
@@ -761,8 +786,48 @@ export function createHub(options = {}) {
         lastSeen: b.lastSeen,
         capabilities: b.capabilities,
         sessions: b.sessions,
+        role: roleOfBridge(b),
       }));
       return sendJson(res, 200, { ok: true, hosts });
+    }
+
+    // 各方身份：调用方是谁（按 host 推出角色）＋角色表（含别名、在线宿主）。
+    if (pathname === '/api/whoami') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-whoami' });
+      const host = query.get('host');
+      const session = query.get('session');
+      if ((host && !isValidRefValue(host)) || (session && !isSafeSessionRef(session))) {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-whoami' });
+      }
+      const bridges = store.listBridges();
+      const youRole = host ? roleForHost(host, config.roles) : roleById('dispatcher', config.roles);
+      const roles = config.roles.map((r) => {
+        // 调度员没有桥，经 webhook 叫醒：“在线”按 webhook 是否配置算。
+        const viaWebhook = r.role === 'dispatcher';
+        const reachable = viaWebhook && webhook ? webhook.isConfigured() : false;
+        const hosts = new Map(r.hosts.map((h) => [h, reachable]));
+        for (const b of bridges) {
+          if (roleOfBridge(b) === r.role) hosts.set(b.host, hosts.get(b.host) || b.online);
+        }
+        return {
+          role: r.role,
+          name: r.name,
+          aliases: [...r.aliases],
+          duty: r.duty,
+          reach: r.reach,
+          hosts: [...hosts].map(([h, online]) => ({ host: h, online, via: viaWebhook ? 'webhook' : 'bridge' })),
+        };
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        you: {
+          host: host ?? null,
+          session: session ?? null,
+          role: youRole?.role ?? null,
+          name: youRole?.name ?? null,
+        },
+        roles,
+      });
     }
 
     if (pathname === '/api/events') {
@@ -893,12 +958,14 @@ export function createHub(options = {}) {
       }
       const hosts = store.listBridges({ now: config.now() }).map((b) => ({
         host: b.host, bridgeId: b.bridgeId, version: b.version, online: b.online, lastSeen: b.lastSeen,
+        role: roleOfBridge(b),
       }));
       return sendJson(res, 200, {
         ok: true,
         now: config.now(),
         port: actualPort,
         webhookConfigured: webhook ? webhook.isConfigured() : false,
+        roles: config.roles.map((r) => ({ role: r.role, name: r.name, aliases: [...r.aliases], duty: r.duty, hosts: [...r.hosts] })),
         hosts,
         watches: store.listWatchedSessions(),
         events: store.recentEvents({ limit }),
@@ -964,6 +1031,7 @@ export function createHub(options = {}) {
         pathname === '/api/watches' ||
         pathname === '/api/session-state' ||
         pathname === '/api/overview' ||
+        pathname === '/api/whoami' ||
         pathname.startsWith('/api/task/');
       // /api/* 用客户端契约错误体 {ok:false,error:{code,message}}；
       // /bridge/* 维持票01 的 {ok:false,error:<code>}。

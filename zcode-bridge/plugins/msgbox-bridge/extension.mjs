@@ -1,4 +1,4 @@
-// msgbox-bridge v0.3.5 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+// msgbox-bridge v0.3.6 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
 //
 // 与 0.1.0 测试桥的区别（票据 03）：
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
@@ -28,6 +28,8 @@
 //    read --activity 回执多一个 rowsScanned。
 //  - 0.3.5：send 被拒且 reason=proto.sessionNotFound（ZCode 重启后没打开过的冷会话）
 //    时先 readRows 读一行把会话唤醒，回执带 warmed:true；hub 的冷启动重试随后送达。
+//  - 0.3.6：握手声明角色 role:'builder'（施工方，见 msgbox/src/roles.js）；回调技能
+//    改用正式称呼“调度员”。
 //  - 日志只含动作、受控错误码与耗时；绝不记录 prompt/会话正文/令牌/
 //    宿主自由文本 reason/异常原文。
 //
@@ -43,7 +45,8 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.3.5';
+const PLUGIN_VERSION = '0.3.6';
+const ROLE = 'builder'; // 本宿主在 msgbox 里的角色：施工方
 const SESSION_NOT_FOUND = 'proto.sessionNotFound'; // 宿主冷会话拒收码（0.3.5 实测）
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
@@ -810,7 +813,7 @@ export function createBridge(ctx, options = {}) {
     await postJson(
       cfg,
       '/bridge/hello',
-      { host: HOST_NAME, bridgeId: BRIDGE_ID, version: PLUGIN_VERSION, capabilities: CAPABILITIES },
+      { host: HOST_NAME, bridgeId: BRIDGE_ID, version: PLUGIN_VERSION, capabilities: CAPABILITIES, role: ROLE },
       timings.helloTimeoutMs,
       core.aborts,
     );

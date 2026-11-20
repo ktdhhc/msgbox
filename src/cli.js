@@ -27,30 +27,31 @@ import {
   isValidMode,
   parseWatchKinds,
 } from './protocol.js';
+import { resolveRole, roleForHost } from './roles.js';
 
 const USAGE =
   'msgbox serve | status | hosts | projects --host <h> [--query <q>] | ' +
   'models --host <h> [--query <q>] | ' +
   'list --host <h> [--query <q>] [--project <id>] [--limit <n>] | ' +
   'read <session> [--messages | --activity [--debug]] [--limit <n>] | brief <session> | ' +
-  'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] [--notify-on <done,attention>] | ' +
-  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--notify-on <done,attention>] | ' +
+  'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] [--notify-on <done,attention>] [--from <角色>] [--no-identity] | ' +
+  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--notify-on <done,attention>] [--from <角色>] [--no-identity] | ' +
   'mode <session> <build|guarded|yolo> | ' +
   'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | ' +
   'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
   'watch <session> [--on <done,attention>] [--once] | unwatch <session> | watches | events [--since <id>] | ' +
   'ask "<问题>" [--session <session>] | ' +
-  'notify "<内容>" [--session <session>] | ui';
+  'notify "<内容>" [--session <session>] | whoami | ui';
 
 const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
   'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session', 'command',
-  'on', 'notify-on',
+  'on', 'notify-on', 'from',
 ]);
 
 const COMMANDS = Object.freeze([
   'status', 'hosts', 'projects', 'models', 'list', 'read', 'brief', 'create', 'send', 'mode',
-  'wait', 'task', 'watch', 'unwatch', 'watches', 'events', 'ask', 'notify', 'ui',
+  'wait', 'task', 'watch', 'unwatch', 'watches', 'events', 'ask', 'notify', 'ui', 'whoami',
 ]);
 
 /**
@@ -61,6 +62,23 @@ function defaultAgentSession() {
   const z = process.env.ZCODE_SESSION_ID;
   if (typeof z === 'string' && /^sess_[A-Za-z0-9-]{1,100}$/.test(z)) return `zcode:${z}`;
   return undefined;
+}
+
+/**
+ * 调用方在哪个宿主里：ZCode 给命令设 ZCODE_SESSION_ID，Claude Code 设 CLAUDECODE=1；
+ * 都没有视为调度员这边（hub 本机的调度执行器）。只用于推断角色，不上报环境内容。
+ */
+function callerHost() {
+  if (defaultAgentSession()) return 'zcode';
+  if (process.env.CLAUDECODE === '1') return 'claude';
+  return null;
+}
+
+/** send/create 的发送方角色：--from（正式名/别名/id）优先，否则按调用方宿主推断。 */
+function senderRole(flags) {
+  if (flags.from !== undefined) return resolveRole(flags.from)?.role ?? null;
+  const host = callerHost();
+  return host ? roleForHost(host)?.role ?? 'dispatcher' : 'dispatcher';
 }
 
 function emit(obj) {
@@ -287,6 +305,19 @@ async function cmdHosts(conn) {
   return r.exitCode;
 }
 
+/** 我是谁、各方叫什么、怎么联系（角色表来自 hub）。 */
+async function cmdWhoami(conn) {
+  const params = new URLSearchParams();
+  const host = callerHost();
+  if (host) params.set('host', host);
+  const session = defaultAgentSession();
+  if (session) params.set('session', session);
+  const qs = params.toString();
+  const r = await callHub(conn, { method: 'GET', route: `/api/whoami${qs ? `?${qs}` : ''}`, timeoutMs: 10_000 });
+  emit(r.body);
+  return r.exitCode;
+}
+
 async function cmdTask(conn, positional) {
   if (positional.length !== 1) return emitError(ERRORS.INVALID_INPUT);
   const r = await callHub(conn, {
@@ -453,9 +484,20 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
     if (!notifyOn) return emitError(ERRORS.INVALID_INPUT);
   }
 
+  // 发送方角色与身份说明开关（hub 据此在正文末尾附说明，见 roles.js）。
+  let from;
+  if (action === 'create' || action === 'send') {
+    from = senderRole(flags);
+    if (!from) return emitError(ERRORS.INVALID_INPUT); // --from 写了表里没有的称呼
+  } else if (flags.from !== undefined || flags['no-identity']) {
+    return emitError(ERRORS.INVALID_INPUT);
+  }
+
   const waitMs = callWaitMs();
   const callBody = { host, action, input, waitMs };
   if (notifyOn) callBody.notifyOn = notifyOn;
+  if (from) callBody.from = from;
+  if (flags['no-identity']) callBody.identity = false;
   const r = await callHub(conn, {
     method: 'POST',
     route: '/api/call',
@@ -742,7 +784,7 @@ export async function run(args = []) {
         const v = rest[++i];
         if (v === undefined || v.startsWith('--')) return emitError(ERRORS.INVALID_INPUT);
         flags[name] = v;
-      } else if (name === 'messages' || name === 'once' || name === 'activity' || name === 'debug') {
+      } else if (name === 'messages' || name === 'once' || name === 'activity' || name === 'debug' || name === 'no-identity') {
         flags[name] = true;
       } else {
         return emitError(ERRORS.INVALID_INPUT);
@@ -797,6 +839,8 @@ export async function run(args = []) {
       return cmdNotify(conn, flags, positional);
     case 'ui':
       return cmdUi(conn);
+    case 'whoami':
+      return cmdWhoami(conn);
     default:
       return emitError(CLIENT_ERRORS.UNKNOWN_COMMAND);
   }

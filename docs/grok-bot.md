@@ -1,4 +1,4 @@
-# Grok 速查：msgbox 命令
+# 调度员（Grok）速查：msgbox 命令
 
 给 Grok 用的命令速查，与 `README.md` 和 `--help` 保持一致。本机 hub 必须一直运行；命令输出**单行 JSON**，错误也是 JSON 且退出码 1——**业务结果看 JSON 的 `status`/`result`，不要只看退出码**（拿到确定终态含 `pending` 时退出码为 0）。
 
@@ -9,6 +9,24 @@ node C:\1projects\message_box\msgbox\bin\msgbox.mjs <命令> ...
 ```
 
 下面示例用短名 `msgbox`；换成完整路径同样有效。
+
+## 你的身份与各方称呼
+
+你在 msgbox 里的正式称呼是**调度员**（别名：调度bot、Grok bot、Grok）。各方固定这样称呼，派活和回报时都用正式称呼，不要用产品名：
+
+| 正式称呼 | 别名 | 宿主 | 职责 |
+|---|---|---|---|
+| 调度员 | 调度bot、Grok bot、Grok | grok | 在聊天里对接用户，派活、收回报（就是你） |
+| 产品经理 | Claude Code、Claude、PM | claude | 定需求、写交接单、验收 |
+| 施工方 | ZCode | zcode | 按交接单写代码、跑测试、回报结果 |
+
+```
+msgbox whoami                          # 角色表（含别名）与各方宿主是否在线
+```
+
+- 你用 `create`/`send` 派出的正文，hub 会在末尾自动附一段身份说明：这条消息由谁转发、收件方是什么身份、要回报时用哪个命令（ZCode 给 `notify`/`ask` 的完整路径，Claude 给 `msgbox_notify`/`msgbox_ask` 工具）。所以派活时写“完成后通知调度员”即可，不用自己教对方怎么回报。
+- 已附过说明的正文不会重复附。个别不需要说明的派活加 `--no-identity`。
+- 发送方默认按调用环境推断（在 ZCode 里跑是施工方、在 Claude Code 里跑是产品经理、其余是调度员）；需要时用 `--from <称呼>` 指定，正式名、别名都认。
 
 ## 查状态
 

@@ -14,6 +14,9 @@ import { startFakeBridge } from './helpers/fake-bridge.js';
 import { createBridge } from '../zcode-bridge/plugins/msgbox-bridge/extension.mjs';
 import { createFakeCtx } from '../zcode-bridge/test/helpers/fake-ctx.mjs';
 
+// hub 在 send/create 正文末尾附身份说明（roles.js）；断言调用方正文原样在前。
+const bodyOf = (p) => String(p).split('\n\n---\n[msgbox] ')[0];
+
 const BIN = fileURLToPath(new URL('../bin/msgbox.mjs', import.meta.url));
 
 const CLI_ENV_WAIT = '600';
@@ -367,7 +370,7 @@ test('票03 send --model 从 CLI 透传到桥 input.model；保留 requestId 与
     assert.equal(json.status, 'done');
     assert.deepEqual(json.operation, { sessionId: 's1', commandId: 'cmd_send_m' });
     assert.equal(seen.session, 'zcode:s1');
-    assert.equal(seen.prompt, 'M');
+    assert.equal(bodyOf(seen.prompt), 'M');
     // model 原样透传，含内部斜杠不拆。
     assert.equal(seen.model, 'vendor/glm-4.5/air');
   } finally {
@@ -883,7 +886,8 @@ test('02.3 --prompt 提交中文、空格、引号，假桥收到预期正文', 
     assert.equal(r.code, 0);
     const delivered = env.bridge.received[env.bridge.received.length - 1];
     assert.equal(delivered.action, 'send');
-    assert.equal(delivered.input.prompt, text);
+    assert.equal(bodyOf(delivered.input.prompt), text);
+    assert.match(delivered.input.prompt, /\[msgbox\] 这条消息由/);
     assert.equal(delivered.input.session, 'zcode:s1');
   } finally {
     await env.stop();
@@ -902,7 +906,8 @@ test('02.3 --prompt-file 按 UTF-8 读取（含中文、换行、引号）', asy
       { dataDir: env.dataDir });
     assert.equal(r.code, 0);
     const delivered = env.bridge.received[env.bridge.received.length - 1];
-    assert.equal(delivered.input.prompt, content);
+    assert.equal(bodyOf(delivered.input.prompt), content);
+    assert.match(delivered.input.prompt, /\[msgbox\] 这条消息由/);
   } finally {
     await env.stop();
   }
@@ -917,7 +922,8 @@ test('02.3 --prompt - 从 stdin 读取完整正文', async () => {
     const r = await runCli(['send', 'zcode:s1', '--prompt', '-'], { dataDir: env.dataDir, input: content });
     assert.equal(r.code, 0);
     const delivered = env.bridge.received[env.bridge.received.length - 1];
-    assert.equal(delivered.input.prompt, content);
+    assert.equal(bodyOf(delivered.input.prompt), content);
+    assert.match(delivered.input.prompt, /\[msgbox\] 这条消息由/);
   } finally {
     await env.stop();
   }

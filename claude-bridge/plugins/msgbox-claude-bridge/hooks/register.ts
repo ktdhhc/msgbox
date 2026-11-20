@@ -7,7 +7,8 @@ import type { Register } from 'claude-code'
 //     much background work (shells, subagents, monitors, workflows) is still in flight, so the hub
 //     can tell "paused, waiting for background work" from "done"; and `session.needs_attention`
 //     when a permission dialog is about to be shown;
-//   - gives the model two tools, msgbox_notify / msgbox_ask, that wake the Grok bot through the hub.
+//   - gives the model two tools, msgbox_notify / msgbox_ask, that wake the 调度员 (dispatcher, the Grok bot) through the hub.
+//   - 0.3.1: hello declares role 'pm' (产品经理); tool texts use the 调度员 name with its aliases.
 // The duty session (chosen with /msgbox-duty) also pulls hub tasks for host `claude` and runs them
 // with the desktop's own session tools: list / projects / read / send. Only one copy pulls, so a
 // host-level task never runs in a random session.
@@ -17,7 +18,9 @@ import type { Register } from 'claude-code'
 //
 // Never logs prompts, transcripts or the hub token.
 
-const VERSION = '0.3.0'
+const VERSION = '0.3.1'
+// This host's role in msgbox (see msgbox/src/roles.js): 产品经理.
+const ROLE = 'pm'
 const HOST = 'claude'
 const DUTY_BRIDGE = 'claude-bridge'
 const EVENT_BRIDGE = 'claude-events'
@@ -109,7 +112,7 @@ async function isDuty($: any): Promise<boolean> {
 }
 
 async function hello($: any, bridgeId: string, capabilities: string[]) {
-  await hubPost($, '/bridge/hello', { host: HOST, bridgeId, version: VERSION, capabilities })
+  await hubPost($, '/bridge/hello', { host: HOST, bridgeId, version: VERSION, capabilities, role: ROLE })
   helloed.add(bridgeId)
 }
 
@@ -292,7 +295,7 @@ async function askOrNotify($: any, kind: 'ask' | 'notify', text: string): Promis
     if (kind === 'notify') {
       try {
         await hubPost($, '/api/notify', { message: text, session })
-        return 'Sent to the Grok bot.'
+        return 'Sent to 调度员 (the dispatcher).'
       } catch (e) {
         // A hub without /api/notify answers 404 or 400 invalid-input for the unknown route;
         // fall back to ask, which also wakes the bot.
@@ -300,7 +303,7 @@ async function askOrNotify($: any, kind: 'ask' | 'notify', text: string): Promis
       }
     }
     const r = await hubPost($, '/api/ask', { message: text, session })
-    return `Sent to the Grok bot (event ${r?.eventId ?? '?'}). Its answer, if any, arrives later as a new message in this session.`
+    return `Sent to 调度员 (the dispatcher, event ${r?.eventId ?? '?'}). Its answer, if any, arrives later as a new message in this session.`
   } catch (e) {
     return `Could not reach the msgbox hub (${message(e)}). Is "msgbox serve" running?`
   }
@@ -313,14 +316,14 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'msgbox_notify',
       description:
-        "Send a short report to the user's Grok bot through the local msgbox hub, waking the bot so it tells the user in chat. Use when the user asked you to report back to Grok, or for a scheduled/periodic check-in. Keep it under 200 characters; put details in this session.",
+        "Send a short report to 调度员, the msgbox dispatcher (also called 调度bot / Grok bot / Grok), through the local msgbox hub, waking it so it tells the user in chat. Use when the user or the task asked you to report back to 调度员 (by any of those names), or for a scheduled/periodic check-in. Keep it under 200 characters; put details in this session.",
       inputSchema: { type: 'object', properties: { message: { type: 'string', description: 'Short report, under 200 characters.' } }, required: ['message'] },
       isDeferred: false,
     })
     await $.tool.register({
       name: 'msgbox_ask',
       description:
-        'Ask the user a question through their Grok bot (via the local msgbox hub) when you need a decision and the user is not watching this session. Returns at once; the answer arrives later as a new message here.',
+        'Ask a question through 调度员, the msgbox dispatcher (also called 调度bot / Grok bot / Grok), via the local msgbox hub, when you need a decision and the user is not watching this session. Returns at once; the answer arrives later as a new message here.',
       inputSchema: { type: 'object', properties: { question: { type: 'string' } }, required: ['question'] },
       isDeferred: false,
     })

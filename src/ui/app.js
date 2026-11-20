@@ -39,17 +39,17 @@ const BRIDGE_NAMES = {
 
 // 叫醒结论：[短标签, 颜色, 解释]
 const WAKE = {
-  'woke': ['叫醒了', 'green', '已把事件推给 Grok'],
+  'woke': ['叫醒了', 'green', '已把事件推给调度员'],
   'woke-retry': ['补发后叫醒', 'green', '第一次推送失败，后来补发成功'],
   'stale-woke': ['兜底叫醒', 'amber', '暂停等后台超过 60 分钟一直没继续，兜底叫醒一次'],
   'stale-resolved': ['复查：已做完', 'green', '暂停太久，hub 向桥实时复查，发现后台任务其实已经没了，补记了一条“停下”事件按做完处理'],
   'paused': ['暂停，没叫醒', 'amber', '停下时还有后台任务在跑，等它们回来、真做完再叫醒'],
   'no-interest': ['没订阅', '', '这个会话没订阅这类事件，按规则不叫醒'],
-  'absorbed': ['已去重', 'blue', '这一轮 agent 已主动 notify/ask 过 Grok，做完不再重复叫醒'],
+  'absorbed': ['已去重', 'blue', '这一轮 agent 已主动 notify/ask 过调度员，做完不再重复叫醒'],
   'debounced': ['合并', 'blue', '60 秒内同会话同类事件已推过一次，合并'],
-  'queued': ['推送失败，排队重试', 'red', '推给 Grok 失败，正在退避重试'],
-  'gave-up': ['推送放弃', 'red', '重试用尽或超过 24 小时，没送到 Grok'],
-  'unconfigured': ['未配置 webhook', 'red', 'hub 没有 Grok 的 webhook 地址/密钥，只记录不推送'],
+  'queued': ['推送失败，排队重试', 'red', '推给调度员 失败，正在退避重试'],
+  'gave-up': ['推送放弃', 'red', '重试用尽或超过 24 小时，没送到调度员'],
+  'unconfigured': ['未配置 webhook', 'red', 'hub 没有调度员的 webhook 地址/密钥，只记录不推送'],
   'no-session': ['无会话', '', '事件没带会话，无法匹配订阅'],
   'type-not-wake': ['不叫醒类', '', '桥上下线这类事件从不叫醒'],
   'internal': ['内部错误', 'red', 'hub 决策时出错，看 hub 日志'],
@@ -78,8 +78,8 @@ function describe(ev) {
       if (d.kind === 'approval') return ['在等你审批', 'red'];
       return ['需要你处理（审批或提问）', 'red'];
     }
-    case 'agent.notify': return [`agent 主动汇报：${d.message ?? ''}`, 'blue'];
-    case 'agent.ask': return [`agent 提问：${d.message ?? ''}`, 'blue'];
+    case 'agent.notify': return [`向调度员汇报：${d.message ?? ''}`, 'blue'];
+    case 'agent.ask': return [`向调度员提问：${d.message ?? ''}`, 'blue'];
     case 'bridge.online': return ['桥上线', ''];
     case 'bridge.offline': return ['桥离线', 'red'];
     default: return [ev.type, ''];
@@ -142,7 +142,9 @@ const HOST_LABEL = { zcode: 'ZCode', claude: 'Claude' };
 const hostOf = (ref) => (ref ? ref.split(':')[0] : null);
 function hostTag(host) {
   if (!host) return null;
-  return el('span', { class: `host ${host}` }, HOST_LABEL[host] || host);
+  // 悬停显示该宿主在 msgbox 里的角色（施工方 / 产品经理…）。
+  const role = (last?.roles || []).find((r) => r.hosts.includes(host));
+  return el('span', { class: `host ${host}`, title: role ? role.name : '' }, HOST_LABEL[host] || host);
 }
 /** 事件的宿主：有会话按前缀；桥上下线等无会话事件按 data.host。 */
 const eventHost = (e) => hostOf(e.sessionRef) || e.data?.host || null;
@@ -162,28 +164,42 @@ function shortName(ref) {
 // ---- 渲染 -------------------------------------------------------------------
 
 let selected = '';
-let hostFilter = '';
+let party = ''; // '' 全部 | 'grok' 调度员 | 宿主名（zcode / claude …）
 let last = null;
 let tab = 'sessions';
 const PAGE = { sessions: 15, events: 25 };
 const page = { sessions: 0, events: 0 };
 
 try { tab = sessionStorage.getItem('msgbox.tab') || tab; } catch { /* 忽略 */ }
+try { party = sessionStorage.getItem('msgbox.party') || ''; } catch { /* 忽略 */ }
+if (tab !== 'sessions' && tab !== 'events') tab = 'sessions';
+
 function showTab(name) {
   tab = name;
   try { sessionStorage.setItem('msgbox.tab', name); } catch { /* 忽略 */ }
-  try { hostFilter = sessionStorage.getItem('msgbox.host') || ''; } catch { /* 忽略 */ }
-for (const sel of document.querySelectorAll('.hostFilter')) {
-  sel.value = hostFilter;
-  sel.addEventListener('change', (e) => {
-    hostFilter = e.target.value;
-    try { sessionStorage.setItem('msgbox.host', hostFilter); } catch { /* 忽略 */ }
-    for (const other of document.querySelectorAll('.hostFilter')) other.value = hostFilter;
-    page.sessions = 0; page.events = 0; render();
-  });
-}
-for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.tab === name);
+  for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.tab === name);
   for (const p of document.querySelectorAll('[data-panel]')) p.hidden = p.dataset.panel !== name;
+}
+
+function setParty(next) {
+  party = party === next ? '' : next; // 再点一次取消
+  try { sessionStorage.setItem('msgbox.party', party); } catch { /* 忽略 */ }
+  page.sessions = 0; page.events = 0;
+  render();
+}
+
+// 与调度员有关的事件：推给它的（叫醒/补发/兜底/排队/放弃）和 agent 主动发给它的。
+const TO_DISPATCHER = new Set(['woke', 'woke-retry', 'stale-woke', 'queued', 'gave-up']);
+const isDispatcherEvent = (e) => TO_DISPATCHER.has(e.wake) || e.type === 'agent.notify' || e.type === 'agent.ask';
+function eventInParty(e, p = party) {
+  if (!p) return true;
+  if (p === 'grok') return isDispatcherEvent(e);
+  return eventHost(e) === p;
+}
+function sessionInParty(ref, events, p = party) {
+  if (!p) return true;
+  if (p === 'grok') return events.some((e) => e.sessionRef === ref && isDispatcherEvent(e));
+  return hostOf(ref) === p;
 }
 
 /** 取第 n 页并画翻页条；页码越界时夹回。 */
@@ -205,20 +221,79 @@ function paginate(kind, list) {
   return list.slice(p * size, (p + 1) * size);
 }
 
-function renderBridges(data) {
-  const box = $('bridges');
-  box.replaceChildren();
-  const off = data.hosts.filter((b) => !b.online).length;
-  $('countBridges').textContent = off ? `${off} 离线` : `${data.hosts.length}`;
-  if (!data.hosts.length) box.append(el('div', { class: 'empty' }, '还没有桥连上来'));
-  for (const b of data.hosts) {
-    const [name, role] = BRIDGE_NAMES[b.bridgeId] || [b.bridgeId, b.host];
-    box.append(el('div', { class: 'card' },
-      el('div', { class: 'name' }, el('span', { class: `dot ${b.online ? 'on' : 'off'}` }), hostTag(b.host), name, ' ',
-        chip(b.online ? '在线' : '离线', b.online ? 'green' : 'red')),
-      el('div', { class: 'sub' }, role),
-      el('div', { class: 'sub' }, `版本 ${b.version || '?'} · 最后心跳 ${ago(b.lastSeen, data.now)}`)));
+const roleName = (data, id) => (data.roles || []).find((r) => r.role === id)?.name || null;
+
+/** 调度员没有桥：靠 webhook 叫醒，状态从最近的叫醒结论推出。 */
+function dispatcherState(data) {
+  const woke = data.events.find((e) => e.wake === 'woke' || e.wake === 'woke-retry' || e.wake === 'stale-woke');
+  const failing = data.events.find((e) => e.wake === 'queued' || e.wake === 'gave-up');
+  const failedLater = failing && (!woke || failing.id > woke.id);
+  if (!data.webhookConfigured) return { ok: false, chip: chip('webhook 未配置', 'red', '只记录事件，不会叫醒调度员'), woke };
+  if (failedLater) return { ok: false, chip: chip('最近推送失败', 'red', WAKE[failing.wake][2]), woke };
+  return { ok: true, chip: chip('可叫醒', 'green', 'webhook 已配置，最近没有推送失败'), woke };
+}
+
+function partyCounts(data, p) {
+  const refs = new Set();
+  let n = 0;
+  for (const e of data.events) {
+    if (!eventInParty(e, p)) continue;
+    n += 1;
+    if (e.sessionRef) refs.add(e.sessionRef);
   }
+  return refs.size + ' 个会话 · ' + n + ' 条事件';
+}
+
+function partyButton(id, cls, ...children) {
+  return el('button', {
+    class: 'party ' + (cls || '') + (party === id ? ' active' : ''),
+    'aria-pressed': party === id ? 'true' : 'false',
+    onclick: () => setParty(id),
+  }, ...children);
+}
+
+function renderParties(data) {
+  const box = $('parties');
+  box.replaceChildren();
+  const roles = data.roles || [];
+  box.append(partyButton('', '', el('div', { class: 'name' }, '全部'), el('div', { class: 'sub' }, partyCounts(data, ''))));
+
+  const d = roles.find((r) => r.role === 'dispatcher');
+  if (d) {
+    const st = dispatcherState(data);
+    box.append(partyButton('grok', 'dispatcher',
+      el('div', { class: 'name' }, el('span', { class: 'dot ' + (st.ok ? 'on' : 'off') }), el('span', { class: 'host grok' }, 'Grok'), d.name, st.chip),
+      el('div', { class: 'aliases' }, '别名：' + d.aliases.slice(0, 3).join('、')),
+      el('div', { class: 'sub' }, st.woke ? '最近叫醒 ' + ago(st.woke.at, data.now) + '（#' + st.woke.id + '）' : '最近没有叫醒过'),
+      el('div', { class: 'sub' }, partyCounts(data, 'grok'))));
+  }
+
+  // 其余各方按宿主分组：一个宿主可能有多个桥（Claude 有值班和事件两个）。
+  const byHost = new Map();
+  for (const br of data.hosts) {
+    if (!byHost.has(br.host)) byHost.set(br.host, []);
+    byHost.get(br.host).push(br);
+  }
+  for (const r of roles) for (const h of r.hosts) if (r.role !== 'dispatcher' && !byHost.has(h)) byHost.set(h, []);
+  for (const [host, bridges] of byHost) {
+    const role = roles.find((r) => r.hosts.includes(host) || bridges.some((x) => x.role === r.role));
+    const allOn = bridges.length > 0 && bridges.every((x) => x.online);
+    box.append(partyButton(host, '',
+      el('div', { class: 'name' }, el('span', { class: 'dot ' + (allOn ? 'on' : 'off') }), hostTag(host), role ? role.name : host,
+        chip(bridges.length ? (allOn ? '在线' : '有桥离线') : '没连上', allOn ? 'green' : 'red')),
+      ...bridges.map((x) => {
+        const [name] = BRIDGE_NAMES[x.bridgeId] || [x.bridgeId];
+        return el('div', { class: 'sub' }, (x.online ? '● ' : '○ ') + name + ' · v' + (x.version || '?') + ' · 心跳 ' + ago(x.lastSeen, data.now));
+      }),
+      el('div', { class: 'sub' }, partyCounts(data, host))));
+  }
+}
+
+function partyLabel(data) {
+  if (!party) return '';
+  if (party === 'grok') return '只看与调度员有关的：叫醒过它的、向它汇报或提问的';
+  const role = (data.roles || []).find((r) => r.hosts.includes(party));
+  return '只看' + (role ? role.name : '') + '（' + (HOST_LABEL[party] || party) + '）的';
 }
 
 function phaseOf(ref, events) {
@@ -233,7 +308,7 @@ function phaseOf(ref, events) {
 }
 
 function subText(w) {
-  if (!w) return chip('无订阅', '', '这个会话停下/等审批都不会叫醒 Grok（agent 主动 notify/ask 仍会）');
+  if (!w) return chip('无订阅', '', '这个会话停下/等审批都不会叫醒调度员（agent 主动 notify/ask 仍会）');
   const kinds = w.on.map((k) => (k === 'done' ? '做完' : k === 'attention' ? '等审批/提问' : k)).join(' + ');
   return el('span', {}, chip(kinds, 'blue'), ' ', el('span', { class: 'why' }, w.once ? '一次性' : '持续'));
 }
@@ -249,7 +324,8 @@ function renderSessions(data) {
   const lastAt = new Map();
   for (const e of data.events) if (e.sessionRef) lastAt.set(e.sessionRef, Math.max(lastAt.get(e.sessionRef) ?? 0, e.at));
   refs.sort((a, b) => (lastAt.get(b) ?? 0) - (lastAt.get(a) ?? 0));
-  const shown = hostFilter ? refs.filter((r) => hostOf(r) === hostFilter) : refs;
+  const shown = refs.filter((r) => sessionInParty(r, data.events));
+  $('partyNote').textContent = partyLabel(data);
 
   const body = $('sessions');
   body.replaceChildren();
@@ -283,10 +359,10 @@ function renderEvents(data) {
   const onlyWoke = $('onlyWoke').checked;
   const list = data.events.filter((e) =>
     (!selected || e.sessionRef === selected) &&
-    (!hostFilter || eventHost(e) === hostFilter) &&
+    eventInParty(e) &&
     (!hideBridge || !e.type.startsWith('bridge.')) &&
     (!onlyWoke || /woke/.test(e.wake || '')));
-  $('eventCount').textContent = `符合 ${list.length} / 最近 ${data.events.length} 条`;
+  $('eventCount').textContent = `符合 ${list.length} / 最近 ${data.events.length} 条` + (party ? ' · ' + partyLabel(data) : '');
   $('countEvents').textContent = `${data.events.length}`;
   const body = $('events');
   body.replaceChildren();
@@ -310,7 +386,7 @@ function renderLegend() {
 
 function render() {
   if (!last) return;
-  renderBridges(last);
+  renderParties(last);
   renderSessions(last);
   renderEvents(last);
 }
@@ -321,7 +397,7 @@ async function refresh() {
     last = await api('/api/overview?limit=300');
     $('error').hidden = true;
     $('hubState').replaceChildren(el('span', { class: 'dot on' }), `hub 运行中 · 端口 ${last.port}`);
-    $('webhookState').replaceChildren(last.webhookConfigured ? 'Grok webhook 已配置' : chip('Grok webhook 未配置', 'red'));
+    $('webhookState').replaceChildren(last.webhookConfigured ? '调度员 webhook 已配置' : chip('调度员 webhook 未配置', 'red'));
     $('refreshed').textContent = `刷新于 ${clock(last.now)}`;
     render();
     loadTitles(last.hosts).then(render, () => {});
@@ -340,6 +416,18 @@ $('sessionFilter').addEventListener('change', (e) => { selected = e.target.value
 $('hideBridge').addEventListener('change', () => { page.events = 0; render(); });
 $('onlyWoke').addEventListener('change', () => { page.events = 0; render(); });
 for (const b of document.querySelectorAll('#tabs button')) b.addEventListener('click', () => showTab(b.dataset.tab));
+function toggleLegend(open) {
+  const pop = $('legendPop');
+  const next = open ?? pop.hidden;
+  pop.hidden = !next;
+  $('legendBtn').setAttribute('aria-expanded', String(next));
+  try { sessionStorage.setItem('msgbox.legend', next ? '1' : ''); } catch { /* 忽略 */ }
+}
+$('legendBtn').addEventListener('click', () => toggleLegend());
+$('legendClose').addEventListener('click', () => toggleLegend(false));
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('legendPop').hidden) toggleLegend(false); });
+try { if (sessionStorage.getItem('msgbox.legend')) toggleLegend(true); } catch { /* 忽略 */ }
+
 showTab(tab);
 renderLegend();
 refresh();

@@ -98,6 +98,9 @@ function migrateSubscriptions(db) {
   // 每条事件的叫醒结论（woke / paused / no-interest …），供管理页解释「为什么叫醒或没叫醒」。
   const e = db.prepare('PRAGMA table_info(events)').all().map((c) => c.name);
   if (!e.includes('wake')) db.exec('ALTER TABLE events ADD COLUMN wake TEXT');
+  // 桥握手声明的角色（dispatcher / pm / builder…）；旧桥不带则为 null，按 host 默认映射。
+  const b = db.prepare('PRAGMA table_info(bridges)').all().map((c) => c.name);
+  if (!b.includes('role')) db.exec('ALTER TABLE bridges ADD COLUMN role TEXT');
 }
 
 function subscriptionOf(row) {
@@ -478,16 +481,17 @@ export class Store {
   }
 
   // ---- bridges ------------------------------------------------------------
-  upsertBridge({ bridgeId, host, version = null, capabilities = null, sessions = null, now = Date.now() }) {
+  upsertBridge({ bridgeId, host, version = null, capabilities = null, sessions = null, role = null, now = Date.now() }) {
     this.db
       .prepare(
-        `INSERT INTO bridges (bridgeId, host, version, capabilities, sessions, lastSeen, online)
-         VALUES (?, ?, ?, ?, ?, ?, 1)
+        `INSERT INTO bridges (bridgeId, host, version, capabilities, sessions, role, lastSeen, online)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1)
          ON CONFLICT(bridgeId) DO UPDATE SET
            host = excluded.host,
            version = excluded.version,
            capabilities = excluded.capabilities,
            sessions = excluded.sessions,
+           role = excluded.role,
            lastSeen = excluded.lastSeen,
            online = 1`,
       )
@@ -497,6 +501,7 @@ export class Store {
         version,
         capabilities == null ? null : JSON.stringify(capabilities),
         sessions == null ? null : JSON.stringify(sessions),
+        role,
         now,
       );
     return this.getBridge(bridgeId);
@@ -512,6 +517,7 @@ export class Store {
       version: row.version ?? null,
       capabilities: parseJson(row.capabilities, null),
       sessions: parseJson(row.sessions, null),
+      role: row.role ?? null,
       lastSeen: row.lastSeen,
       online: Boolean(row.online),
     };
@@ -528,6 +534,7 @@ export class Store {
         version: row.version ?? null,
         capabilities: parseJson(row.capabilities, null),
         sessions: parseJson(row.sessions, null),
+        role: row.role ?? null,
         lastSeen: row.lastSeen,
         online: Boolean(row.online),
       }));

@@ -47,17 +47,19 @@ msgbox read <session> [--messages] [--limit <n>]   默认摘要视图；--messag
 msgbox brief <session>                             进展快照：阶段（running/waiting-you/paused/stopped）、后台任务、最后一段回复及时间、之后的工具调用
 msgbox create --host <h> (--prompt <t> | --prompt-file <p> | --prompt -)
             [--project <id>] [--model <id>] [--mode <build|guarded|yolo>]
-            [--notify-on <done,attention>]
+            [--notify-on <done,attention>] [--from <称呼>] [--no-identity]
             新建会话并提交首条 prompt；--mode 与 --project 互斥
 msgbox send <session> (--prompt <t> | --prompt-file <p> | --prompt -)
-            [--model <id>] [--notify-on <done,attention>]  续发到已有会话
+            [--model <id>] [--notify-on <done,attention>] [--from <称呼>] [--no-identity]  续发到已有会话
+            （create/send 正文末尾由 hub 附身份说明，见 §5½）
 msgbox mode <session> <build|guarded|yolo>          切换插件项目会话的权限模式
 msgbox wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any]
 msgbox wait <session> --command <commandId> [--timeout <ms>]  无需 JSON 等宿主操作
 msgbox task <taskId>                               查单个任务当前状态
-msgbox watch <session> [--on <done,attention>] [--once]  订阅：会话做完/等处理时叫醒 Grok
+msgbox watch <session> [--on <done,attention>] [--once]  订阅：会话做完/等处理时叫醒调度员
 msgbox unwatch <session>                           取消订阅
 msgbox watches                                     列出全部订阅
+msgbox whoami                                      我是谁、各方称呼（含别名）与在线情况
 msgbox events [--since <id>]                       事件历史（持久化递增 ID）
 msgbox ask "<问题>" [--session <session>]          宿主 agent 主动提问，等 Grok 决定
 msgbox notify "<内容>" [--session <session>]       宿主 agent 主动汇报/定时回调，不要求决定
@@ -167,6 +169,21 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 
 要点：`msgbox create/send` 退出码 0 且 `status:"done"` 只说明**拿到了桥回执**；回执是不是 `accepted` 要看 `result`。`done ≠ 执行完成`。
 
+## 5½. 各方身份与称呼
+
+角色表在 `src/roles.js`，hub 是唯一来源：
+
+| 正式称呼 | 别名（容错识别用） | 宿主 |
+|---|---|---|
+| 调度员 | 调度bot、调度 bot、Grok bot、Grok、调度 | grok（经 webhook 叫醒，没有桥） |
+| 产品经理 | PM、Claude Code、Claude | claude |
+| 施工方 | ZCode、施工 | zcode |
+
+- `msgbox whoami`（`GET /api/whoami`）：调用方的角色（按 `ZCODE_SESSION_ID` / `CLAUDECODE` 推断宿主）＋整张角色表与各宿主在线情况。
+- 桥在 `/bridge/hello` 带 `role`（必须是表内角色 id：`dispatcher`/`pm`/`builder`），没带或不认识的按 host 默认映射；`/api/hosts`、`/api/overview` 里每个桥都带 `role`。zcode-bridge 0.3.6、msgbox-claude-bridge 0.3.1 起声明角色。
+- **转发身份说明**：`create`/`send` 的正文末尾由 hub 附一段 `[msgbox] 这条消息由<发送方>经 msgbox 转发，你在 msgbox 里的身份是<收件方>`，并给出回报方式（ZCode：`notify`/`ask`/`whoami` 的完整命令；Claude：`msgbox_notify`/`msgbox_ask` 工具）。已附过的不重复附；`--no-identity`（`identity:false`）单条关闭；hub 选项 `identityFooter:false` 全局关闭。
+- 发送方：`--from <称呼>`（正式名/别名/id 都认，不认识报 `invalid-input`）；不写时按调用环境推断，推断不出按调度员。
+
 ## 6. 叫醒规则：只按用户的要求
 
 叫醒 Grok 只有两条路，都要用户明确要求过（2026-11-18 起；此前“派过活就叫醒、等审批一律叫醒”的规则已取消）：
@@ -250,9 +267,10 @@ node C:\1projects\message_box\msgbox\bin\msgbox.mjs serve
 
 只读的网页，用来查看和判断问题：
 
-- **桥**：各插件在不在线、版本、最后心跳。
+- **各方（左侧栏）**：调度员（别名、webhook 是否配置、最近一次叫醒、最近推送是否失败），以及产品经理、施工方各自的插件在不在线、版本、最后心跳。点一方，会话和事件都只看与它有关的；再点一次取消。窄屏时侧栏叠到上面。
 - **会话**：每个会话现在是在跑、暂停等后台、已停下还是等你处理；订阅了什么；最近一次叫醒结论。点一行只看它的事件。
-- **事件时间线**：新的在上，每条写明 hub 的结论：叫醒了 Grok，或为什么没叫醒（暂停、没订阅、已去重、合并、推送失败……），页底有对照说明。
+- **事件时间线**：新的在上，每条写明 hub 的结论：叫醒了调度员，或为什么没叫醒（暂停、没订阅、已去重、合并、推送失败……）。
+- **怎么读**：右上角按钮打开一张悬浮小卡片，列出所有结论的含义，可以一直开着对照，Esc 或 × 关闭。
 
 页面本身不含数据、不需要令牌；数据经 `/api/overview` 带令牌读取。令牌从链接 `#token=` 读入当前标签页后立即从地址栏抹掉（`#` 后的内容不会发给服务器）。
 
