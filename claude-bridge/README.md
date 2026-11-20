@@ -19,6 +19,7 @@ Claude Code 桌面端插件（hooks 模块），把 Claude 会话接到本机 ms
 | `send` | `send_message` | 会话忙时排队；未打开的会话也能送达；对方看到“来自 <值班会话标题>” |
 | `send --model <id>` | `set_session_model` → `send_message` | 先切目标会话的模型（从下一轮起生效），再发消息；切换被拒（`model-denied`）或模型名无效（`model-invalid`，附可用列表）时不发 |
 | `models` | `set_session_model`（无效 id） | 桌面端没有列模型的工具：用一个不存在的 id 问一次，从报错里取模型选择器的列表，不改任何会话 |
+| `rename` | `set_session_title` | 0.3.2+。app 自动起的标题直接改；用户自己起过的标题需要用户批准，插件弹不出批准框，回 `rename-denied` |
 | `create` | 不支持 | 见下 |
 
 ## 已知限制

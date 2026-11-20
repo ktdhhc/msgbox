@@ -113,6 +113,7 @@ export const ACTIONS = Object.freeze({
   PROJECTS: 'projects',
   MODELS: 'models',
   MODE: 'mode',
+  RENAME: 'rename',
   READ: 'read',
   CREATE: 'create',
   SEND: 'send',
@@ -131,6 +132,15 @@ const MODE_SET = new Set(MODES);
 
 export function isValidMode(value) {
   return typeof value === 'string' && MODE_SET.has(value);
+}
+
+// ---- 会话改名 ---------------------------------------------------------------
+// 标题：去首尾空白后 1–200 字（宿主上限 1024，这里收紧），不含控制字符和换行。
+export const TITLE_MAX = 200;
+export function isValidTitle(value) {
+  if (typeof value !== 'string') return false;
+  const t = value.trim();
+  return t.length > 0 && [...t].length <= TITLE_MAX && !/[\u0000-\u001f\u007f]/.test(t);
 }
 
 // ---- 事件类型 -------------------------------------------------------------
@@ -479,6 +489,11 @@ export function validateCallInput(action, input) {
       if (!isValidMode(input.mode)) return ERRORS.INVALID_INPUT;
       return null;
     }
+    case ACTIONS.RENAME: {
+      if (!isSafeSessionRef(input.session)) return ERRORS.INVALID_INPUT;
+      if (!isValidTitle(input.title)) return ERRORS.INVALID_INPUT;
+      return null;
+    }
     case ACTIONS.WAIT: {
       if (!Array.isArray(input.operations) || input.operations.length === 0) {
         return ERRORS.INVALID_INPUT;
@@ -535,7 +550,7 @@ export function isValidHostOperationRef(op) {
  *  - list/projects/create/models：null（host 级动作，任意桥可领）。
  */
 export function sessionRefForAction(action, input) {
-  if (action === ACTIONS.SEND || action === ACTIONS.READ || action === ACTIONS.MODE) {
+  if (action === ACTIONS.SEND || action === ACTIONS.READ || action === ACTIONS.MODE || action === ACTIONS.RENAME) {
     return isSafeSessionRef(input?.session) ? input.session : null;
   }
   if (action === ACTIONS.WAIT && Array.isArray(input?.operations)) {

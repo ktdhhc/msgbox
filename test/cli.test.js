@@ -527,6 +527,37 @@ test('票04 mode 非法 mode / 非法 session / 缺参：CLI 受控参数错，�
   }
 });
 
+test('rename 命令：--title 去首尾空白后透传；非法标题、缺参、非法会话受控报错，不建任务', async () => {
+  const seen = [];
+  const env = await startCliEnv({
+    handlers: { rename: (task) => { seen.push(task.input); return { ok: true, result: { status: 'applied' } }; } },
+  });
+  try {
+    const ok = await runCli(['rename', 'zcode:s9', '--title', '  票 04 验收  '], { dataDir: env.dataDir });
+    assert.equal(ok.code, 0);
+    const j = parseSingleJson(ok);
+    assert.equal(j.status, 'done');
+    assert.equal(j.result.status, 'applied');
+    assert.deepEqual(seen, [{ session: 'zcode:s9', title: '票 04 验收' }]);
+
+    for (const args of [
+      ['rename', 'zcode:s1'],
+      ['rename', 'zcode:s1', '--title', '   '],
+      ['rename', 'zcode:s1', '--title', 'a\nb'],
+      ['rename', 'zcode:s1', '--title', 'x'.repeat(201)],
+      ['rename', 'nocolon', '--title', 'x'],
+      ['rename', '--title', 'x'],
+    ]) {
+      const r = await runCli(args, { dataDir: env.dataDir });
+      assert.equal(r.code, 1, JSON.stringify(args));
+      assert.equal(parseSingleJson(r).error.code, 'invalid-input');
+    }
+    assert.equal(seen.length, 1);
+  } finally {
+    await env.stop();
+  }
+});
+
 // 票04 的 yolo 授权错误码端到端断言见文件末尾「票04 接缝」用例：
 // 用正式桥（CLI→正式桥→假 ctx）隔离复现，覆盖 create --mode yolo 与 mode 的
 // not-declared/not-granted，避免假桥绕过对端导致漏网。

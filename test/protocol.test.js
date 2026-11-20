@@ -231,3 +231,18 @@ test('默认常量与 newRequestId', () => {
   const b = newRequestId();
   assert.notEqual(a, b);
 });
+
+test('rename 校验：会话引用合法、标题去空白后 1–200 字且不含控制字符；派发按会话路由', async () => {
+  const { validateCallInput, sessionRefForAction, isValidTitle } = await import('../src/protocol.js');
+  assert.equal(validateCallInput('rename', { session: 'zcode:s1', title: '票 04' }), null);
+  for (const input of [
+    { session: 'zcode:s1' },
+    { session: 'zcode:s1', title: '  ' },
+    { session: 'zcode:s1', title: 'a\nb' },
+    { session: 'zcode:s1', title: 'x'.repeat(201) },
+    { session: 'bad', title: 'x' },
+    { session: 'zcode:s1', title: 3 },
+  ]) assert.equal(validateCallInput('rename', input), 'invalid-input', JSON.stringify(input));
+  assert.equal(isValidTitle('😀'.repeat(200)), true, '按字符数不按 UTF-16 码元');
+  assert.equal(sessionRefForAction('rename', { session: 'claude:local_x', title: 't' }), 'claude:local_x');
+});

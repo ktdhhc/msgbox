@@ -25,6 +25,7 @@ import {
   isSafeSessionRef,
   isTerminalStatus,
   isValidMode,
+  isValidTitle,
   parseWatchKinds,
 } from './protocol.js';
 import { resolveRole, roleForHost } from './roles.js';
@@ -36,7 +37,7 @@ const USAGE =
   'read <session> [--messages | --activity [--debug]] [--limit <n>] | brief <session> | ' +
   'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] [--notify-on <done,attention>] [--from <角色>] [--no-identity] | ' +
   'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--notify-on <done,attention>] [--from <角色>] [--no-identity] | ' +
-  'mode <session> <build|guarded|yolo> | ' +
+  'mode <session> <build|guarded|yolo> | rename <session> --title <新名字> | ' +
   'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | ' +
   'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
   'watch <session> [--on <done,attention>] [--once] | unwatch <session> | watches | events [--since <id>] | ' +
@@ -46,11 +47,11 @@ const USAGE =
 const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
   'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session', 'command',
-  'on', 'notify-on', 'from',
+  'on', 'notify-on', 'from', 'title',
 ]);
 
 const COMMANDS = Object.freeze([
-  'status', 'hosts', 'projects', 'models', 'list', 'read', 'brief', 'create', 'send', 'mode',
+  'status', 'hosts', 'projects', 'models', 'list', 'read', 'brief', 'create', 'send', 'mode', 'rename',
   'wait', 'task', 'watch', 'unwatch', 'watches', 'events', 'ask', 'notify', 'ui', 'whoami',
 ]);
 
@@ -646,6 +647,24 @@ async function cmdMode(conn, flags, positional) {
   return r.exitCode;
 }
 
+/** rename <session> --title <新名字> → /api/call action=rename；host 由会话前缀派生。 */
+async function cmdRename(conn, flags, positional) {
+  if (positional.length !== 1) return emitError(ERRORS.INVALID_INPUT);
+  const [session] = positional;
+  const title = typeof flags.title === 'string' ? flags.title.trim() : '';
+  if (!isSafeSessionRef(session) || !isValidTitle(title)) return emitError(ERRORS.INVALID_INPUT);
+  const host = session.slice(0, session.indexOf(':'));
+  const waitMs = callWaitMs();
+  const r = await callHub(conn, {
+    method: 'POST',
+    route: '/api/call',
+    body: { host, action: 'rename', input: { session, title }, waitMs },
+    timeoutMs: waitMs + 5_000,
+  });
+  emit(r.body);
+  return r.exitCode;
+}
+
 // ---- wait（主管裁定：taskId 只等 RPC 回执；operation 原样传桥）-------------
 
 /**
@@ -821,6 +840,8 @@ export async function run(args = []) {
       return cmdCall(conn, flags, positional, 'send');
     case 'mode':
       return cmdMode(conn, flags, positional);
+    case 'rename':
+      return cmdRename(conn, flags, positional);
     case 'wait':
       return cmdWait(conn, flags, positional);
     case 'task':

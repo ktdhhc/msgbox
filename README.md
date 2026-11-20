@@ -53,6 +53,7 @@ msgbox send <session> (--prompt <t> | --prompt-file <p> | --prompt -)
             [--model <id>] [--notify-on <done,attention>] [--from <称呼>] [--no-identity]  续发到已有会话
             （create/send 正文末尾由 hub 附身份说明，见 §5½）
 msgbox mode <session> <build|guarded|yolo>          切换插件项目会话的权限模式
+msgbox rename <session> --title <新名字>             改会话标题（ZCode 桥 0.3.8+、Claude 桥 0.3.2+）
 msgbox wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any]
 msgbox wait <session> --command <commandId> [--timeout <ms>]  无需 JSON 等宿主操作
 msgbox task <taskId>                               查单个任务当前状态
@@ -109,6 +110,8 @@ Claude 宿主（桥 0.2.0 起）同样支持 `models --host claude` 与 `send --
 msgbox create --host zcode --prompt "build it" --mode guarded
 msgbox mode zcode:s1 yolo
 ```
+
+- `rename`：改会话标题，去首尾空白后 1–200 字，不能有换行。ZCode 回执 `status` 为 `applied`（已改）/ `rejected`（宿主拒收，带 `reason`）/ `unknown`；不重试。ZCode 版本没开放改名接口时报 `unsupported`。Claude 会话：标题是 app 自动起的直接改；用户自己起过的标题需要用户批准，插件弹不出批准框，回执 `failed` + `rename-denied`，请用户在桌面端手动改。
 
 测试钩子：`MSGBOX_CALL_WAIT_MS` 可把 CLI 提交等待缩短（见 §7 隔离测试）。
 

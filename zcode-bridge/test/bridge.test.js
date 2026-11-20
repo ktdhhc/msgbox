@@ -88,12 +88,12 @@ function rowOf(sessionId, status, extra = {}) {
 
 // ---- 03.1 清单 ----------------------------------------------------------------
 
-test('03.1+票04 清单与本地市场：0.3.7、fullAccess、rows:4，三处版本一致', () => {
+test('03.1+票04 清单与本地市场：0.3.8、fullAccess、rows:4，三处版本一致', () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8'),
   );
   assert.equal(manifest.name, 'msgbox-bridge');
-  assert.equal(manifest.version, '0.3.7');
+  assert.equal(manifest.version, '0.3.8');
   assert.equal(manifest.extension.main, 'extension.mjs');
   assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
   // 依据：上游 EXTENSION_PROTOCOL_VERSIONS = { sessions:1, rows:4 }；isProtocolCompatible
@@ -110,12 +110,12 @@ test('03.1+票04 清单与本地市场：0.3.7、fullAccess、rows:4，三处版
   assert.equal(market.name, 'msgbox-local');
   const entry = market.plugins.find((p) => p.name === 'msgbox-bridge');
   assert.ok(entry, 'marketplace lists msgbox-bridge');
-  assert.equal(entry.version, '0.3.7');
+  assert.equal(entry.version, '0.3.8');
   assert.equal(entry.source, './plugins/msgbox-bridge');
 
   // 桥内报告版本与清单一致。
   const extSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'extension.mjs'), 'utf8');
-  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.7['"]/);
+  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.8['"]/);
 });
 
 // ---- 03.2 连接生命周期 ----------------------------------------------------------
@@ -127,7 +127,7 @@ test('03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→r
     const bridgeRow = env.hub.hub.getBridge('zcode-bridge');
     assert.equal(bridgeRow.online, true);
     assert.equal(bridgeRow.host, 'zcode');
-    assert.equal(bridgeRow.version, '0.3.7');
+    assert.equal(bridgeRow.version, '0.3.8');
     assert.equal(bridgeRow.role, 'builder');
     // hosts 报告 = 清单声明的能力（非已授权状态）；fullAccess 声明后仍需重新授权。
     assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
@@ -1417,5 +1417,36 @@ test('0.3.7 握手带 hostPid；ZCode 重启后 hub 回 hostStartedAt，桥数�
     if (bridge) await bridge.stop();
     clearInterval(ticker);
     await hub.stop();
+  }
+});
+
+test('0.3.8 rename→renameSession：sessionId 去前缀、title/requestId 透传；宿主拒收如实带回；没有该方法报 unsupported', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    const submit = (session, title) => env.hub.hub.submitTask({ host: 'zcode', action: 'rename', input: { session, title }, sessionRef: session });
+    const t1 = submit('zcode:sess_r1', '票 04 右栏外壳');
+    await waitFor(() => env.hub.hub.getTask(t1.taskId).status === 'done', 'rename done');
+    const call = env.fake.calls.find((c) => c.method === 'renameSession');
+    assert.deepEqual(call.input, { sessionId: 'sess_r1', title: '票 04 右栏外壳', requestId: t1.requestId });
+    const d1 = env.hub.hub.getTask(t1.taskId);
+    assert.equal(d1.ok, true);
+    assert.deepEqual(d1.result, { status: 'applied', requestId: t1.requestId, session: 'zcode:sess_r1' });
+
+    env.fake.setBehavior('renameSession', (input) => ({ status: 'rejected', requestId: input.requestId, reason: 'proto.sessionNotFound' }));
+    const t2 = submit('zcode:sess_r2', 'x');
+    await waitFor(() => env.hub.hub.getTask(t2.taskId).status === 'done', 'rename rejected');
+    assert.equal(env.hub.hub.getTask(t2.taskId).result.status, 'rejected');
+    assert.equal(env.hub.hub.getTask(t2.taskId).result.reason, 'proto.sessionNotFound');
+    assert.equal(env.fake.calls.filter((c) => c.method === 'renameSession').length, 2, '改名不重试');
+
+    delete env.fake.sessions.renameSession;
+    const t3 = submit('zcode:sess_r3', 'y');
+    await waitFor(() => ['done', 'failed'].includes(env.hub.hub.getTask(t3.taskId).status), 'rename unsupported');
+    const d3 = env.hub.hub.getTask(t3.taskId);
+    assert.equal(d3.ok, false);
+    assert.equal(d3.errorCode, 'unsupported');
+  } finally {
+    await env.teardown();
   }
 });

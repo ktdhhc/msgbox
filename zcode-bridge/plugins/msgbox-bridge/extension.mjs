@@ -1,4 +1,4 @@
-// msgbox-bridge v0.3.7 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+// msgbox-bridge v0.3.8 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
 //
 // 与 0.1.0 测试桥的区别（票据 03）：
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
@@ -33,6 +33,8 @@
 //  - 0.3.7：握手带 hostPid（ZCode 主进程 pid = 插件进程的 ppid；插件更新只换插件进程，
 //    主进程不变）。hub 发现 pid 变了就认定 ZCode 重启过，回 hostStartedAt；之后数后台
 //    任务时，早于它启动的一律不算（重启已把它们杀掉）。
+//  - 0.3.8：rename → ctx.sessions.renameSession({sessionId, title, requestId})；
+//    宿主没有这个方法时报 unsupported。
 //  - 日志只含动作、受控错误码与耗时；绝不记录 prompt/会话正文/令牌/
 //    宿主自由文本 reason/异常原文。
 //
@@ -48,7 +50,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.3.7';
+const PLUGIN_VERSION = '0.3.8';
 const ROLE = 'builder'; // 本宿主在 msgbox 里的角色：施工方
 const SESSION_NOT_FOUND = 'proto.sessionNotFound'; // 宿主冷会话拒收码（0.3.5 实测）
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
@@ -710,6 +712,20 @@ export function createBridge(ctx, options = {}) {
       : res;
   }
 
+  // rename → ctx.sessions.renameSession；回执 {status:'applied'|'rejected'|'unknown', requestId, reason?}。
+  async function runRename(task, input) {
+    const title = reqString(input.title).trim();
+    if (!title) throw controlled(CODE.INVALID_INPUT);
+    if (typeof ctx.sessions?.renameSession !== 'function') throw controlled('unsupported');
+    const res = await callSession('renameSession', {
+      sessionId: toSessionId(reqString(input.session)),
+      title,
+      requestId: reqString(task.requestId),
+    });
+    const out = res && typeof res === 'object' ? res : { status: 'unknown' };
+    return { ...out, requestId: typeof out.requestId === 'string' ? out.requestId : task.requestId, session: toHostSessionRef(toSessionId(input.session)) };
+  }
+
   function waitOperationOf(op) {
     if (!op || typeof op !== 'object') throw controlled(CODE.INVALID_INPUT);
     const commandId = optString(op.commandId);
@@ -759,6 +775,8 @@ export function createBridge(ctx, options = {}) {
         return runSend(task, input);
       case 'mode':
         return runMode(task, input);
+      case 'rename':
+        return runRename(task, input);
       case 'wait':
         return runWait(input);
       default:

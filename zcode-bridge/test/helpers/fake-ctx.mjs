@@ -14,6 +14,7 @@ const SESSION_METHODS = [
   'sendToSession',
   'setPermissionMode',
   'readRows',
+  'renameSession',
 ];
 
 const clone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
@@ -70,6 +71,7 @@ const DEFAULT_BEHAVIORS = {
     delivery: 'start_now',
   }),
   setPermissionMode: (input) => ({ status: input.mode === 'build' ? 'unchanged' : 'accepted' }),
+  renameSession: (input) => ({ status: 'applied', requestId: input.requestId }),
   readRows: () => ({ logEpoch: 'e1', revision: 1, rows: [], hasMore: false }),
 };
 
@@ -127,7 +129,7 @@ export function createFakeCtx(options = {}) {
   return {
     extension: {
       id: 'msgbox-bridge',
-      version: '0.3.7',
+      version: '0.3.8',
       path: options.path ?? '<fake-path>',
       dataPath: options.dataPath ?? '<fake-dataPath>',
     },

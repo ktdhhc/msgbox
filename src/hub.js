@@ -635,7 +635,7 @@ export function createHub(options = {}) {
       const hasMode = task.input && typeof task.input === 'object' && task.input.mode != null;
       let errorCode = null;
       if (!ok) {
-        if (task.action === ACTIONS.MODE && isControlledCode(reportedCode)) {
+        if ((task.action === ACTIONS.MODE || task.action === ACTIONS.RENAME) && isControlledCode(reportedCode)) {
           errorCode = reportedCode;
         } else if (
           task.action === ACTIONS.CREATE && hasMode

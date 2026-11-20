@@ -48,7 +48,7 @@ msgbox send zcode:s1 --prompt "..." --model <id>
 
 `--model <id>` 取自 `models` 返回的 `id` 字段，**原样填入**（ZCode 形如 `<providerId>/<modelId>`，modelId 内可能含 `/`，不要拆）。桥调无参模型列表，`--query` 只是 CLI 侧过滤。
 
-Claude 会话也可以：`msgbox models --host claude` 列出桌面端可选模型（如 `claude-sonnet-5-5`），`msgbox send claude:<id> --prompt-file … --model <id>` 先换模型再发消息（从这一条起生效）。切换被拒回执 `model-denied`，id 无效回执 `model-invalid` 并附可用列表。Claude 不能 `create`、不能 `mode`。
+Claude 会话也可以：`msgbox models --host claude` 列出桌面端可选模型（如 `claude-sonnet-5-5`），`msgbox send claude:<id> --prompt-file … --model <id>` 先换模型再发消息（从这一条起生效）。切换被拒回执 `model-denied`，id 无效回执 `model-invalid` 并附可用列表。Claude 不能 `create`、不能 `mode`，但能 `rename`。
 
 ## 建会话与权限模式（票04）
 
@@ -64,6 +64,14 @@ msgbox mode <session> <build|guarded|yolo>
 - `yolo` 需要插件清单声明 `sessions.fullAccess` 并经用户授权；未声明 `not-declared`、声明未授权 `not-granted`。0.2.1 新增 fullAccess 后旧授权回到待授权状态，需在 ZCode 里**重新授权**后 yolo 才可用。
 - **`create --mode` 与 `--project` 互斥**：带 `--mode` 必须省略 `--project`，否则报 `mode-requires-plugin-project`（省略 `--project` 即落在插件项目）。不带 `--mode` 的显式 `--project` 旧用法保留。
 - 已知限制：切换模式不改写已提交的输入；宿主/手机输入框不跟随插件切换，用户从界面再发消息会把会话模式改回输入框显示的模式。
+
+## 改会话标题
+
+```
+msgbox rename <session> --title "<新名字>"
+```
+
+- `rename`：改会话标题，去首尾空白后 1–200 字，不能有换行。ZCode 回执 `status` 为 `applied`（已改）/ `rejected`（宿主拒收，带 `reason`）/ `unknown`；不重试。ZCode 版本没开放改名接口时报 `unsupported`。Claude 会话：标题是 app 自动起的直接改；用户自己起过的标题需要用户批准，插件弹不出批准框，回执 `failed` + `rename-denied`，请用户在桌面端手动改。
 
 ## 等待：三种写法（票05）
 

@@ -9,6 +9,8 @@ import type { Register } from 'claude-code'
 //     when a permission dialog is about to be shown;
 //   - gives the model two tools, msgbox_notify / msgbox_ask, that wake the 调度员 (dispatcher, the Grok bot) through the hub.
 //   - 0.3.1: hello declares role 'pm' (产品经理); tool texts use the 调度员 name with its aliases.
+//   - 0.3.2: rename → set_session_title. A title the user set themselves needs their approval,
+//     which plugin code cannot show, so that comes back as `deny` → failed / rename-denied.
 // The duty session (chosen with /msgbox-duty) also pulls hub tasks for host `claude` and runs them
 // with the desktop's own session tools: list / projects / read / send. Only one copy pulls, so a
 // host-level task never runs in a random session.
@@ -18,7 +20,7 @@ import type { Register } from 'claude-code'
 //
 // Never logs prompts, transcripts or the hub token.
 
-const VERSION = '0.3.1'
+const VERSION = '0.3.2'
 // This host's role in msgbox (see msgbox/src/roles.js): 产品经理.
 const ROLE = 'pm'
 const HOST = 'claude'
@@ -235,6 +237,19 @@ async function runSend($: any, input: any) {
   return { status: 'failed', reason: 'not-delivered', detail: text.slice(0, 200) }
 }
 
+async function runRename($: any, input: any) {
+  const id = stripHost(input.session)
+  const title = cleanText(input.title).trim()
+  if (!id || !title) return { status: 'failed', reason: 'invalid-input' }
+  const res = await $.tool.call({ tool: 'mcp__ccd_session_mgmt__set_session_title', session_id: id, title })
+  if (res?.deny !== undefined) return { status: 'failed', reason: 'rename-denied', detail: String(res.deny).slice(0, 200) }
+  const text = toolText(res)
+  if (res?.isError === true || /not found|no session|unknown session|declined|cannot/i.test(text)) {
+    return { status: 'failed', reason: 'not-renamed', detail: text.slice(0, 200) }
+  }
+  return { status: 'applied', session: `${HOST}:${id}` }
+}
+
 async function runTask($: any, task: any): Promise<{ ok: boolean; result: unknown }> {
   const input = task.input ?? {}
   switch (task.action) {
@@ -243,6 +258,7 @@ async function runTask($: any, task: any): Promise<{ ok: boolean; result: unknow
     case 'read': return { ok: true, result: await runRead($, input) }
     case 'models': return { ok: true, result: await runModels($) }
     case 'send': { const r = await runSend($, input); return { ok: r.status === 'accepted', result: r } }
+    case 'rename': { const r = await runRename($, input); return { ok: r.status === 'applied', result: r } }
     case 'create':
       return {
         ok: false,
