@@ -88,12 +88,12 @@ function rowOf(sessionId, status, extra = {}) {
 
 // ---- 03.1 清单 ----------------------------------------------------------------
 
-test('03.1+票04 清单与本地市场：0.3.4、fullAccess、rows:4，三处版本一致', () => {
+test('03.1+票04 清单与本地市场：0.3.5、fullAccess、rows:4，三处版本一致', () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8'),
   );
   assert.equal(manifest.name, 'msgbox-bridge');
-  assert.equal(manifest.version, '0.3.4');
+  assert.equal(manifest.version, '0.3.5');
   assert.equal(manifest.extension.main, 'extension.mjs');
   assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
   // 依据：上游 EXTENSION_PROTOCOL_VERSIONS = { sessions:1, rows:4 }；isProtocolCompatible
@@ -110,12 +110,12 @@ test('03.1+票04 清单与本地市场：0.3.4、fullAccess、rows:4，三处版
   assert.equal(market.name, 'msgbox-local');
   const entry = market.plugins.find((p) => p.name === 'msgbox-bridge');
   assert.ok(entry, 'marketplace lists msgbox-bridge');
-  assert.equal(entry.version, '0.3.4');
+  assert.equal(entry.version, '0.3.5');
   assert.equal(entry.source, './plugins/msgbox-bridge');
 
   // 桥内报告版本与清单一致。
   const extSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'extension.mjs'), 'utf8');
-  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.4['"]/);
+  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.5['"]/);
 });
 
 // ---- 03.2 连接生命周期 ----------------------------------------------------------
@@ -127,7 +127,7 @@ test('03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→r
     const bridgeRow = env.hub.hub.getBridge('zcode-bridge');
     assert.equal(bridgeRow.online, true);
     assert.equal(bridgeRow.host, 'zcode');
-    assert.equal(bridgeRow.version, '0.3.4');
+    assert.equal(bridgeRow.version, '0.3.5');
     // hosts 报告 = 清单声明的能力（非已授权状态）；fullAccess 声明后仍需重新授权。
     assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
 
@@ -1294,4 +1294,73 @@ test('0.3.4 拖动对齐实况：早先启动的子 agent 被挤出最近一页�
   // 宿主不支持 beforeRowId（每次都回同一页）：不死循环，行不重复。
   const same = await readRowsDeep(async () => ({ rows: all.slice(-200), hasMore: true }), 's1');
   assert.equal(same.rows.length, 200);
+});
+
+test('0.3.5 冷会话：send 被拒 proto.sessionNotFound → 桥 readRows 唤醒，hub 重试送达', async () => {
+  // 照实测：ZCode 重启后没打开过的会话，send 一直拒；readSession 唤不醒，readRows 能。
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    let warm = false;
+    env.fake.setBehavior('readRows', (input) => {
+      warm = true;
+      return { logEpoch: 'e1', revision: 1, rows: [], hasMore: false, limit: input.limit };
+    });
+    env.fake.setBehavior('sendToSession', (input) => ({
+      requestId: input.requestId,
+      session: { kind: 'app', sessionId: input.sessionId, workspacePath: 'C:\w' },
+      admission: warm ? 'accepted' : 'rejected',
+      delivery: warm ? 'start_now' : 'none',
+      ...(warm ? {} : { reason: 'proto.sessionNotFound' }),
+    }));
+    const task = env.hub.hub.submitTask({
+      host: 'zcode',
+      action: 'send',
+      input: { session: 'zcode:sess_cold', prompt: 'p' },
+      sessionRef: 'zcode:sess_cold',
+    });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'warmed send done');
+    const methods = env.fake.calls.map((c) => c.method);
+    assert.deepEqual(methods, ['sendToSession', 'readRows', 'sendToSession']);
+    assert.deepEqual(env.fake.calls[1].input, { sessionId: 'sess_cold', limit: 1 });
+    const done = env.hub.hub.getTask(task.taskId);
+    assert.equal(done.ok, true);
+    assert.equal(done.retries, 1);
+    assert.equal(countLog(env.fake, 'cold-session-warmed'), 1);
+    assert.equal(done.result.warmed, undefined, 'final accepted receipt is the retry, not the warmed rejection');
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('0.3.5 其他拒绝原因不读 readRows；唤醒失败不影响回执', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    env.fake.setBehavior('readRows', () => {
+      throw Object.assign(new Error('gone'), { code: 'not-found' });
+    });
+    env.fake.setBehavior('sendToSession', (input) => ({
+      requestId: input.requestId,
+      session: { kind: 'app', sessionId: input.sessionId, workspacePath: 'C:\w' },
+      admission: 'rejected',
+      delivery: 'none',
+      reason: input.sessionId === 'sess_gone' ? 'proto.sessionNotFound' : 'busy',
+    }));
+    const a = env.hub.hub.submitTask({
+      host: 'zcode', action: 'send', input: { session: 'zcode:sess_busy', prompt: 'p' }, sessionRef: 'zcode:sess_busy',
+    });
+    await waitFor(() => env.hub.hub.getTask(a.taskId).status === 'failed', 'busy exhausted');
+    assert.equal(env.fake.calls.filter((c) => c.method === 'readRows').length, 0);
+    const b = env.hub.hub.submitTask({
+      host: 'zcode', action: 'send', input: { session: 'zcode:sess_gone', prompt: 'p' }, sessionRef: 'zcode:sess_gone',
+    });
+    await waitFor(() => env.hub.hub.getTask(b.taskId).status === 'failed', 'gone exhausted');
+    const failed = env.hub.hub.getTask(b.taskId);
+    assert.equal(failed.result.reason, 'proto.sessionNotFound');
+    assert.equal(failed.result.warmed, undefined);
+    assert.ok(countLog(env.fake, 'cold-session-warm-failed') >= 1);
+  } finally {
+    await env.teardown();
+  }
 });

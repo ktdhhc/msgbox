@@ -1,4 +1,4 @@
-// msgbox-bridge v0.3.3 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+// msgbox-bridge v0.3.5 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
 //
 // 与 0.1.0 测试桥的区别（票据 03）：
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
@@ -26,6 +26,8 @@
 //  - 0.3.4：数后台任务时按 beforeRowId 往回翻页（最多 15 页×200 行），不再只看
 //    最近 200 行——长会话里早先启动、仍在跑的子 agent 会被挤出最近一页而漏算成 0。
 //    read --activity 回执多一个 rowsScanned。
+//  - 0.3.5：send 被拒且 reason=proto.sessionNotFound（ZCode 重启后没打开过的冷会话）
+//    时先 readRows 读一行把会话唤醒，回执带 warmed:true；hub 的冷启动重试随后送达。
 //  - 日志只含动作、受控错误码与耗时；绝不记录 prompt/会话正文/令牌/
 //    宿主自由文本 reason/异常原文。
 //
@@ -41,7 +43,8 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.3.4';
+const PLUGIN_VERSION = '0.3.5';
+const SESSION_NOT_FOUND = 'proto.sessionNotFound'; // 宿主冷会话拒收码（0.3.5 实测）
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
 const CAPABILITIES = ['sessions.read', 'sessions.write', 'sessions.fullAccess'];
@@ -80,6 +83,7 @@ const TIMINGS = Object.freeze({
   waitMaxMs: 60_000, // waitSessions 单次上限（宿主硬上限 300s，桥限 60s）
   maxInFlight: 4, // 与宿主 per-plugin wait 并发上限一致
   idleRowsTimeoutMs: 8_000, // 停下时往回翻 readRows 数后台任务的总上限
+  warmTimeoutMs: 10_000, // send 撞上冷会话时 readRows 唤醒的上限
   stopGraceMs: 1_000, // deactivate 等待在途执行收尾的最长时间（waitSessions 跨 RPC 不可取消）
 });
 
@@ -646,7 +650,34 @@ export function createBridge(ctx, options = {}) {
     const model = optString(input.model);
     if (model !== undefined) out.model = model;
     const res = await callSession('sendToSession', out);
-    return withSendStatus(withHostSessionRef(res));
+    const warmed = await warmIfCold(out.sessionId, res);
+    const receipt = withSendStatus(withHostSessionRef(res));
+    return warmed && receipt && typeof receipt === 'object' ? { ...receipt, warmed: true } : receipt;
+  }
+
+  // 0.3.5：ZCode 重启后没在界面打开过的会话不在内存，sendToSession 直接拒
+  // （reason=proto.sessionNotFound），而 hub 的冷启动重试只是干等，永远等不到。
+  // readRows 会走宿主的冷会话恢复把它拉起来（readSession 不会，均已实测），
+  // 所以被拒时读一行唤醒，拒绝照常回给 hub，hub 换新 requestId 重试时会话已热。
+  // 不在桥内用同一 requestId 立刻重发：宿主可能按 requestId 去重返回旧拒绝。
+  async function warmIfCold(sessionId, res) {
+    if (!res || typeof res !== 'object' || res.reason !== SESSION_NOT_FOUND) return false;
+    let timer;
+    try {
+      await Promise.race([
+        ctx.sessions.readRows({ sessionId, limit: 1 }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('timeout')), timings.warmTimeoutMs);
+        }),
+      ]);
+      logInfo('cold-session-warmed');
+      return true;
+    } catch {
+      logWarn('cold-session-warm-failed');
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // 票04：mode → ctx.sessions.setPermissionMode({sessionId, mode, requestId})。
