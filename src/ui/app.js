@@ -196,10 +196,44 @@ function eventInParty(e, p = party) {
   if (p === 'grok') return isDispatcherEvent(e);
   return eventHost(e) === p;
 }
-function sessionInParty(ref, events, p = party) {
+function sessionInParty(ref, data, p = party) {
   if (!p) return true;
-  if (p === 'grok') return events.some((e) => e.sessionRef === ref && isDispatcherEvent(e));
+  if (p === 'grok') {
+    return data.events.some((e) => e.sessionRef === ref && isDispatcherEvent(e)) ||
+      (data.forwards || []).some((x) => x.sessionRef === ref && x.fromRole === 'dispatcher');
+  }
   return hostOf(ref) === p;
+}
+
+// ---- 转发：经 hub 送进某个会话的消息（create / send）-------------------------
+// [短标签, 颜色, 解释]
+const DELIVERY = {
+  delivered: ['已送达', 'green', '宿主已接收这条消息'],
+  pending: ['等回执', 'blue', '已交给桥，宿主还没回执'],
+  retrying: ['重试中', 'amber', '宿主拒收过，hub 正在换新请求重试'],
+  rejected: ['被拒', 'red', '宿主拒收，重试也没送进去'],
+  failed: ['出错', 'red', '桥执行时出错，看 hub 日志'],
+  expired: ['过期', 'red', '24 小时内没完成'],
+};
+function roleNameOf(id) {
+  return (last?.roles || []).find((r) => r.role === id)?.name || '未知发送方';
+}
+/** 某一方的宿主（调度员是 grok）。 */
+function hostOfRole(id) {
+  if (id === 'dispatcher') return 'grok';
+  return (last?.roles || []).find((r) => r.role === id)?.hosts?.[0] || null;
+}
+function forwardInParty(x, p = party) {
+  if (!p) return true;
+  return x.host === p || hostOfRole(x.fromRole) === p;
+}
+function deliveryInfo(x) {
+  const [l, c, t] = DELIVERY[x.delivery] || [x.delivery, '', ''];
+  let why = t;
+  if (x.reason) why += '（' + x.reason + '）';
+  else if (x.delivery === 'failed' && x.errorCode) why += '（' + x.errorCode + '）';
+  if (x.retries > 0) why += ' · 重试 ' + x.retries + ' 次';
+  return [l, c, why];
 }
 
 /** 取第 n 页并画翻页条；页码越界时夹回。 */
@@ -236,12 +270,18 @@ function dispatcherState(data) {
 function partyCounts(data, p) {
   const refs = new Set();
   let n = 0;
+  let m = 0;
   for (const e of data.events) {
     if (!eventInParty(e, p)) continue;
     n += 1;
     if (e.sessionRef) refs.add(e.sessionRef);
   }
-  return refs.size + ' 个会话 · ' + n + ' 条事件';
+  for (const x of data.forwards || []) {
+    if (!forwardInParty(x, p)) continue;
+    m += 1;
+    if (x.sessionRef) refs.add(x.sessionRef);
+  }
+  return refs.size + ' 个会话 · ' + n + ' 条事件 · ' + m + ' 条转发';
 }
 
 function partyButton(id, cls, ...children) {
@@ -291,7 +331,7 @@ function renderParties(data) {
 
 function partyLabel(data) {
   if (!party) return '';
-  if (party === 'grok') return '只看与调度员有关的：叫醒过它的、向它汇报或提问的';
+  if (party === 'grok') return '只看与调度员有关的：它转发出去的、叫醒过它的、向它汇报或提问的';
   const role = (data.roles || []).find((r) => r.hosts.includes(party));
   return '只看' + (role ? role.name : '') + '（' + (HOST_LABEL[party] || party) + '）的';
 }
@@ -320,11 +360,15 @@ function renderSessions(data) {
   for (const e of data.events) {
     if (e.sessionRef && !seen.has(e.sessionRef)) { seen.add(e.sessionRef); refs.push(e.sessionRef); }
   }
+  for (const x of data.forwards || []) {
+    if (x.sessionRef && !seen.has(x.sessionRef)) { seen.add(x.sessionRef); refs.push(x.sessionRef); }
+  }
   for (const w of data.watches) if (!seen.has(w.sessionRef)) { seen.add(w.sessionRef); refs.push(w.sessionRef); }
   const lastAt = new Map();
   for (const e of data.events) if (e.sessionRef) lastAt.set(e.sessionRef, Math.max(lastAt.get(e.sessionRef) ?? 0, e.at));
+  for (const x of data.forwards || []) if (x.sessionRef) lastAt.set(x.sessionRef, Math.max(lastAt.get(x.sessionRef) ?? 0, x.at));
   refs.sort((a, b) => (lastAt.get(b) ?? 0) - (lastAt.get(a) ?? 0));
-  const shown = refs.filter((r) => sessionInParty(r, data.events));
+  const shown = refs.filter((r) => sessionInParty(r, data));
   $('partyNote').textContent = partyLabel(data);
 
   const body = $('sessions');
@@ -354,20 +398,48 @@ function renderSessions(data) {
   if (sel.value !== selected) selected = sel.value;
 }
 
+function forwardRow(x) {
+  const PREVIEW = 140;
+  const head = x.text.length > PREVIEW ? x.text.slice(0, PREVIEW) + '…' : x.text;
+  const toName = x.toRole ? roleNameOf(x.toRole) : (HOST_LABEL[x.host] || x.host);
+  const [dl, dc, dt] = deliveryInfo(x);
+  return el('tr', { class: 'fwd' },
+    el('td', { class: 'time', title: new Date(x.at).toLocaleString('zh-CN') }, clock(x.at)),
+    el('td', { class: 'id', title: '任务 ' + x.taskId }, '转发'),
+    el('td', {}, sessionLabel(x.sessionRef, x.host)),
+    el('td', {}, el('div', { class: 'msg' },
+      chip('转发：' + roleNameOf(x.fromRole) + ' → ' + toName + (x.action === 'create' ? '（新会话）' : ''), 'violet'),
+      ' ', head),
+    x.text.length > PREVIEW || x.truncated
+      ? el('details', {}, el('summary', {}, '展开全文'), el('div', { class: 'msg full' }, x.text + (x.truncated ? '\n…（太长，只显示前 4000 字）' : '')))
+      : null),
+    el('td', {}, chip(dl, dc, dt), el('div', { class: 'why' }, dt)));
+}
+
 function renderEvents(data) {
   const hideBridge = $('hideBridge').checked;
   const onlyWoke = $('onlyWoke').checked;
-  const list = data.events.filter((e) =>
+  const showFwd = $('showFwd').checked;
+  const evs = data.events.filter((e) =>
     (!selected || e.sessionRef === selected) &&
     eventInParty(e) &&
     (!hideBridge || !e.type.startsWith('bridge.')) &&
-    (!onlyWoke || /woke/.test(e.wake || '')));
-  $('eventCount').textContent = `符合 ${list.length} / 最近 ${data.events.length} 条` + (party ? ' · ' + partyLabel(data) : '');
-  $('countEvents').textContent = `${data.events.length}`;
+    (!onlyWoke || /woke/.test(e.wake || '')))
+    .map((e) => ({ kind: 'event', at: e.at, e }));
+  const fwds = showFwd && !onlyWoke
+    ? (data.forwards || []).filter((x) => (!selected || x.sessionRef === selected) && forwardInParty(x))
+      .map((x) => ({ kind: 'fwd', at: x.at, x }))
+    : [];
+  const list = evs.concat(fwds).sort((p, q) => q.at - p.at);
+  const total = data.events.length + (data.forwards || []).length;
+  $('eventCount').textContent = '符合 ' + list.length + ' / 最近 ' + total + ' 条（事件 ' + evs.length + '、转发 ' + fwds.length + '）' + (party ? ' · ' + partyLabel(data) : '');
+  $('countEvents').textContent = String(total);
   const body = $('events');
   body.replaceChildren();
-  if (!list.length) body.append(el('tr', {}, el('td', { colspan: 5, class: 'empty' }, '没有符合条件的事件')));
-  for (const e of paginate('events', list)) {
+  if (!list.length) body.append(el('tr', {}, el('td', { colspan: 5, class: 'empty' }, '没有符合条件的记录')));
+  for (const item of paginate('events', list)) {
+    if (item.kind === 'fwd') { body.append(forwardRow(item.x)); continue; }
+    const e = item.e;
     const [what, wc] = describe(e);
     const [wl, wcol, wt] = wakeInfo(e);
     body.append(el('tr', {},
@@ -381,7 +453,12 @@ function renderEvents(data) {
 
 function renderLegend() {
   const box = $('legend');
-  box.replaceChildren(...Object.values(WAKE).map(([l, c, t]) => el('div', {}, chip(l, c), ' ', el('span', { class: 'why' }, t))));
+  const row = ([l, c, t]) => el('div', {}, chip(l, c), ' ', el('span', { class: 'why' }, t));
+  box.replaceChildren(
+    el('h3', {}, '事件：叫没叫醒调度员'),
+    ...Object.values(WAKE).map(row),
+    el('h3', {}, '转发：消息有没有送进会话'),
+    ...Object.values(DELIVERY).map(row));
 }
 
 function render() {
@@ -415,6 +492,7 @@ $('refresh').addEventListener('click', () => { titlesAt = 0; refresh(); });
 $('sessionFilter').addEventListener('change', (e) => { selected = e.target.value; page.events = 0; render(); });
 $('hideBridge').addEventListener('change', () => { page.events = 0; render(); });
 $('onlyWoke').addEventListener('change', () => { page.events = 0; render(); });
+$('showFwd').addEventListener('change', () => { page.events = 0; render(); });
 for (const b of document.querySelectorAll('#tabs button')) b.addEventListener('click', () => showTab(b.dataset.tab));
 function toggleLegend(open) {
   const pop = $('legendPop');

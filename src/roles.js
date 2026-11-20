@@ -94,6 +94,18 @@ export function identityFooter({ host, fromRole }, roles = DEFAULT_ROLES) {
   return lines.join('\n');
 }
 
+/**
+ * 拆出正文与身份说明：返回 { body, fromRole }。fromRole 从说明里的发送方名推回角色 id，
+ * 供旧记录（任务表还没有 fromRole 列时）补发送方；没有说明返回 null。
+ */
+export function splitIdentityFooter(prompt, roles = DEFAULT_ROLES) {
+  if (typeof prompt !== 'string') return { body: '', fromRole: null };
+  const i = prompt.indexOf('\n\n---\n[msgbox] 这条消息由');
+  if (i < 0) return { body: prompt, fromRole: null };
+  const m = /\[msgbox\] 这条消息由(.+?)经 msgbox 转发/.exec(prompt.slice(i));
+  return { body: prompt.slice(0, i), fromRole: m ? resolveRole(m[1], roles)?.role ?? null : null };
+}
+
 /** 已附过说明的正文不再重复附（重试、转发链）。 */
 export function hasIdentityFooter(prompt) {
   return typeof prompt === 'string' && prompt.includes('\n[msgbox] 这条消息由');

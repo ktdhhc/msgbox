@@ -19,7 +19,7 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { Store } from './store.js';
 import { createWebhook } from './webhook.js';
-import { DEFAULT_ROLES, roleById, roleForHost, withIdentityFooter } from './roles.js';
+import { DEFAULT_ROLES, roleById, roleForHost, splitIdentityFooter, withIdentityFooter } from './roles.js';
 import {
   DEFAULTS,
   ERRORS,
@@ -385,6 +385,40 @@ export function createHub(options = {}) {
       })
     : null;
 
+  /**
+   * 管理页的一条转发：谁 → 哪个会话、正文（去掉身份说明）、送达情况。
+   * delivery：pending 等回执 / delivered 已送达 / rejected 被宿主拒收 / failed 出错 / expired 过期。
+   */
+  function forwardView(t) {
+    const { body: text, fromRole: inferred } = splitIdentityFooter(t.input?.prompt, config.roles);
+    const r = t.result && typeof t.result === 'object' ? t.result : {};
+    const rejected = r.status === 'rejected' || r.admission === 'rejected' || r.creation === 'rejected';
+    let delivery;
+    if (t.status === STATUS.QUEUED || t.status === STATUS.CLAIMED) delivery = t.retries > 0 ? 'retrying' : 'pending';
+    else if (t.status === STATUS.EXPIRED) delivery = 'expired';
+    else if (t.status === STATUS.FAILED) delivery = t.errorCode === 'retry-exhausted' || rejected ? 'rejected' : 'failed';
+    else delivery = rejected ? 'rejected' : 'delivered';
+    const target = t.sessionRef ?? (typeof r.session === 'string' ? r.session : null);
+    const MAX = 4000;
+    return {
+      taskId: t.taskId,
+      at: t.createdAt,
+      finishedAt: t.finishedAt,
+      action: t.action,
+      host: t.host,
+      sessionRef: target,
+      fromRole: t.fromRole ?? inferred,
+      toRole: roleForHost(t.host, config.roles)?.role ?? null,
+      delivery,
+      retries: t.retries,
+      errorCode: t.errorCode,
+      // 宿主拒收原因是受控码（如 proto.sessionNotFound），可以显示。
+      reason: typeof r.reason === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(r.reason) ? r.reason : null,
+      text: text.length > MAX ? text.slice(0, MAX) : text,
+      truncated: text.length > MAX,
+    };
+  }
+
   /** 桥的角色：握手声明优先，否则按 host 默认映射。 */
   function roleOfBridge(b) {
     return b.role ?? roleForHost(b.host, config.roles)?.role ?? null;
@@ -712,13 +746,9 @@ export function createHub(options = {}) {
       // 派活正文末尾附身份说明（谁发来的、怎么回报）；from 不认识按调度员。
       // body.identity === false 可单条关闭（如纯机器对机器的探测）。
       let input = body.input;
-      if (
-        config.identityFooter &&
-        body.identity !== false &&
-        (body.action === 'create' || body.action === 'send') &&
-        typeof input?.prompt === 'string'
-      ) {
-        const fromRole = roleById(body.from, config.roles) ? body.from : 'dispatcher';
+      const isForward = body.action === 'create' || body.action === 'send';
+      const fromRole = isForward ? (roleById(body.from, config.roles) ? body.from : 'dispatcher') : null;
+      if (config.identityFooter && body.identity !== false && isForward && typeof input?.prompt === 'string') {
         input = { ...input, prompt: withIdentityFooter(input.prompt, { host: hostName, fromRole }, config.roles) };
       }
       const task = store.submitTask({
@@ -727,6 +757,7 @@ export function createHub(options = {}) {
         input,
         sessionRef,
         notifyOn,
+        fromRole,
         now: config.now(),
       });
       log('api.call.submitted', { action: 'call', host: hostName, taskId: task.taskId });
@@ -969,6 +1000,7 @@ export function createHub(options = {}) {
         hosts,
         watches: store.listWatchedSessions(),
         events: store.recentEvents({ limit }),
+        forwards: store.recentForwards({ limit }).map(forwardView),
       });
     }
 

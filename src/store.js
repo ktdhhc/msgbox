@@ -98,6 +98,8 @@ function migrateSubscriptions(db) {
   // 每条事件的叫醒结论（woke / paused / no-interest …），供管理页解释「为什么叫醒或没叫醒」。
   const e = db.prepare('PRAGMA table_info(events)').all().map((c) => c.name);
   if (!e.includes('wake')) db.exec('ALTER TABLE events ADD COLUMN wake TEXT');
+  // 转发（create/send）的发送方角色；旧任务为 null，读时从正文身份说明推断。
+  if (!t.includes('fromRole')) db.exec('ALTER TABLE tasks ADD COLUMN fromRole TEXT');
   // 桥握手声明的角色（dispatcher / pm / builder…）；旧桥不带则为 null，按 host 默认映射。
   const b = db.prepare('PRAGMA table_info(bridges)').all().map((c) => c.name);
   if (!b.includes('role')) db.exec('ALTER TABLE bridges ADD COLUMN role TEXT');
@@ -141,6 +143,7 @@ function toTask(row) {
     errorCode: row.errorCode ?? null,
     finishedAt: row.finishedAt ?? null,
     awaitingIdle: Boolean(row.awaitingIdle),
+    fromRole: row.fromRole ?? null,
   };
 }
 
@@ -234,6 +237,7 @@ export class Store {
     sessionRef = null,
     requestId = randomUUID(),
     notifyOn = null,
+    fromRole = null,
     now = Date.now(),
   }) {
     const expiresAt = now + this.config.taskLifetimeMs;
@@ -242,8 +246,8 @@ export class Store {
       .prepare(
         `INSERT INTO tasks
            (taskId, host, action, input, status, requestId, sessionRef,
-            createdAt, expiresAt, nextDispatchAt, retries, notifyOn)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+            createdAt, expiresAt, nextDispatchAt, retries, notifyOn, fromRole)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       )
       .run(
         randomUUID(),
@@ -257,6 +261,7 @@ export class Store {
         expiresAt,
         now,
         notify,
+        fromRole,
       );
     const row = this.db
       .prepare('SELECT * FROM tasks WHERE rowid = last_insert_rowid()')
@@ -570,6 +575,14 @@ export class Store {
   }
 
   /** 最近 limit 条事件（新→旧），管理页用。 */
+  /** 最近的转发（create/send 任务），新→旧；管理页时间线用。 */
+  recentForwards({ limit = 200 } = {}) {
+    return this.db
+      .prepare("SELECT * FROM tasks WHERE action IN ('create', 'send') ORDER BY createdAt DESC LIMIT ?")
+      .all(limit)
+      .map(toTask);
+  }
+
   recentEvents({ limit = 200 } = {}) {
     return this.db
       .prepare('SELECT * FROM events ORDER BY id DESC LIMIT ?')

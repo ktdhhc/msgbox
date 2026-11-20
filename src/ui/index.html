@@ -9,12 +9,14 @@
     --bg: #f6f7f9; --panel: #ffffff; --line: #e3e6eb; --text: #1d2330; --muted: #6b7383;
     --green: #1f8a4c; --green-bg: #e3f4ea; --amber: #a46200; --amber-bg: #fdf1dc;
     --red: #b42318; --red-bg: #fde8e6; --blue: #2457c5; --blue-bg: #e5edfd; --gray-bg: #eef0f3;
+    --violet: #6a3fc8; --violet-bg: #efe8fd;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #14171c; --panel: #1c2027; --line: #2c323c; --text: #e6e9ee; --muted: #959dab;
       --green: #5fd08f; --green-bg: #183626; --amber: #f0b35a; --amber-bg: #3a2c14;
       --red: #ff8a80; --red-bg: #3d1d1b; --blue: #8fb1ff; --blue-bg: #1c2a4a; --gray-bg: #262b33;
+      --violet: #c3a8ff; --violet-bg: #2c2147;
     }
   }
   * { box-sizing: border-box; }
@@ -71,7 +73,7 @@
   tr.clickable:hover td { background: var(--gray-bg); }
   tr.selected td { background: var(--blue-bg); }
   td.time { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
-  td.id { color: var(--muted); font-variant-numeric: tabular-nums; }
+  td.id { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .title { font-weight: 500; }
   .ref { color: var(--muted); font-size: 12px; word-break: break-all; }
   .chip { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12.5px; white-space: nowrap;
@@ -80,6 +82,12 @@
   .chip.amber { background: var(--amber-bg); color: var(--amber); }
   .chip.red { background: var(--red-bg); color: var(--red); }
   .chip.blue { background: var(--blue-bg); color: var(--blue); }
+  .chip.violet { background: var(--violet-bg); color: var(--violet); }
+  tr.fwd td { background: color-mix(in srgb, var(--violet-bg) 35%, transparent); }
+  details { margin-top: 4px; font-size: 13px; }
+  details summary { cursor: pointer; color: var(--blue); }
+  .msg.full { margin-top: 4px; padding: 8px; border-radius: 6px; background: var(--gray-bg); max-height: 320px; overflow: auto; }
+  #legendPop h3 { font-size: 12.5px; margin: 10px 0 2px; color: var(--muted); }
   .host { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 0 6px; border-radius: 4px;
     margin-right: 6px; border: 1px solid currentColor; vertical-align: 1px; }
   .host.zcode { color: #7a4fd6; } .host.claude { color: #c2603a; } .host.grok { color: #1f8a8a; }
@@ -123,7 +131,7 @@
 </header>
 <nav class="tabs" id="tabs">
   <button data-tab="sessions" class="active">会话<span class="count" id="countSessions"></span></button>
-  <button data-tab="events">事件<span class="count" id="countEvents"></span></button>
+  <button data-tab="events">时间线<span class="count" id="countEvents"></span></button>
 </nav>
 <main>
   <section id="needToken" hidden>
@@ -151,16 +159,17 @@
   </section>
 
   <section data-panel="events" hidden>
-    <h2>事件时间线</h2>
-    <p class="hint">新的在上。每一条都写了 hub 的结论：叫醒了调度员，还是为什么没叫醒。</p>
+    <h2>时间线</h2>
+    <p class="hint">新的在上。事件写明 hub 叫没叫醒调度员；转发是经 hub 送进某个会话的消息，写明有没有送到。</p>
     <div class="toolbar">
       <label>会话 <select id="sessionFilter"><option value="">全部</option></select></label>
       <label><input type="checkbox" id="hideBridge" checked> 隐藏桥上下线</label>
+      <label><input type="checkbox" id="showFwd" checked> 显示转发</label>
       <label><input type="checkbox" id="onlyWoke"> 只看叫醒了调度员的</label>
       <span class="why" id="eventCount"></span>
     </div>
     <div class="table-wrap"><table>
-      <thead><tr><th>时间</th><th>#</th><th>会话</th><th>发生了什么</th><th>调度员</th></tr></thead>
+      <thead><tr><th>时间</th><th>#</th><th>会话</th><th>发生了什么</th><th>结论</th></tr></thead>
       <tbody id="events"></tbody>
     </table></div>
     <div class="pager" id="eventsPager"></div>

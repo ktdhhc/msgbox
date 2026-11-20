@@ -63,6 +63,36 @@ test('/api/call：send/create 正文附说明，from 决定发送方；identity:
   } finally { await ctx.stop(); }
 });
 
+test('转发记录：/api/overview 给出发送方、收件方、去掉说明的正文和送达情况', async () => {
+  const ctx = await startHub({ clock: createClock(5_000_000) });
+  try {
+    const a = await call(ctx, { host: 'zcode', action: 'send', from: '产品经理', input: { session: 'zcode:sess_a', prompt: '改按钮颜色' } });
+    // 解析别名得在 CLI 侧；hub 只认角色 id，不认识按调度员。
+    assert.equal(a.fromRole, 'dispatcher');
+    const b = await call(ctx, { host: 'claude', action: 'send', from: 'pm', input: { session: 'claude:local_x', prompt: '验收一下' } });
+    assert.equal(b.fromRole, 'pm');
+    await call(ctx, { host: 'zcode', action: 'read', input: { session: 'zcode:sess_a', view: 'summary' } });
+
+    // 模拟一条旧记录：没有 fromRole 列值，只能从正文里的说明推回发送方。
+    ctx.hub.store.db.prepare('UPDATE tasks SET fromRole = NULL WHERE taskId = ?').run(b.taskId);
+    // 宿主拒收 → rejected，并带受控原因码。
+    ctx.hub.store.db.prepare("UPDATE tasks SET status = 'done', result = ? WHERE taskId = ?")
+      .run(JSON.stringify({ status: 'rejected', reason: 'proto.sessionNotFound' }), a.taskId);
+
+    const ov = await ctx.post('/api/overview', undefined, { method: 'GET' });
+    const fw = ov.body.forwards;
+    assert.equal(fw.length, 2, 'read 不算转发');
+    const fa = fw.find((x) => x.taskId === a.taskId);
+    const fb = fw.find((x) => x.taskId === b.taskId);
+    assert.deepEqual(
+      { from: fa.fromRole, to: fa.toRole, text: fa.text, delivery: fa.delivery, reason: fa.reason, session: fa.sessionRef },
+      { from: 'dispatcher', to: 'builder', text: '改按钮颜色', delivery: 'rejected', reason: 'proto.sessionNotFound', session: 'zcode:sess_a' });
+    assert.deepEqual(
+      { from: fb.fromRole, to: fb.toRole, text: fb.text, delivery: fb.delivery },
+      { from: 'pm', to: 'pm', text: '验收一下', delivery: 'pending' });
+  } finally { await ctx.stop(); }
+});
+
 test('hub 关闭身份说明时正文原样', async () => {
   const ctx = await startHub({ clock: createClock(5_000_000), config: { identityFooter: false } });
   try {
