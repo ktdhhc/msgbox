@@ -16,6 +16,7 @@ import type { Register } from 'claude-code'
 //     session directly. The hub routes the recipient's notify/ask back here instead of to 调度员,
 //     and notify/ask here go back to whoever sent this session its latest msgbox message
 //     (to: "调度员" forces the dispatcher). 调度员 reads these talks with `msgbox talks`.
+//   - 0.3.4: msgbox_list shows ZCode session ids (ZCode rows carry session as an object).
 // The duty session (chosen with /msgbox-duty) also pulls hub tasks for host `claude` and runs them
 // with the desktop's own session tools: list / projects / read / send. Only one copy pulls, so a
 // host-level task never runs in a random session.
@@ -25,7 +26,7 @@ import type { Register } from 'claude-code'
 //
 // Never logs prompts, transcripts or the hub token.
 
-const VERSION = '0.3.3'
+const VERSION = '0.3.4'
 // This host's role in msgbox (see msgbox/src/roles.js): 产品经理.
 const ROLE = 'pm'
 const HOST = 'claude'
@@ -369,13 +370,15 @@ async function listSessions($: any, host: string, query: string): Promise<string
     if (query) input.query = query
     const r = await hubPost($, '/api/call', { host, action: 'list', input, waitMs: 15000 })
     if (r?.status !== 'done') return `Could not list ${host} sessions: ${r?.errorCode ?? r?.status ?? 'unknown'}.`
-    // Claude's duty session answers { sessions: [{ session, … }] }; ZCode passes the host's own
-    // list through, whose rows carry sessionId / id.
+    // Claude's duty session answers { sessions: [{ session: 'claude:…', … }] }; ZCode passes the
+    // host's own list through.
     const res = r.result
     const rows = (Array.isArray(res) ? res : res?.sessions ?? res?.items ?? []) as any[]
     if (rows.length === 0) return `No ${host} sessions${query ? ` matching "${query}"` : ''}.`
     return rows.map(s => {
-      const sid = String(s.session ?? s.sessionId ?? s.id ?? '?')
+      // ZCode rows carry session as an object ({ sessionId, project, … }).
+      const raw = typeof s.session === 'object' && s.session ? s.session.sessionId : s.session
+      const sid = String(raw ?? s.sessionId ?? s.id ?? '?')
       const ref = sid.startsWith(`${host}:`) ? sid : `${host}:${sid}`
       return `${ref}  ${s.status ?? ''}  ${String(s.title ?? s.name ?? '').slice(0, 80)}`
     }).join('\n')
