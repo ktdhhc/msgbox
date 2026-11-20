@@ -41,18 +41,18 @@ const USAGE =
   'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | ' +
   'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
   'watch <session> [--on <done,attention>] [--once] | unwatch <session> | watches | events [--since <id>] | ' +
-  'ask "<问题>" [--session <session>] | ' +
-  'notify "<内容>" [--session <session>] | whoami | ui';
+  'ask "<问题>" [--session <session>] [--to 调度员] | ' +
+  'notify "<内容>" [--session <session>] [--to 调度员] | talks [--session <session>] [--limit <n>] | whoami | ui';
 
 const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
   'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session', 'command',
-  'on', 'notify-on', 'from', 'title',
+  'on', 'notify-on', 'from', 'title', 'to',
 ]);
 
 const COMMANDS = Object.freeze([
   'status', 'hosts', 'projects', 'models', 'list', 'read', 'brief', 'create', 'send', 'mode', 'rename',
-  'wait', 'task', 'watch', 'unwatch', 'watches', 'events', 'ask', 'notify', 'ui', 'whoami',
+  'wait', 'task', 'watch', 'unwatch', 'watches', 'events', 'ask', 'notify', 'talks', 'ui', 'whoami',
 ]);
 
 /**
@@ -73,6 +73,20 @@ function callerHost() {
   if (defaultAgentSession()) return 'zcode';
   if (process.env.CLAUDECODE === '1') return 'claude';
   return null;
+}
+
+/**
+ * 调用方自己的会话（各方直接沟通时，收件方的回报靠它送回来）：ZCode 用 ZCODE_SESSION_ID，
+ * Claude Code 桌面端用 CLAUDE_CODE_HOST_SESSION_ID（local_…，与 claude 桥的会话 id 相同）。
+ */
+function callerSession() {
+  const z = defaultAgentSession();
+  if (z) return z;
+  const c = process.env.CLAUDE_CODE_HOST_SESSION_ID;
+  if (process.env.CLAUDECODE === '1' && typeof c === 'string' && /^local_[A-Za-z0-9-]{1,100}$/.test(c)) {
+    return `claude:${c}`;
+  }
+  return undefined;
 }
 
 /** send/create 的发送方角色：--from（正式名/别名/id）优先，否则按调用方宿主推断。 */
@@ -372,7 +386,12 @@ async function cmdWatches(conn) {
   return r.exitCode;
 }
 
-async function cmdAsk(conn, flags, positional) {
+/**
+ * ask / notify（票06 notify 复用 ask 的校验）：内容必填非空，session 可选（缺省取调用方会话）。
+ * 送给谁由 hub 定：会话最近一条消息是产品经理/施工方直接发来的就送回对方，否则给调度员；
+ * --to 调度员 强制给调度员。
+ */
+async function cmdAskOrNotify(conn, flags, positional, route) {
   if (positional.length !== 1 || typeof positional[0] !== 'string' || positional[0].length === 0) {
     return emitError(ERRORS.INVALID_INPUT);
   }
@@ -380,25 +399,33 @@ async function cmdAsk(conn, flags, positional) {
     return emitError(ERRORS.INVALID_INPUT);
   }
   const body = { message: positional[0] };
-  const session = flags.session ?? defaultAgentSession();
+  const session = flags.session ?? callerSession();
   if (session !== undefined) body.session = session;
-  const r = await callHub(conn, { method: 'POST', route: '/api/ask', body, timeoutMs: 10_000 });
+  if (flags.to !== undefined) {
+    if (resolveRole(flags.to)?.role !== 'dispatcher') return emitError(ERRORS.INVALID_INPUT);
+    body.to = 'dispatcher';
+  }
+  const r = await callHub(conn, { method: 'POST', route, body, timeoutMs: 10_000 });
   emit(r.body);
   return r.exitCode;
 }
 
-/** 票06：notify 主动汇报，复用 ask 的校验；内容必填非空，session 可选。 */
-async function cmdNotify(conn, flags, positional) {
-  if (positional.length !== 1 || typeof positional[0] !== 'string' || positional[0].length === 0) {
-    return emitError(ERRORS.INVALID_INPUT);
+/** 调度员查各方直接沟通的记录（产品经理 ↔ 施工方）。 */
+async function cmdTalks(conn, flags, positional) {
+  if (positional.length > 0) return emitError(ERRORS.INVALID_INPUT);
+  const params = new URLSearchParams();
+  if (flags.session !== undefined) {
+    if (!isSafeSessionRef(flags.session)) return emitError(ERRORS.INVALID_INPUT);
+    params.set('session', flags.session);
   }
-  if (flags.session !== undefined && !isSafeSessionRef(flags.session)) {
-    return emitError(ERRORS.INVALID_INPUT);
+  if (flags.limit !== undefined) {
+    if (!/^\d+$/.test(flags.limit) || Number(flags.limit) < 1 || Number(flags.limit) > 500) {
+      return emitError(ERRORS.INVALID_INPUT);
+    }
+    params.set('limit', flags.limit);
   }
-  const body = { message: positional[0] };
-  const session = flags.session ?? defaultAgentSession();
-  if (session !== undefined) body.session = session;
-  const r = await callHub(conn, { method: 'POST', route: '/api/notify', body, timeoutMs: 10_000 });
+  const qs = params.toString();
+  const r = await callHub(conn, { method: 'GET', route: `/api/talks${qs ? `?${qs}` : ''}`, timeoutMs: 10_000 });
   emit(r.body);
   return r.exitCode;
 }
@@ -498,6 +525,9 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
   const callBody = { host, action, input, waitMs };
   if (notifyOn) callBody.notifyOn = notifyOn;
   if (from) callBody.from = from;
+  // 产品经理/施工方从自己会话里发：带上会话，hub 把对方的回报送回这里（不经调度员）。
+  const mine = from && from !== 'dispatcher' ? callerSession() : undefined;
+  if (mine) callBody.fromSession = mine;
   if (flags['no-identity']) callBody.identity = false;
   const r = await callHub(conn, {
     method: 'POST',
@@ -855,9 +885,11 @@ export async function run(args = []) {
     case 'events':
       return cmdEvents(conn, flags);
     case 'ask':
-      return cmdAsk(conn, flags, positional);
+      return cmdAskOrNotify(conn, flags, positional, '/api/ask');
     case 'notify':
-      return cmdNotify(conn, flags, positional);
+      return cmdAskOrNotify(conn, flags, positional, '/api/notify');
+    case 'talks':
+      return cmdTalks(conn, flags, positional);
     case 'ui':
       return cmdUi(conn);
     case 'whoami':

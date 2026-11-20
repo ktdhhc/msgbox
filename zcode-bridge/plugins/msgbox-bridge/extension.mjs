@@ -1,4 +1,4 @@
-// msgbox-bridge v0.3.8 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+// msgbox-bridge v0.3.9 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
 //
 // 与 0.1.0 测试桥的区别（票据 03）：
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
@@ -35,6 +35,7 @@
 //    任务时，早于它启动的一律不算（重启已把它们杀掉）。
 //  - 0.3.8：rename → ctx.sessions.renameSession({sessionId, title, requestId})；
 //    宿主没有这个方法时报 unsupported。
+//  - 0.3.9：代码不变，回调技能补上“回报送到谁”（产品经理直接发来的送回产品经理）与 send。
 //  - 日志只含动作、受控错误码与耗时；绝不记录 prompt/会话正文/令牌/
 //    宿主自由文本 reason/异常原文。
 //
@@ -50,7 +51,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.3.8';
+const PLUGIN_VERSION = '0.3.9';
 const ROLE = 'builder'; // 本宿主在 msgbox 里的角色：施工方
 const SESSION_NOT_FOUND = 'proto.sessionNotFound'; // 宿主冷会话拒收码（0.3.5 实测）
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：

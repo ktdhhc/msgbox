@@ -118,9 +118,22 @@ msgbox send <session> ... --notify-on <done,attention>
 - `--once`：含 `done` 时第一次做完后结束；只有 `attention` 时第一次叫醒后结束。
 - 再次 `watch` 同一会话覆盖原订阅；`watch` 不带 `--on` 等于 `--on done`。
 
+## 各方直接沟通：查记录
+
+产品经理（Claude）和施工方（ZCode）可以不经过你直接互发消息：Claude 用 `msgbox_send` 工具或 `msgbox send`，ZCode 用 `msgbox send`。收件方的 notify/ask 会送回发消息的那个会话，**不会叫醒你、也不抄送你**。要了解它们聊了什么：
+
+```
+msgbox talks [--session <session>] [--limit <n>]
+```
+
+- 按时间旧→新列出：`kind`（`message` 直接发的消息、`new-session` 新建会话派活、`report` 回报、`question` 提问）、`from` / `to`（角色、称呼、会话）、`delivery`（送达情况）、`text`（正文）。
+- `--session` 只看某个会话发出或收到的；默认 50 条，最多 500。
+- 用户问“产品经理和施工方说了什么 / 进展如何”时先查它，再用 `msgbox brief` 看会话现在到哪了。
+- 你给某个会话派活后，那个会话的回报就回到你这里；之前它和别人的直接沟通不影响。
+
 ## 叫醒规则速览
 
-- 一律叫醒：`agent.ask`、`agent.notify`（宿主里的 agent 按用户要求主动调用）。
+- 一律叫醒：`agent.ask`、`agent.notify`（宿主里的 agent 按用户要求主动调用）。例外：这个会话最近的消息是产品经理/施工方直接发来的，回报送回对方，不叫醒你（见上节，用 `talks` 查）。
 - `session.idle` / `session.needs_attention`：**只在有订阅时**叫醒（分别要求订阅了 `done` / `attention`）。没订阅不叫醒，事件仍可 `msgbox events` 查到。
 - 暂停：会话停下但还有后台任务（子 agent、后台命令）在跑，不叫醒。暂停超过 10 分钟，hub 会向 ZCode 桥实时复查一次（之后每 10 分钟一次）；复查发现后台其实已经没了，就补记一条停下事件，按正常“做完”处理。暂停超过 60 分钟仍没继续，兜底叫醒一次（摘要 `session paused for background tasks and has not resumed`），同一次暂停只兜底一次，hub 重启也不重复。ZCode 重启会结束所有后台任务：hub 一发现 ZCode 重启（桥 0.3.7+），之前暂停的会话立即按停下处理，有订阅的叫醒你一次，摘要 `host restarted; background tasks of this paused session were stopped`——这表示后台活被打断了，不是做完了，先 `msgbox brief` 看停在哪，再问 Kaho 要不要让它接着做。所以收到 `session.idle` 基本就是真停下了，再用 `msgbox brief` 看结论。
 - 去重：同一会话这一轮 agent 已经 notify/ask 过，这一轮的“做完”不再叫醒。

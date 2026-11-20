@@ -18,7 +18,7 @@ export const DEFAULT_ROLES = Object.freeze([
     aliases: Object.freeze(['调度bot', '调度 bot', 'Grok bot', 'Grok', 'grok', '调度']),
     hosts: Object.freeze(['grok']),
     duty: '在聊天里对接用户，给其他各方派活、收回报',
-    reach: 'notify（汇报）/ ask（要对方决定）都会送到调度员',
+    reach: 'notify（汇报）/ ask（要对方决定）默认送到调度员；会话最近的消息是别的一方直接发来的则送回对方',
   }),
   Object.freeze({
     role: 'pm',
@@ -26,7 +26,7 @@ export const DEFAULT_ROLES = Object.freeze([
     aliases: Object.freeze(['PM', 'Claude Code', 'Claude', 'claude']),
     hosts: Object.freeze(['claude']),
     duty: '定需求、写交接单、验收',
-    reach: '调度员用 msgbox send claude:<会话> 派活',
+    reach: 'msgbox send claude:<会话> 派活（施工方也可直接发）',
   }),
   Object.freeze({
     role: 'builder',
@@ -34,7 +34,7 @@ export const DEFAULT_ROLES = Object.freeze([
     aliases: Object.freeze(['ZCode', 'zcode', '施工']),
     hosts: Object.freeze(['zcode']),
     duty: '按交接单写代码、跑测试、回报结果',
-    reach: '调度员用 msgbox send zcode:<会话> 派活',
+    reach: 'msgbox send zcode:<会话> 派活（产品经理也可直接发）',
   }),
 ]);
 
@@ -60,17 +60,39 @@ export function resolveRole(text, roles = DEFAULT_ROLES) {
   return roles.find((r) => [r.role, r.name, ...r.aliases].some((n) => norm(n) === t)) ?? null;
 }
 
-/** 收件宿主里怎么回报：ZCode 用命令完整路径，Claude 用插件工具。 */
-function callbackLines(host, dispatcherName) {
+/** 收件宿主里怎么回报：ZCode 用命令完整路径，Claude 用插件工具。target 是回报送到谁。 */
+function callbackLines(host, target) {
   if (host === 'claude') {
     return [
-      `汇报用 msgbox_notify 工具，要对方决定用 msgbox_ask 工具，都会送到${dispatcherName}。`,
+      `汇报用 msgbox_notify 工具，要对方决定用 msgbox_ask 工具，都会送到${target}。`,
     ];
   }
   return [
     `汇报：node ${BIN} notify "<一句话结果>"`,
     `要对方决定：node ${BIN} ask "<问题>"`,
-    `两者都会送到${dispatcherName}。查各方称呼：node ${BIN} whoami`,
+    `两者都会送到${target}。查各方称呼：node ${BIN} whoami`,
+  ];
+}
+
+/**
+ * 各方直接沟通时附的说明：发送方是产品经理/施工方且带了自己的会话。
+ * 回报（notify/ask）由 hub 送回发送方会话，不经调度员；也可以直接 send 回话。
+ */
+function peerLines({ host, from, fromSession, peerKind, dName, roles }) {
+  const head = peerKind === 'ask'
+    ? `[msgbox] 这是${from.name}（${fromSession}）经 msgbox 直接问你的问题，没有经过${dName}。`
+    : peerKind === 'notify'
+      ? `[msgbox] 这是${from.name}（${fromSession}）经 msgbox 直接给你的回报，没有经过${dName}。`
+      : `[msgbox] 这条消息由${from.name}（${fromSession}）经 msgbox 直接发来，没有经过${dName}。`;
+  const to = roleForHost(host, roles);
+  return [
+    '',
+    '---',
+    `${head}${to ? `你在 msgbox 里的身份是${to.name}。` : ''}`,
+    `回话：node ${BIN} send ${fromSession} --prompt "<内容>"`,
+    ...(peerKind === null
+      ? [`正文要求“完成后通知/回报${from.name}”时：`, ...callbackLines(host, `${from.name}的这个会话`)]
+      : []),
   ];
 }
 
@@ -78,11 +100,14 @@ function callbackLines(host, dispatcherName) {
  * 附在转发正文末尾的身份说明。fromRole 为发送方角色 id；未知发送方按调度员。
  * 只陈述事实与回报方式，不判断对方要不要回报（那由正文决定）。
  */
-export function identityFooter({ host, fromRole }, roles = DEFAULT_ROLES) {
+export function identityFooter({ host, fromRole, fromSession = null, peerKind = null }, roles = DEFAULT_ROLES) {
   const dispatcher = roleById('dispatcher', roles);
   const from = roleById(fromRole, roles) ?? dispatcher;
   const to = roleForHost(host, roles);
   const dName = dispatcher?.name ?? '调度员';
+  if (fromSession && from && from.role !== 'dispatcher') {
+    return peerLines({ host, from, fromSession, peerKind, dName, roles }).join('\n');
+  }
   const aliasNote = dispatcher?.aliases?.length ? `（别名：${dispatcher.aliases.slice(0, 3).join('、')}）` : '';
   const lines = [
     '',
@@ -100,15 +125,17 @@ export function identityFooter({ host, fromRole }, roles = DEFAULT_ROLES) {
  */
 export function splitIdentityFooter(prompt, roles = DEFAULT_ROLES) {
   if (typeof prompt !== 'string') return { body: '', fromRole: null };
-  const i = prompt.indexOf('\n\n---\n[msgbox] 这条消息由');
+  const i = prompt.indexOf(FOOTER_MARK);
   if (i < 0) return { body: prompt, fromRole: null };
-  const m = /\[msgbox\] 这条消息由(.+?)经 msgbox 转发/.exec(prompt.slice(i));
+  const m = /\[msgbox\] (?:这条消息由|这是)(.+?)(?:（[^）]*）)?经 msgbox /.exec(prompt.slice(i));
   return { body: prompt.slice(0, i), fromRole: m ? resolveRole(m[1], roles)?.role ?? null : null };
 }
 
+const FOOTER_MARK = '\n\n---\n[msgbox] ';
+
 /** 已附过说明的正文不再重复附（重试、转发链）。 */
 export function hasIdentityFooter(prompt) {
-  return typeof prompt === 'string' && prompt.includes('\n[msgbox] 这条消息由');
+  return typeof prompt === 'string' && prompt.includes(FOOTER_MARK.slice(1));
 }
 
 export function withIdentityFooter(prompt, opts, roles = DEFAULT_ROLES) {

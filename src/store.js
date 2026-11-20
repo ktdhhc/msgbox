@@ -100,6 +100,10 @@ function migrateSubscriptions(db) {
   if (!e.includes('wake')) db.exec('ALTER TABLE events ADD COLUMN wake TEXT');
   // 转发（create/send）的发送方角色；旧任务为 null，读时从正文身份说明推断。
   if (!t.includes('fromRole')) db.exec('ALTER TABLE tasks ADD COLUMN fromRole TEXT');
+  // 各方直接沟通：发送方的会话（产品经理/施工方从自己会话里发时才有），
+  // 以及 hub 代为送回的回报/提问（peerKind = notify / ask；普通转发为 null）。
+  if (!t.includes('fromSession')) db.exec('ALTER TABLE tasks ADD COLUMN fromSession TEXT');
+  if (!t.includes('peerKind')) db.exec('ALTER TABLE tasks ADD COLUMN peerKind TEXT');
   // 桥握手声明的角色（dispatcher / pm / builder…）；旧桥不带则为 null，按 host 默认映射。
   const b = db.prepare('PRAGMA table_info(bridges)').all().map((c) => c.name);
   if (!b.includes('role')) db.exec('ALTER TABLE bridges ADD COLUMN role TEXT');
@@ -147,6 +151,8 @@ function toTask(row) {
     finishedAt: row.finishedAt ?? null,
     awaitingIdle: Boolean(row.awaitingIdle),
     fromRole: row.fromRole ?? null,
+    fromSession: row.fromSession ?? null,
+    peerKind: row.peerKind ?? null,
   };
 }
 
@@ -241,6 +247,8 @@ export class Store {
     requestId = randomUUID(),
     notifyOn = null,
     fromRole = null,
+    fromSession = null,
+    peerKind = null,
     now = Date.now(),
   }) {
     const expiresAt = now + this.config.taskLifetimeMs;
@@ -249,8 +257,8 @@ export class Store {
       .prepare(
         `INSERT INTO tasks
            (taskId, host, action, input, status, requestId, sessionRef,
-            createdAt, expiresAt, nextDispatchAt, retries, notifyOn, fromRole)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+            createdAt, expiresAt, nextDispatchAt, retries, notifyOn, fromRole, fromSession, peerKind)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
       )
       .run(
         randomUUID(),
@@ -265,6 +273,8 @@ export class Store {
         now,
         notify,
         fromRole,
+        fromSession,
+        peerKind,
       );
     const row = this.db
       .prepare('SELECT * FROM tasks WHERE rowid = last_insert_rowid()')
@@ -603,6 +613,36 @@ export class Store {
       .map(toTask);
   }
 
+  /**
+   * 回报该送给谁：送进这个会话的最近一条已送达转发（hub 代送的回报/提问不算）。
+   * 那条转发带发送方会话（产品经理/施工方直接发来的）就送回那个会话，否则（调度员发的、
+   * 太久以前的、没有）返回 null，照旧送调度员。
+   */
+  lastForwardInto(sessionRef, { now = Date.now(), maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
+    if (!sessionRef) return null;
+    const row = this.db
+      .prepare(
+        `SELECT * FROM tasks
+          WHERE action IN ('create', 'send') AND peerKind IS NULL AND ok = 1
+            AND (sessionRef = ? OR json_extract(result, '$.session') = ?)
+            AND createdAt >= ?
+          ORDER BY createdAt DESC, rowid DESC LIMIT 1`,
+      )
+      .get(sessionRef, sessionRef, now - maxAgeMs);
+    return toTask(row);
+  }
+
+  /** 各方直接沟通的记录（带发送方会话的转发，含 hub 代送的回报/提问），新→旧。 */
+  peerForwards({ limit = 200 } = {}) {
+    return this.db
+      .prepare(
+        `SELECT * FROM tasks WHERE action IN ('create', 'send') AND fromSession IS NOT NULL
+          ORDER BY createdAt DESC, rowid DESC LIMIT ?`,
+      )
+      .all(limit)
+      .map(toTask);
+  }
+
   recentEvents({ limit = 200 } = {}) {
     return this.db
       .prepare('SELECT * FROM events ORDER BY id DESC LIMIT ?')
@@ -786,6 +826,7 @@ export class Store {
       .prepare(
         `SELECT 1 FROM events
           WHERE sessionRef = ? AND type IN ('agent.ask', 'agent.notify')
+            AND json_extract(data, '$.routedTo') IS NULL
             AND id < ? AND at >= ?
             AND id > COALESCE((SELECT MAX(id) FROM events
                                 WHERE sessionRef = ? AND type = 'session.idle' AND id < ?

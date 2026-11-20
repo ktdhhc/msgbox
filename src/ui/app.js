@@ -53,6 +53,7 @@ const WAKE = {
   'no-session': ['无会话', '', '事件没带会话，无法匹配订阅'],
   'type-not-wake': ['不叫醒类', '', '桥上下线这类事件从不叫醒'],
   'internal': ['内部错误', 'red', 'hub 决策时出错，看 hub 日志'],
+  'peer': ['直接送回对方', 'violet', '这个会话最近的消息是产品经理/施工方直接发来的，回报送回了发送方会话，没有叫醒调度员（调度员用 msgbox talks 查）'],
 };
 function wakeInfo(ev) {
   if (ev.wake) {

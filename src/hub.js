@@ -419,6 +419,47 @@ export function createHub(options = {}) {
     };
   }
 
+  /** 发送方会话：格式合法、不是调度员、会话所在宿主的角色就是发送方角色，才认。 */
+  function peerSessionOf(ref, fromRole) {
+    if (!fromRole || fromRole === 'dispatcher' || !isSafeSessionRef(ref)) return null;
+    const host = ref.slice(0, ref.indexOf(':'));
+    return roleForHost(host, config.roles)?.role === fromRole ? ref : null;
+  }
+
+  /**
+   * notify/ask 送给谁：送进这个会话的最近一条转发是产品经理/施工方直接发来的，就送回那个会话
+   * （不抄送调度员）；否则、或调用方指定 to=dispatcher 时返回 null，照旧叫醒调度员。
+   */
+  function peerTargetOf(sessionRef, to) {
+    if (!sessionRef || to === 'dispatcher') return null;
+    const last = store.lastForwardInto(sessionRef, { now: config.now() });
+    if (!last?.fromSession || !last.fromRole || last.fromRole === 'dispatcher') return null;
+    if (last.fromSession === sessionRef) return null;
+    return { session: last.fromSession, role: last.fromRole };
+  }
+
+  /** 把回报/提问作为一条转发送进对方会话；记录在任务表里，调度员用 msgbox talks 查。 */
+  function routeToPeer({ kind, sessionRef, message, target, eventId }) {
+    const host = target.session.slice(0, target.session.indexOf(':'));
+    const fromRole = roleForHost(sessionRef.slice(0, sessionRef.indexOf(':')), config.roles)?.role ?? null;
+    const prompt = config.identityFooter
+      ? withIdentityFooter(message, { host, fromRole, fromSession: sessionRef, peerKind: kind }, config.roles)
+      : message;
+    const task = store.submitTask({
+      host,
+      action: 'send',
+      input: { session: target.session, prompt },
+      sessionRef: target.session,
+      fromRole,
+      fromSession: sessionRef,
+      peerKind: kind,
+      now: config.now(),
+    });
+    store.setEventWake(eventId, 'peer');
+    log('api.peer-routed', { action: kind, host, taskId: task.taskId });
+    return task;
+  }
+
   /** 桥的角色：握手声明优先，否则按 host 默认映射。 */
   function roleOfBridge(b) {
     return b.role ?? roleForHost(b.host, config.roles)?.role ?? null;
@@ -728,6 +769,8 @@ export function createHub(options = {}) {
 
   // ---- 客户端 /api/*（票02 02.1～02.4；交接单 CLI 命令表）------------------
   const ASK_MESSAGE_MAX = 64 * 1024;
+  // notify/ask 的 to：缺省按会话自动选（直接发来的送回去，其余给调度员）；只接受 dispatcher。
+  const isValidTo = (to) => to === undefined || to === null || to === 'dispatcher';
 
   async function handleApiRequest(req, res, pathname, query, method, body) {
     if (pathname === '/api/call') {
@@ -758,8 +801,13 @@ export function createHub(options = {}) {
       let input = body.input;
       const isForward = body.action === 'create' || body.action === 'send';
       const fromRole = isForward ? (roleById(body.from, config.roles) ? body.from : 'dispatcher') : null;
+      // 各方直接沟通：产品经理/施工方从自己会话里发时带上会话，收件方的回报就送回这里。
+      const fromSession = isForward ? peerSessionOf(body.fromSession, fromRole) : null;
       if (config.identityFooter && body.identity !== false && isForward && typeof input?.prompt === 'string') {
-        input = { ...input, prompt: withIdentityFooter(input.prompt, { host: hostName, fromRole }, config.roles) };
+        input = {
+          ...input,
+          prompt: withIdentityFooter(input.prompt, { host: hostName, fromRole, fromSession }, config.roles),
+        };
       }
       const task = store.submitTask({
         host: hostName,
@@ -768,6 +816,7 @@ export function createHub(options = {}) {
         sessionRef,
         notifyOn,
         fromRole,
+        fromSession,
         now: config.now(),
       });
       log('api.call.submitted', { action: 'call', host: hostName, taskId: task.taskId });
@@ -907,13 +956,19 @@ export function createHub(options = {}) {
         }
         sessionRef = body.session;
       }
+      if (!isValidTo(body.to)) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-ask' });
+      const target = peerTargetOf(sessionRef, body.to);
       const eventId = store.appendEvent({
         type: EVENTS.AGENT_ASK,
         sessionRef,
         at: config.now(),
-        data: { message },
+        data: target ? { message, routedTo: target.session, toRole: target.role } : { message },
       });
       log('api.ask', { action: 'ask', eventCount: 1 });
+      if (target) {
+        const task = routeToPeer({ kind: 'ask', sessionRef, message, target, eventId });
+        return sendJson(res, 200, { ok: true, eventId, to: target.role, routedTo: target.session, taskId: task.taskId });
+      }
       // 叫醒 Grok 不阻塞 ask 响应；未配置时 onEvent 只记受控日志。
       if (webhook) {
         void webhook
@@ -938,13 +993,19 @@ export function createHub(options = {}) {
         }
         sessionRef = body.session;
       }
+      if (!isValidTo(body.to)) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-notify' });
+      const target = peerTargetOf(sessionRef, body.to);
       const eventId = store.appendEvent({
         type: EVENTS.AGENT_NOTIFY,
         sessionRef,
         at: config.now(),
-        data: { message },
+        data: target ? { message, routedTo: target.session, toRole: target.role } : { message },
       });
       log('api.notify', { action: 'notify', eventCount: 1 });
+      if (target) {
+        const task = routeToPeer({ kind: 'notify', sessionRef, message, target, eventId });
+        return sendJson(res, 200, { ok: true, eventId, to: target.role, routedTo: target.session, taskId: task.taskId });
+      }
       // 叫醒不阻塞响应；未配置 webhook 时 onEvent 只记受控日志。
       if (webhook) {
         void webhook
@@ -984,6 +1045,40 @@ export function createHub(options = {}) {
     if (pathname === '/api/watches') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watches' });
       return sendJson(res, 200, { ok: true, watches: store.listWatchedSessions() });
+    }
+
+    // 各方直接沟通的记录（产品经理 ↔ 施工方，不经调度员）：调度员用 msgbox talks 查。
+    // 旧→新排，便于按对话读；可按会话筛（发送方或收件方是它）。
+    if (pathname === '/api/talks') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-talks' });
+      const session = query.get('session');
+      if (session && !isSafeSessionRef(session)) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-talks' });
+      let limit = 50;
+      const rawLimit = query.get('limit');
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > 500) {
+          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-talks' });
+        }
+        limit = Number(rawLimit);
+      }
+      const nameOf = (role) => roleById(role, config.roles)?.name ?? null;
+      const talks = store.peerForwards({ limit: session ? 1000 : limit })
+        .map((t) => ({ t, v: forwardView(t) }))
+        .filter(({ t, v }) => !session || t.fromSession === session || v.sessionRef === session)
+        .slice(0, limit)
+        .reverse()
+        .map(({ t, v }) => ({
+          taskId: v.taskId,
+          at: v.at,
+          kind: t.peerKind === 'notify' ? 'report' : t.peerKind === 'ask' ? 'question' : t.action === 'create' ? 'new-session' : 'message',
+          from: { role: v.fromRole, name: nameOf(v.fromRole), session: t.fromSession },
+          to: { role: v.toRole, name: nameOf(v.toRole), session: v.sessionRef },
+          delivery: v.delivery,
+          reason: v.reason,
+          text: v.text,
+          truncated: v.truncated,
+        }));
+      return sendJson(res, 200, { ok: true, talks });
     }
 
     // 管理页一次取齐：桥、订阅、最近事件（新→旧，含叫醒结论）。
@@ -1074,6 +1169,7 @@ export function createHub(options = {}) {
         pathname === '/api/session-state' ||
         pathname === '/api/overview' ||
         pathname === '/api/whoami' ||
+        pathname === '/api/talks' ||
         pathname.startsWith('/api/task/');
       // /api/* 用客户端契约错误体 {ok:false,error:{code,message}}；
       // /bridge/* 维持票01 的 {ok:false,error:<code>}。

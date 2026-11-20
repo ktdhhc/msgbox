@@ -62,12 +62,13 @@ msgbox unwatch <session>                           取消订阅
 msgbox watches                                     列出全部订阅
 msgbox whoami                                      我是谁、各方称呼（含别名）与在线情况
 msgbox events [--since <id>]                       事件历史（持久化递增 ID）
-msgbox ask "<问题>" [--session <session>]          宿主 agent 主动提问，等 Grok 决定
-msgbox notify "<内容>" [--session <session>]       宿主 agent 主动汇报/定时回调，不要求决定
+msgbox ask "<问题>" [--session <session>] [--to 调度员]     宿主 agent 主动提问，等对方决定
+msgbox notify "<内容>" [--session <session>] [--to 调度员]  宿主 agent 主动汇报/定时回调，不要求决定
+msgbox talks [--session <session>] [--limit <n>]  各方直接沟通的记录（产品经理 ↔ 施工方，不经调度员）
 msgbox ui                                          用默认浏览器打开管理页（链接带令牌，不打印令牌）
 ```
 
-`ask`/`notify` 未给 `--session` 时，若环境变量 `ZCODE_SESSION_ID`（ZCode 给 agent 运行的命令设置）是 `sess_…`，自动补 `--session zcode:<id>`，供 hub 去重。
+`ask`/`notify` 未给 `--session` 时，若环境变量 `ZCODE_SESSION_ID`（ZCode 给 agent 运行的命令设置）是 `sess_…`，自动补 `--session zcode:<id>`；在 Claude Code 桌面端里跑（`CLAUDECODE=1`）则用 `CLAUDE_CODE_HOST_SESSION_ID`（`local_…`）补 `claude:<id>`。hub 靠它去重，也靠它决定回报送给谁（见 §5½“各方直接沟通”）。
 
 `ask` 与 `notify` 都叫醒 Grok（无需订阅），区别是：`ask` 提问等 Grok 决定，摘要为受控短语；`notify` 汇报状态/定时回调，摘要取调用方内容（先去 Unicode 控制字符，再按码点截前 200 字），内容必填但不会写入日志。两者的 `suggestedAction` 都能用 `msgbox events --since <id-1>` 取回本事件。
 
@@ -186,6 +187,13 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 - 桥在 `/bridge/hello` 带 `role`（必须是表内角色 id：`dispatcher`/`pm`/`builder`），没带或不认识的按 host 默认映射；`/api/hosts`、`/api/overview` 里每个桥都带 `role`。zcode-bridge 0.3.6、msgbox-claude-bridge 0.3.1 起声明角色。
 - **转发身份说明**：`create`/`send` 的正文末尾由 hub 附一段 `[msgbox] 这条消息由<发送方>经 msgbox 转发，你在 msgbox 里的身份是<收件方>`，并给出回报方式（ZCode：`notify`/`ask`/`whoami` 的完整命令；Claude：`msgbox_notify`/`msgbox_ask` 工具）。已附过的不重复附；`--no-identity`（`identity:false`）单条关闭；hub 选项 `identityFooter:false` 全局关闭。
 - 发送方：`--from <称呼>`（正式名/别名/id 都认，不认识报 `invalid-input`）；不写时按调用环境推断，推断不出按调度员。
+
+### 各方直接沟通（不经调度员）
+
+- 产品经理/施工方从自己会话里 `send`/`create`（Claude 里也可以用插件工具 `msgbox_send`）时，CLI 带上发送方会话（`fromSession`），hub 只在该会话所在宿主的角色就是发送方角色时才认。身份说明改成“<发送方>（<会话>）经 msgbox 直接发来，没有经过调度员”，并给出回话命令 `msgbox send <发送方会话> --prompt …`。
+- **回报送给谁**：会话调 `notify`/`ask` 时，hub 看送进这个会话的最近一条已送达转发（24 小时内）。它带发送方会话，就把回报/提问作为一条转发送进那个会话（任务表 `peerKind` = notify/ask），**不叫醒调度员、不抄送**，事件叫醒结论记 `peer`；否则照旧叫醒调度员。`--to 调度员`（`to:"dispatcher"`）强制送调度员。回执多带 `to`（对方角色）、`routedTo`（对方会话）、`taskId`。
+- 送回去的回报不算“本轮已叫醒调度员”，不会吞掉调度员订阅的“做完”。
+- **调度员查记录**：`msgbox talks`（`GET /api/talks?session=&limit=`，默认 50、上限 500）按时间旧→新列出这些沟通：`kind`（message / new-session / report / question）、`from`/`to`（角色、称呼、会话）、送达情况、正文（去掉身份说明）。`--session` 只看发送方或收件方是它的。控制台时间线里也能看到这些转发。
 
 ## 6. 叫醒规则：只按用户的要求
 

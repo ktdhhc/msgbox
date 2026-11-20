@@ -815,6 +815,23 @@ test('02.2 watch / unwatch / events / ask 输出契约正确', async () => {
     evs = env.ctx.hub.listEvents();
     assert.equal(evs[evs.length - 1].sessionRef, null);
 
+    // Claude Code 桌面端里跑：会话取 CLAUDE_CODE_HOST_SESSION_ID（local_…）；--to 只认调度员。
+    const claudeEnv = { CLAUDECODE: '1', CLAUDE_CODE_HOST_SESSION_ID: 'local_abc-1' };
+    const cn = await runCli(['notify', 'CN-MARKER', '--to', '调度员'], { dataDir: env.dataDir, extraEnv: claudeEnv });
+    assert.equal(cn.code, 0);
+    evs = env.ctx.hub.listEvents();
+    assert.equal(evs[evs.length - 1].sessionRef, 'claude:local_abc-1');
+    const badTo = await runCli(['notify', 'x', '--to', '施工方'], { dataDir: env.dataDir });
+    assert.equal(badTo.code, 1);
+    const talks = await runCli(['talks', '--limit', '5'], { dataDir: env.dataDir });
+    assert.equal(talks.code, 0);
+    assert.deepEqual(parseSingleJson(talks), { ok: true, talks: [] });
+    assert.equal((await runCli(['talks', '--limit', '0'], { dataDir: env.dataDir })).code, 1);
+    await runCli(['send', 'zcode:s7', '--prompt', 'FROM-PM'], { dataDir: env.dataDir, extraEnv: claudeEnv });
+    const fwd = env.ctx.hub.store.recentForwards({ limit: 1 })[0];
+    assert.equal(fwd.fromRole, 'pm');
+    assert.equal(fwd.fromSession, 'claude:local_abc-1');
+
     const uw = await runCli(['unwatch', 'zcode:s1'], { dataDir: env.dataDir });
     assert.equal(uw.code, 0);
     assert.deepEqual(parseSingleJson(uw), { ok: true, session: 'zcode:s1', watched: false });

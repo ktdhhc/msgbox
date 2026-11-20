@@ -1,6 +1,6 @@
 ---
 name: msgbox-callback
-description: 让 ZCode 里的 agent 用 msgbox 把消息送到调度员（别名：调度bot、Grok bot、Grok）。任务要求“完成后通知/回报调度员”、汇报进度、定时回调时用 notify；需要调度员或用户做决定时用 ask。命令一律用完整路径，不依赖 PATH。
+description: 让 ZCode 里的 agent 用 msgbox 汇报、提问、给别的会话发消息。任务要求“完成后通知/回报调度员（别名：调度bot、Grok bot、Grok）或产品经理”、汇报进度、定时回调时用 notify；需要对方做决定时用 ask；要直接给产品经理（Claude）或别的会话发消息用 send。命令一律用完整路径，不依赖 PATH。
 ---
 
 # msgbox 回调技能
@@ -21,7 +21,30 @@ msgbox 把本机的几个 AI 宿主连在一起，各方固定这样称呼：
 node C:\1projects\message_box\msgbox\bin\msgbox.mjs whoami
 ```
 
-经 msgbox 派来的消息末尾会附一段 `[msgbox] 这条消息由…经 msgbox 转发` 的说明，里面写了怎么回报，照做即可。
+经 msgbox 派来的消息末尾会附一段 `[msgbox] …` 的说明，写了是谁发来的、怎么回报，照做即可。
+
+## 回报送到谁
+
+notify / ask 送给**最近给本会话发消息的那一方**，由 hub 自动判断：
+
+- 调度员派来的活（或没人经 msgbox 派过）→ 送调度员。
+- 产品经理（Claude）从它的会话**直接**发来的 → 送回产品经理的那个会话，**不经调度员**。说明里会写“经 msgbox 直接发来，没有经过调度员”。
+- 这时还要另外告诉调度员，加 `--to 调度员`：
+
+```
+node C:\1projects\message_box\msgbox\bin\msgbox.mjs notify "<内容>" --to 调度员
+```
+
+## 直接给别的会话发消息
+
+用户让你“发给产品经理 / Claude / 某个会话”时，用 send（先用 list 找会话 id）：
+
+```
+node C:\1projects\message_box\msgbox\bin\msgbox.mjs list --host claude --query <标题关键词>
+node C:\1projects\message_box\msgbox\bin\msgbox.mjs send claude:<会话 id> --prompt "<内容>"
+```
+
+对方的回报会作为新消息送回本会话。
 
 ## 前提
 
@@ -42,7 +65,7 @@ node C:\1projects\message_box\msgbox\bin\msgbox.mjs <命令> ...
 - **notify**（汇报，不要求决定）：汇报进度、定时回调、任务完成后的说明。正文会被去控制字符并按码点截前 200 字；正文不进日志。
 - **ask**（提问，等决定）：需要调度员或用户做选择、确认或回答时才用。摘要为受控短语。
 
-两者都会叫醒调度员，区别只在「要不要对方做决定」。不要用 notify 冒充提问，也不要用 ask 做纯汇报。
+两者都送到同一个地方（见“回报送到谁”），区别只在「要不要对方做决定」。不要用 notify 冒充提问，也不要用 ask 做纯汇报。
 
 ## 命令
 
