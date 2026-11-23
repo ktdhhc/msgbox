@@ -108,15 +108,17 @@ msgbox ask "<问题>" [--session <session>]      # 提问，等 Grok 决定
 
 ```
 msgbox watch <session> [--on <done,attention>] [--once]   # done=做完，attention=等审批或提问
-msgbox unwatch <session>
-msgbox watches                                            # 查看全部订阅
+msgbox unwatch <session>                                  # 只取消你自己的订阅；--all 取消所有人的
+msgbox watches [--session <session>]                      # 查看订阅（每条带 subscriber：谁会被提醒）
 msgbox create ... --notify-on <done,attention>            # 派活时顺带挂一次性订阅
 msgbox send <session> ... --notify-on <done,attention>
 ```
 
 - 用户说“做完叫我” → `--on done --once`（或派活时 `--notify-on done`）；“卡住/要审批时叫我” → 加上 `attention`；“一直盯着” → 不加 `--once`。
 - `--once`：含 `done` 时第一次做完后结束；只有 `attention` 时第一次叫醒后结束。
-- 再次 `watch` 同一会话覆盖原订阅；`watch` 不带 `--on` 等于 `--on done`。
+- 再次 `watch` 同一会话覆盖你原来的订阅；`watch` 不带 `--on` 等于 `--on done`。
+- 一个会话可以被多方订阅：你（`subscriber: "dispatcher"`）、产品经理或施工方的会话（`subscriber: "claude:…"` 等）。各自收到提醒，互不影响；你 `unwatch` 只取消你自己的。
+- 产品经理可能按 Kaho 的要求替你挂或取消订阅，`msgbox watches --session <会话>` 能看到。你也可以替别人挂：`--for <会话>`（比如让产品经理的会话在施工方做完时收到提醒）。
 
 ## 各方直接沟通：查记录
 

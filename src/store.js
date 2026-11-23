@@ -70,11 +70,13 @@ CREATE TABLE IF NOT EXISTS webhook_queue (
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_status ON webhook_queue(status, nextSendAt);
 
 CREATE TABLE IF NOT EXISTS watched_sessions (
-  sessionRef  TEXT PRIMARY KEY,
+  sessionRef  TEXT NOT NULL,
+  subscriber  TEXT NOT NULL DEFAULT 'dispatcher',
   createdAt   INTEGER NOT NULL,
   onDone      INTEGER NOT NULL DEFAULT 1,
   onAttention INTEGER NOT NULL DEFAULT 0,
-  once        INTEGER NOT NULL DEFAULT 0
+  once        INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (sessionRef, subscriber)
 );
 `;
 
@@ -93,11 +95,30 @@ function migrateSubscriptions(db) {
   if (!w.includes('onDone')) db.exec('ALTER TABLE watched_sessions ADD COLUMN onDone INTEGER NOT NULL DEFAULT 1');
   if (!w.includes('onAttention')) db.exec('ALTER TABLE watched_sessions ADD COLUMN onAttention INTEGER NOT NULL DEFAULT 0');
   if (!w.includes('once')) db.exec('ALTER TABLE watched_sessions ADD COLUMN once INTEGER NOT NULL DEFAULT 0');
+  // 多方订阅（2026-11-23）：一个会话可被多方订阅，主键改为 (会话, 订阅者)；旧订阅都是调度员的。
+  if (!w.includes('subscriber')) {
+    db.exec(`BEGIN;
+      CREATE TABLE watched_sessions_v2 (
+        sessionRef  TEXT NOT NULL,
+        subscriber  TEXT NOT NULL DEFAULT 'dispatcher',
+        createdAt   INTEGER NOT NULL,
+        onDone      INTEGER NOT NULL DEFAULT 1,
+        onAttention INTEGER NOT NULL DEFAULT 0,
+        once        INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (sessionRef, subscriber));
+      INSERT INTO watched_sessions_v2 (sessionRef, subscriber, createdAt, onDone, onAttention, once)
+        SELECT sessionRef, 'dispatcher', createdAt, onDone, onAttention, once FROM watched_sessions;
+      DROP TABLE watched_sessions;
+      ALTER TABLE watched_sessions_v2 RENAME TO watched_sessions;
+      COMMIT;`);
+  }
   const t = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
   if (!t.includes('notifyOn')) db.exec('ALTER TABLE tasks ADD COLUMN notifyOn TEXT');
   // 每条事件的叫醒结论（woke / paused / no-interest …），供管理页解释「为什么叫醒或没叫醒」。
   const e = db.prepare('PRAGMA table_info(events)').all().map((c) => c.name);
   if (!e.includes('wake')) db.exec('ALTER TABLE events ADD COLUMN wake TEXT');
+  // 多方订阅时每个订阅者各自的结论：[{ subscriber, result }]（JSON）。
+  if (!e.includes('wakeDetail')) db.exec('ALTER TABLE events ADD COLUMN wakeDetail TEXT');
   // 转发（create/send）的发送方角色；旧任务为 null，读时从正文身份说明推断。
   if (!t.includes('fromRole')) db.exec('ALTER TABLE tasks ADD COLUMN fromRole TEXT');
   // 各方直接沟通：发送方的会话（产品经理/施工方从自己会话里发时才有），
@@ -117,7 +138,9 @@ function subscriptionOf(row) {
   const on = [];
   if (row.onDone) on.push('done');
   if (row.onAttention) on.push('attention');
-  return { sessionRef: row.sessionRef, on, once: Boolean(row.once), createdAt: row.createdAt };
+  return {
+    sessionRef: row.sessionRef, subscriber: row.subscriber ?? 'dispatcher', on, once: Boolean(row.once), createdAt: row.createdAt,
+  };
 }
 
 function parseJson(text, fallback) {
@@ -281,7 +304,7 @@ export class Store {
       .get();
     // send 提交时已知会话：立即挂一次性订阅（在宿主可能报 idle 之前）。
     if (notify && sessionRef) {
-      this.watchSession({ sessionRef, on: notify.split(','), once: true, now });
+      this.watchSession({ sessionRef, subscriber: fromSession ?? 'dispatcher', on: notify.split(','), once: true, now });
     }
     return toTask(row);
   }
@@ -435,7 +458,9 @@ export class Store {
         );
       // create 成功后才知道会话：此时挂上派活时要求的一次性订阅。
       if (ok && row.action === ACTIONS.CREATE && sessionRef && row.notifyOn) {
-        this.watchSession({ sessionRef, on: row.notifyOn.split(','), once: true, now });
+        this.watchSession({
+          sessionRef, subscriber: row.fromSession ?? 'dispatcher', on: row.notifyOn.split(','), once: true, now,
+        });
       }
       const current = this.db.prepare('SELECT * FROM tasks WHERE taskId = ?').get(taskId);
       return { status: 'completed', task: toTask(current) };
@@ -601,6 +626,7 @@ export class Store {
         at: row.at,
         data: parseJson(row.data, null),
         wake: row.wake ?? null,
+        wakeDetail: parseJson(row.wakeDetail, null),
       }));
   }
 
@@ -654,12 +680,15 @@ export class Store {
         at: row.at,
         data: parseJson(row.data, null),
         wake: row.wake ?? null,
+        wakeDetail: parseJson(row.wakeDetail, null),
       }));
   }
 
-  setEventWake(eventId, wake) {
+  setEventWake(eventId, wake, detail = null) {
     if (!Number.isInteger(eventId)) return;
-    this.db.prepare('UPDATE events SET wake = ? WHERE id = ?').run(wake, eventId);
+    this.db
+      .prepare('UPDATE events SET wake = ?, wakeDetail = ? WHERE id = ?')
+      .run(wake, Array.isArray(detail) && detail.length ? JSON.stringify(detail) : null, eventId);
   }
 
   // ---- webhook_queue（票02：入队、补发、退避、到期放弃）-------------------
@@ -789,30 +818,45 @@ export class Store {
       ).changes;
   }
 
-  // ---- watched_sessions：订阅（谁在什么情况下叫醒 Grok）----------------------
+  // ---- watched_sessions：订阅（会话停下/等处理时叫醒谁）-----------------------
   /**
-   * 新增或覆盖一个会话的订阅。on ⊆ {done, attention}，缺省 ['done']；
+   * 新增或覆盖一条订阅。一个会话可被多方订阅，每个订阅者一条：subscriber 是
+   * 'dispatcher'（调度员，走 webhook）或某个会话引用（claude:… / zcode:…，hub 把提醒送进那个会话）。
+   * on ⊆ {done, attention}，缺省 ['done']；
    * once=true 时：订阅含 done 则在第一次「做完」后结束，否则在第一次叫醒后结束。
    */
-  watchSession({ sessionRef, on = ['done'], once = false, now = Date.now() }) {
+  watchSession({ sessionRef, subscriber = 'dispatcher', on = ['done'], once = false, now = Date.now() }) {
     const set = new Set(on);
     const onDone = set.has('done') ? 1 : 0;
     const onAttention = set.has('attention') ? 1 : 0;
     this.db
       .prepare(
-        `INSERT INTO watched_sessions (sessionRef, createdAt, onDone, onAttention, once)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(sessionRef) DO UPDATE SET
+        `INSERT INTO watched_sessions (sessionRef, subscriber, createdAt, onDone, onAttention, once)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(sessionRef, subscriber) DO UPDATE SET
            onDone = excluded.onDone, onAttention = excluded.onAttention, once = excluded.once`,
       )
-      .run(sessionRef, now, onDone, onAttention, once ? 1 : 0);
-    return { sessionRef, watched: true, on: [...set].filter((k) => k === 'done' || k === 'attention'), once: Boolean(once) };
+      .run(sessionRef, subscriber, now, onDone, onAttention, once ? 1 : 0);
+    return {
+      sessionRef, subscriber, watched: true, on: [...set].filter((k) => k === 'done' || k === 'attention'), once: Boolean(once),
+    };
   }
 
-  getSubscription(sessionRef) {
+  /** 某订阅者对这个会话的订阅（缺省调度员的）；没有返回 null。 */
+  getSubscription(sessionRef, subscriber = 'dispatcher') {
     return subscriptionOf(
-      this.db.prepare('SELECT * FROM watched_sessions WHERE sessionRef = ?').get(sessionRef),
+      this.db
+        .prepare('SELECT * FROM watched_sessions WHERE sessionRef = ? AND subscriber = ?')
+        .get(sessionRef, subscriber),
     );
+  }
+
+  /** 这个会话的全部订阅（各订阅者一条，先订先列）。 */
+  listSubscriptions(sessionRef) {
+    return this.db
+      .prepare('SELECT * FROM watched_sessions WHERE sessionRef = ? ORDER BY createdAt ASC, rowid ASC')
+      .all(sessionRef)
+      .map(subscriptionOf);
   }
 
   /**
@@ -820,20 +864,25 @@ export class Store {
    * agent.ask / agent.notify 叫醒过 Grok。maxAgeMs 防止漏报 idle 时把很久以前的
    * 主动汇报算进本轮。
    */
-  agentWokeThisTurn({ sessionRef, idleEventId, now = Date.now(), maxAgeMs = 6 * 60 * 60 * 1000 }) {
+  agentWokeThisTurn({
+    sessionRef, idleEventId, subscriber = 'dispatcher', now = Date.now(), maxAgeMs = 6 * 60 * 60 * 1000,
+  }) {
     if (!sessionRef || !Number.isInteger(idleEventId)) return false;
+    // 调度员：没送去别处的 notify/ask 才算；会话订阅者：送进它那个会话的才算。
+    const peer = subscriber !== 'dispatcher';
     const row = this.db
       .prepare(
         `SELECT 1 FROM events
           WHERE sessionRef = ? AND type IN ('agent.ask', 'agent.notify')
-            AND json_extract(data, '$.routedTo') IS NULL
+            AND (CASE WHEN ? = 1 THEN json_extract(data, '$.routedTo') = ?
+                      ELSE json_extract(data, '$.routedTo') IS NULL END)
             AND id < ? AND at >= ?
             AND id > COALESCE((SELECT MAX(id) FROM events
                                 WHERE sessionRef = ? AND type = 'session.idle' AND id < ?
                                   AND COALESCE(json_extract(data, '$.background'), 0) = 0), 0)
           LIMIT 1`,
       )
-      .get(sessionRef, idleEventId, now - maxAgeMs, sessionRef, idleEventId);
+      .get(sessionRef, peer ? 1 : 0, peer ? subscriber : null, idleEventId, now - maxAgeMs, sessionRef, idleEventId);
     return Boolean(row);
   }
 
@@ -868,28 +917,29 @@ export class Store {
   listStalePaused({ now = Date.now(), olderThanMs, all = false, maxAgeMs = 3 * 24 * 60 * 60 * 1000 }) {
     return this.db
       .prepare(
-        `SELECT e.id AS id, e.sessionRef AS sessionRef, e.at AS at, w.sessionRef AS watched
+        `SELECT e.id AS id, e.sessionRef AS sessionRef, e.at AS at,
+                EXISTS (SELECT 1 FROM watched_sessions w WHERE w.sessionRef = e.sessionRef AND w.onDone = 1) AS watched
            FROM (SELECT sessionRef, MAX(id) AS id FROM events
                   WHERE sessionRef IS NOT NULL AND type IN ('session.idle', 'session.needs_attention')
                   GROUP BY sessionRef) last
            JOIN events e ON e.id = last.id
-           LEFT JOIN watched_sessions w ON w.sessionRef = e.sessionRef AND w.onDone = 1
           WHERE e.type = 'session.idle'
             AND COALESCE(json_extract(e.data, '$.background'), 0) > 0
             AND COALESCE(e.wake, '') NOT LIKE ?
             AND e.at <= ? AND e.at >= ?
-            AND (? = 1 OR w.sessionRef IS NOT NULL)`,
+            AND (? = 1 OR watched = 1)`,
       )
       // 兜底跳过所有 stale-*；复查只跳过已复查纠正过的（兜底叫醒过的仍可被复查纠正状态）。
       .all(all ? 'stale-resolved' : 'stale-%', now - olderThanMs, all ? now - maxAgeMs : 0, all ? 1 : 0)
-      .map((r) => ({ eventId: r.id, sessionRef: r.sessionRef, at: r.at, subscribed: r.watched != null }));
+      .map((r) => ({ eventId: r.id, sessionRef: r.sessionRef, at: r.at, subscribed: Boolean(r.watched) }));
   }
 
-  unwatchSession({ sessionRef }) {
-    const info = this.db
-      .prepare('DELETE FROM watched_sessions WHERE sessionRef = ?')
-      .run(sessionRef);
-    return { sessionRef, watched: false, removed: info.changes > 0 };
+  /** 取消某订阅者的订阅（缺省调度员的）；all=true 取消这个会话的全部订阅。 */
+  unwatchSession({ sessionRef, subscriber = 'dispatcher', all = false }) {
+    const info = all
+      ? this.db.prepare('DELETE FROM watched_sessions WHERE sessionRef = ?').run(sessionRef)
+      : this.db.prepare('DELETE FROM watched_sessions WHERE sessionRef = ? AND subscriber = ?').run(sessionRef, subscriber);
+    return { sessionRef, subscriber: all ? null : subscriber, watched: false, removed: Number(info.changes) };
   }
 
   isSessionWatched(sessionRef) {
@@ -901,7 +951,7 @@ export class Store {
 
   listWatchedSessions() {
     return this.db
-      .prepare('SELECT * FROM watched_sessions ORDER BY createdAt ASC')
+      .prepare('SELECT * FROM watched_sessions ORDER BY createdAt ASC, rowid ASC')
       .all()
       .map(subscriptionOf);
   }

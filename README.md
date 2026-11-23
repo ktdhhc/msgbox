@@ -57,9 +57,9 @@ msgbox rename <session> --title <新名字>             改会话标题（ZCode 
 msgbox wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any]
 msgbox wait <session> --command <commandId> [--timeout <ms>]  无需 JSON 等宿主操作
 msgbox task <taskId>                               查单个任务当前状态
-msgbox watch <session> [--on <done,attention>] [--once]  订阅：会话做完/等处理时叫醒调度员
-msgbox unwatch <session>                           取消订阅
-msgbox watches                                     列出全部订阅
+msgbox watch <session> [--on <done,attention>] [--once] [--for <调度员|会话|我>]  订阅：会话做完/等处理时提醒订阅者
+msgbox unwatch <session> [--for <调度员|会话|我> | --all]   取消某订阅者的（或全部）订阅
+msgbox watches [--session <session>]                       列出订阅（可只看一个会话）
 msgbox whoami                                      我是谁、各方称呼（含别名）与在线情况
 msgbox events [--since <id>]                       事件历史（持久化递增 ID）
 msgbox ask "<问题>" [--session <session>] [--to 调度员]     宿主 agent 主动提问，等对方决定
@@ -125,7 +125,7 @@ msgbox mode zcode:s1 yolo
 ```
 
 - `operation` 是 create/send 成功回执里**宿主返回的可等待操作引用**（桥回执 `result.operation` 原样透传，形如 `{sessionId, commandId, …}`，字段名与宿主一致）。查询类动作、失败回执与 `pending` 时该字段为 `null`；hub 内部的派发对象（taskId/requestId/action/input）不经此字段暴露。
-- 查询类命令：`task` → `{"ok":true,"task":{…}}`；`hosts` → `{"ok":true,"hosts":[…]}`；`events` → `{"ok":true,"events":[…],"lastId":N}`；`watch` → `{"ok":true,"session":"…","watched":true,"on":["done"],"once":false}`；`unwatch` → `{"ok":true,"session":"…","watched":false}`；`watches` → `{"ok":true,"watches":[{"sessionRef","on","once","createdAt"}]}`；`ask`/`notify` → `{"ok":true,"eventId":N}`。
+- 查询类命令：`task` → `{"ok":true,"task":{…}}`；`hosts` → `{"ok":true,"hosts":[…]}`；`events` → `{"ok":true,"events":[…],"lastId":N}`；`watch` → `{"ok":true,"session":"…","subscriber":"dispatcher","watched":true,"on":["done"],"once":false,"subscribers":[…]}`；`unwatch` → `{"ok":true,"session":"…","subscriber":"…"|null,"watched":false,"removed":N,"subscribers":[…]}`；`watches` → `{"ok":true,"watches":[{"sessionRef","subscriber","on","once","createdAt"}]}`；`ask`/`notify` → `{"ok":true,"eventId":N}`。
 
 **wait 的两种分支**（按参数形态自动区分，语义不同）：
 
@@ -201,7 +201,7 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 
 - 产品经理/施工方从自己会话里 `send`/`create`（Claude 里也可以用插件工具 `msgbox_send`）时，CLI 带上发送方会话（`fromSession`），hub 只在该会话所在宿主的角色就是发送方角色时才认。身份说明里 `recv` 带 `--session <发送方会话> --direct`，`reply` 是 `notify|ask --to <发送方会话>`；hub 代送的回报/提问带 `--kind report|question`，`reply` 是 `send <发送方会话>`。
 - **回报送给谁**：会话调 `notify`/`ask` 时，hub 看送进这个会话的最近一条已送达转发（24 小时内）。它带发送方会话，就把回报/提问作为一条转发送进那个会话（任务表 `peerKind` = notify/ask），**不叫醒调度员、不抄送**，事件叫醒结论记 `peer`；否则照旧叫醒调度员。`--to 调度员`（`to:"dispatcher"`）强制送调度员。回执多带 `to`（对方角色）、`routedTo`（对方会话）、`taskId`。
-- 送回去的回报不算“本轮已叫醒调度员”，不会吞掉调度员订阅的“做完”。
+- 送回去的回报不算“本轮已叫醒调度员”，不会吞掉调度员订阅的“做完”；但会吞掉那个会话自己订阅的“做完”（它已经收到回报了）。
 - **调度员查记录**：`msgbox talks`（`GET /api/talks?session=&limit=`，默认 50、上限 500）按时间旧→新列出这些沟通：`kind`（message / new-session / report / question）、`from`/`to`（角色、称呼、会话）、送达情况、正文（去掉身份说明）。`--session` 只看发送方或收件方是它的。控制台时间线里也能看到这些转发。
 
 ## 6. 叫醒规则：只按用户的要求
@@ -213,9 +213,21 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
    - `done`：该会话一轮做完（`session.idle`）时叫醒。
    - `attention`：该会话在等审批或提问（`session.needs_attention`）时叫醒。Claude 桥会细分，摘要为 `session is waiting for approval` 或 `session is asking the user a question`；ZCode 分不清，摘要为 `session needs attention`。
    - `--once`：订阅含 `done` 时在第一次做完后自动结束（期间的 attention 照常叫醒、不结束它）；只订 `attention` 时在第一次叫醒后结束。不加 `--once` 一直有效，直到 `unwatch`。
-   - 再次 `watch` 同一会话会覆盖原订阅；`msgbox watches` 查看全部。`watch` 不带 `--on` 等于 `--on done`。
+   - 同一订阅者再次 `watch` 同一会话会覆盖它原来的订阅；`msgbox watches` 查看全部。`watch` 不带 `--on` 等于 `--on done`。
 
 没有订阅的会话，做完、等审批、提问都**不叫醒**，事件照常入库，Grok 可用 `msgbox events` 查。
+
+### 多方订阅：谁订就提醒谁（2026-11-23）
+
+一个会话可以被多方订阅，订阅表的主键是（被盯的会话，订阅者）。会话停下或等处理时，hub 逐个订阅者判断：
+
+- 订阅者是**调度员**（`dispatcher`）：照旧走 webhook 叫醒，规则同上。
+- 订阅者是**产品经理/施工方的某个会话**（`claude:…` / `zcode:…`）：hub 把提醒作为一条消息送进那个会话，例如“施工方会话 zcode:s1 这一轮做完了（你订阅了它的做完提醒）。”，末尾 `<msgbox_reminder>` 写 `--kind done` 或 `--kind attention`。不叫醒调度员，记录在 `msgbox talks` 里（kind 为 `done` / `attention`）。
+- 订阅者是谁：`watch` 不写 `--for` 时，在产品经理/施工方会话里运行就是那个会话，否则（调度员）是调度员。`--for 调度员`、`--for <会话>`、`--for 我` 可以替别人挂或取消，例如用户让产品经理“帮调度员挂上这个会话的订阅”。`unwatch` 只取消指定订阅者的，`--all` 取消全部。
+- 派活带 `--notify-on`：发送方是产品经理/施工方会话（带 `fromSession`）时订给发送方，否则订给调度员。
+- once、暂停、兜底、去重都按订阅者各自算：一个订阅者的 once 结束不影响别人；去重只看这一轮 notify/ask 有没有送到**这个**订阅者（送调度员的看没送去别处的，送会话的看 `routedTo` 是不是它）。
+- 事件的 `wake` 记总结论（调度员叫醒了记 `woke`，只提醒了会话记 `peer`，都没有记第一个原因），有两个以上订阅者时 `wakeDetail` 记每个订阅者各自的结论。
+- 订阅者不能是调度员宿主的会话，也不能是被盯的会话自己。旧库升级时原有订阅都归调度员。
 
 **暂停不算做完**：桥在 `session.idle` 里报停下时仍在跑的后台任务数（`data.background`：ZCode 数 readRows 里 backgrounded 且 running 的子 agent/命令，Claude 取 Stop 钩子的 `background_tasks`，不含定时唤醒）。`background>0` 表示主 agent 停下等后台回流：**不叫醒、不消耗 `--once`**（日志 `webhook.paused`）。暂停超过 10 分钟，hub 向 ZCode 桥实时复查后台数（每 10 分钟最多一次，含没订阅的会话，只看 3 天内）；复查为 0 且不在运行，就补记一条 `data.kind:"recheck"` 的停下事件，按正常“做完”规则处理（结论 `stale-resolved`），纠正旧插件误算或回流漏报。暂停超过 60 分钟仍没有新的状态事件，hub 兜底叫醒一次，摘要为 `session paused for background tasks and has not resumed`；兜底结论记在事件上，hub 重启不会重复兜底。读不到后台数（旧桥）时按真停下处理。
 

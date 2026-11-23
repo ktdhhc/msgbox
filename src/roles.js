@@ -71,7 +71,9 @@ export function identityFooter({ host, fromRole, fromSession = null, peerKind = 
   const to = roleForHost(host, roles);
   const fromName = from?.name ?? '调度员';
   const peer = Boolean(fromSession && from && from.role !== 'dispatcher');
-  const kind = peer && peerKind === 'notify' ? ' --kind report' : peer && peerKind === 'ask' ? ' --kind question' : '';
+  // hub 代送的：回报、提问，或订阅的「做完 / 等处理」提醒。
+  const KIND = { notify: 'report', ask: 'question', done: 'done', attention: 'attention' };
+  const kind = peer && KIND[peerKind] ? ` --kind ${KIND[peerKind]}` : '';
   const recv = `msgbox recv${kind} --from ${fromName}${peer ? ` --session ${fromSession} --direct` : ''}${to ? ` --as ${to.name}` : ''}`;
   const reply = !peer
     ? `msgbox reply notify|ask --to ${dispatcher?.name ?? '调度员'}` // 没带发送方会话：回报总是送调度员

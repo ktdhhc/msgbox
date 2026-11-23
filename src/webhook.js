@@ -13,7 +13,9 @@
 //  - agent.ask / agent.notify：agent 主动调用，一律叫醒。
 //  - session.idle / session.needs_attention：只在会话有订阅（msgbox watch，
 //    或 create/send --notify-on）且订阅了 done / attention 时叫醒；派活本身不再叫醒。
-//  - 去重：本轮已有 agent.ask/notify 叫醒过 Grok 时，同会话的「做完」不再叫醒。
+//  - 多方订阅（2026-11-23）：一个会话可被多方订阅，逐个订阅者各自判断。订阅者是调度员走
+//    webhook；是某个会话（产品经理/施工方）由 hub 把提醒作为一条消息送进那个会话（deliverToSession）。
+//  - 去重：本轮已有 agent.ask/notify 送到过这个订阅者时，同会话的「做完」不再提醒它。
 //  - 暂停（2026-11-19）：idle 的 data.background>0 表示主 agent 停下等后台任务回流，
 //    不叫醒、不消耗 once；去重的「上一轮」边界只算真停下的 idle。暂停超过
 //    pausedFallbackMs 仍没有新状态事件时由 pump() 兜底叫醒一次。
@@ -150,6 +152,8 @@ export function createWebhook({
   recheckEveryMs = 10 * 60 * 1000,
   sendTimeoutMs = DEFAULTS.WEBHOOK_SEND_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
+  // 订阅者是会话时的送达：({ subscriber, type, sessionRef, eventId, kind, stale }) => boolean，由 hub 提供。
+  deliverToSession = null,
 } = {}) {
   if (!store || typeof log !== 'function') {
     throw new TypeError('store and log are required');
@@ -220,9 +224,9 @@ export function createWebhook({
    * 的业务响应（hub 以 fire-and-forget 调用，测试可直接 await）。
    */
   // 把叫醒结论记到事件上（管理页据此解释为什么叫醒/没叫醒）；记录失败不影响决策。
-  function recordWake(eventId, wake) {
+  function recordWake(eventId, wake, detail = null) {
     try {
-      if (Number.isInteger(eventId) && typeof store.setEventWake === 'function') store.setEventWake(eventId, wake);
+      if (Number.isInteger(eventId) && typeof store.setEventWake === 'function') store.setEventWake(eventId, wake, detail);
     } catch {
       /* 忽略 */
     }
@@ -230,41 +234,78 @@ export function createWebhook({
 
   async function onEvent(ev = {}) {
     const r = await decide(ev);
-    const wake = r.woke ? 'woke' : r.reason;
-    recordWake(ev.eventId, ev.stale ? (r.woke ? 'stale-woke' : `stale-${r.reason}`) : wake);
+    // 有订阅者被提醒时：调度员被叫醒记 woke，只送了会话记 peer；都没有记第一个原因。
+    const wake = r.woke ? 'woke' : r.peer ? 'peer' : r.reason;
+    const detail = Array.isArray(r.results) && r.results.length > 1 ? r.results : null;
+    recordWake(ev.eventId, ev.stale ? `stale-${wake}` : wake, detail);
     return r;
   }
 
-  async function decide({
-    type, sessionRef = null, eventId = null, at = null, summary = null, kind = null,
-    background = null, stale = false,
-  } = {}) {
+  async function decide(ev = {}) {
+    const { type, sessionRef = null } = ev;
     try {
       if (!isWakeType(type)) return { woke: false, reason: 'type-not-wake' };
+      if (type !== EVENTS.SESSION_IDLE && type !== EVENTS.SESSION_NEEDS_ATTENTION) return await wakeDispatcher(ev);
 
-      if (type === EVENTS.SESSION_IDLE || type === EVENTS.SESSION_NEEDS_ATTENTION) {
-        // 只按订阅叫醒（用户经 Grok 明确要求的）：idle 需订阅 done，
-        // needs_attention 需订阅 attention；无会话引用无从匹配，不叫醒。
-        if (!sessionRef) return { woke: false, reason: 'no-session' };
-        if (sessionRef) store.clearAwaitingIdle(sessionRef); // 旧标记收尾，不再参与叫醒
-        const sub = store.getSubscription(sessionRef);
-        const want = type === EVENTS.SESSION_IDLE ? 'done' : 'attention';
-        if (!sub || !sub.on.includes(want)) return { woke: false, reason: 'no-interest' };
-        // 暂停等后台回流：不是做完，不叫醒、不消耗 once（兜底见 pump）。
-        if (want === 'done' && !stale && Number.isInteger(background) && background > 0) {
-          log('webhook.paused', { eventType: type });
-          return { woke: false, reason: 'paused' };
-        }
-        // once：含 done 的订阅在第一次「做完」后结束；只订 attention 的在第一次叫醒后结束。
-        const ends = !stale && sub.once && (want === 'done' || !sub.on.includes('done'));
-        if (ends) store.unwatchSession({ sessionRef });
-        // 去重：本轮 agent 已主动 notify/ask 叫醒过 Grok，「做完」不再重复叫醒。
-        if (want === 'done' && !stale && store.agentWokeThisTurn({ sessionRef, idleEventId: eventId, now: now() })) {
-          log('webhook.absorbed', { eventType: type });
-          return { woke: false, reason: 'absorbed' };
-        }
+      // 只按订阅提醒：idle 需订阅 done，needs_attention 需订阅 attention；无会话引用无从匹配。
+      if (!sessionRef) return { woke: false, reason: 'no-session' };
+      store.clearAwaitingIdle(sessionRef); // 旧标记收尾，不再参与叫醒
+      const want = type === EVENTS.SESSION_IDLE ? 'done' : 'attention';
+      const subs = store.listSubscriptions(sessionRef).filter((s) => s.on.includes(want));
+      if (subs.length === 0) return { woke: false, reason: 'no-interest' };
+      // 暂停等后台回流：不是做完，谁都不提醒、不消耗 once（兜底见 pump）。
+      if (want === 'done' && !ev.stale && Number.isInteger(ev.background) && ev.background > 0) {
+        log('webhook.paused', { eventType: type });
+        return { woke: false, reason: 'paused' };
       }
+      const results = [];
+      for (const sub of subs) {
+        results.push({ subscriber: sub.subscriber, result: await notifySubscriber(ev, sub, want) });
+      }
+      const woke = results.some((r) => r.result === 'woke');
+      const peer = results.some((r) => r.result === 'peer');
+      return { woke, peer, reason: woke || peer ? undefined : results[0].result, results };
+    } catch {
+      // 决策异常不影响事件入库与业务响应；只记受控错误码。
+      log('webhook.internal');
+      return { woke: false, reason: 'internal' };
+    }
+  }
 
+  /** 一个订阅者：处理 once、去重，然后叫醒调度员或把提醒送进订阅者会话。返回结论码。 */
+  async function notifySubscriber(ev, sub, want) {
+    const { type, sessionRef, eventId, stale = false } = ev;
+    // once：含 done 的订阅在第一次「做完」后结束；只订 attention 的在第一次提醒后结束。
+    const ends = !stale && sub.once && (want === 'done' || !sub.on.includes('done'));
+    if (ends) store.unwatchSession({ sessionRef, subscriber: sub.subscriber });
+    // 去重：本轮 agent 已主动 notify/ask 送到过这个订阅者，「做完」不再重复提醒。
+    if (want === 'done' && !stale
+      && store.agentWokeThisTurn({ sessionRef, idleEventId: eventId, subscriber: sub.subscriber, now: now() })) {
+      log('webhook.absorbed', { eventType: type });
+      return 'absorbed';
+    }
+    if (sub.subscriber === 'dispatcher') {
+      const r = await wakeDispatcher(ev);
+      return r.woke ? 'woke' : r.reason;
+    }
+    if (typeof deliverToSession !== 'function') return 'internal';
+    const key = `${sessionRef}|${type}${stale ? '|stale' : ''}|${sub.subscriber}`;
+    const current = now();
+    const last = lastAttemptAt.get(key);
+    if (last !== undefined && current - last < debounceMs) return 'debounced';
+    lastAttemptAt.set(key, current);
+    const ok = deliverToSession({
+      subscriber: sub.subscriber, type, sessionRef, eventId, kind: ev.kind ?? null, stale,
+    });
+    log(ok ? 'webhook.peer' : 'webhook.internal', { eventType: type });
+    return ok ? 'peer' : 'internal';
+  }
+
+  /** 叫醒调度员（webhook）：防抖、组正文、发送，失败入队重试。 */
+  async function wakeDispatcher({
+    type, sessionRef = null, eventId = null, at = null, summary = null, kind = null, stale = false,
+  } = {}) {
+    try {
       const config = resolveConfig();
       if (!config) {
         log('webhook.unconfigured', { eventType: type });

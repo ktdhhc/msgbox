@@ -1,6 +1,6 @@
 ---
 name: msgbox-callback
-description: 让 ZCode 里的 agent 用 msgbox 汇报、提问、给别的会话发消息。任务要求“完成后通知/回报调度员（别名：调度bot、Grok bot、Grok）或产品经理”、汇报进度、定时回调时用 notify；需要对方做决定时用 ask；要直接给产品经理（Claude）或别的会话发消息用 send。命令一律用完整路径，不依赖 PATH。
+description: 让 ZCode 里的 agent 用 msgbox 汇报、提问、给别的会话发消息。任务要求“完成后通知/回报调度员（别名：调度bot、Grok bot、Grok）或产品经理”、汇报进度、定时回调时用 notify；需要对方做决定时用 ask；要直接给产品经理（Claude）或别的会话发消息用 send；要在某个会话做完或等审批时提醒谁（自己、调度员或别的会话）用 watch。命令一律用完整路径，不依赖 PATH。
 ---
 
 # msgbox 回调技能
@@ -27,7 +27,7 @@ node C:\1projects\message_box\msgbox\bin\msgbox.mjs whoami
 
 ```
 <msgbox_reminder>
-msgbox recv [--kind report|question] --from <发送方> [--session <发送方会话> --direct] --as <你的身份>
+msgbox recv [--kind report|question|done|attention] --from <发送方> [--session <发送方会话> --direct] --as <你的身份>
 msgbox reply notify|ask --to <回报送到哪>        或        msgbox reply send <发送方会话>
 </msgbox_reminder>
 ```
@@ -35,11 +35,13 @@ msgbox reply notify|ask --to <回报送到哪>        或        msgbox reply se
 - `recv`：这条消息的来历。
   - `--from`：谁发的（调度员 / 产品经理 / 施工方）。
   - `--session … --direct`：对方从它自己的会话直接发来，没有经过调度员。
-  - `--kind report`：这是对方给你的回报；`--kind question`：这是对方问你的问题。没有 `--kind` 就是普通的消息或派活。
+  - `--kind report`：这是对方给你的回报；`--kind question`：这是对方问你的问题。
+  - `--kind done` / `--kind attention`：你订阅了那个会话，这是 hub 发来的提醒：它这一轮做完了 / 在等审批或提问。
+  - 没有 `--kind` 就是普通的消息或派活。
   - `--as`：你在 msgbox 里的身份。
 - `reply`：要回应时怎么做（真正的命令都要写完整路径，见下面“命令”）。
   - `notify|ask --to <X>`：正文要求做完回报时，用 `notify`（汇报）或 `ask`（提问），会自动送到 X，不用自己加 `--to`。X 是调度员，或者是直接发来的那个会话。
-  - `send <会话>`：对方的回报或提问。要回话（比如回答它的问题），用 `send` 发到这个会话；只是知会你的回报，不用回。
+  - `send <会话>`：对方的回报、提问或订阅提醒。要回话（比如回答它的问题），用 `send` 发到这个会话；只是知会你的，不用回。
 
 ## 回报送到谁
 
@@ -63,6 +65,19 @@ node C:\1projects\message_box\msgbox\bin\msgbox.mjs send claude:<会话 id> --pr
 ```
 
 对方的回报会作为新消息送回本会话。
+
+## 订阅：某个会话做完或等审批时提醒谁
+
+一个会话可以有好几个订阅者，各自收到提醒：调度员收到 webhook 叫醒，会话收到一条新消息。只在用户要求时订阅或替别人订阅。
+
+```
+node C:\1projects\message_box\msgbox\bin\msgbox.mjs watch <被盯的会话> [--on done,attention] [--once] [--for 调度员|<会话>]
+node C:\1projects\message_box\msgbox\bin\msgbox.mjs unwatch <被盯的会话> [--for 调度员|<会话> | --all]
+node C:\1projects\message_box\msgbox\bin\msgbox.mjs watches --session <被盯的会话>
+```
+
+- 不写 `--for` 就是订给本会话自己；`--for 调度员` 替调度员挂或取消；`--all` 取消所有人的。
+- `send` / `create` 加 `--notify-on done`：派活时顺便订给自己，只提醒一次。
 
 ## 前提
 

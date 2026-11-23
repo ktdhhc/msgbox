@@ -40,14 +40,15 @@ const USAGE =
   'mode <session> <build|guarded|yolo> | rename <session> --title <新名字> | ' +
   'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | ' +
   'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
-  'watch <session> [--on <done,attention>] [--once] | unwatch <session> | watches | events [--since <id>] | ' +
+  'watch <session> [--on <done,attention>] [--once] [--for <调度员|会话|我>] | unwatch <session> [--for <调度员|会话|我> | --all] | ' +
+  'watches [--session <session>] | events [--since <id>] | ' +
   'ask "<问题>" [--session <session>] [--to 调度员] | ' +
   'notify "<内容>" [--session <session>] [--to 调度员] | talks [--session <session>] [--limit <n>] | whoami | ui';
 
 const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
   'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session', 'command',
-  'on', 'notify-on', 'from', 'title', 'to',
+  'on', 'notify-on', 'from', 'title', 'to', 'for',
 ]);
 
 const COMMANDS = Object.freeze([
@@ -355,11 +356,32 @@ async function cmdEvents(conn, flags) {
   return r.exitCode;
 }
 
+/**
+ * 订阅者：--for 调度员（或别名）、--for <会话引用>、--for 我/me（调用方自己的会话）；
+ * 不写时谁订就是谁：在产品经理/施工方会话里运行就是那个会话，否则是调度员。不认识返回 null。
+ */
+function subscriberFlag(flags) {
+  const v = flags.for;
+  if (v === undefined) return callerSession() ?? 'dispatcher';
+  if (typeof v !== 'string') return null;
+  if (v === '我' || v.toLowerCase() === 'me') return callerSession() ?? null;
+  if (resolveRole(v)?.role === 'dispatcher') return 'dispatcher';
+  return isSafeSessionRef(v) ? v : null;
+}
+
 async function cmdWatch(conn, flags, positional, watching) {
   if (positional.length !== 1 || !isSafeSessionRef(positional[0])) {
     return emitError(ERRORS.INVALID_INPUT);
   }
   const body = { session: positional[0] };
+  if (flags.all) {
+    if (watching || flags.for !== undefined) return emitError(ERRORS.INVALID_INPUT);
+    body.all = true;
+  } else {
+    const subscriber = subscriberFlag(flags);
+    if (!subscriber) return emitError(ERRORS.INVALID_INPUT);
+    body.subscriber = subscriber;
+  }
   if (watching) {
     if (flags.on !== undefined) {
       const on = parseWatchKinds(flags.on);
@@ -380,8 +402,10 @@ async function cmdWatch(conn, flags, positional, watching) {
   return r.exitCode;
 }
 
-async function cmdWatches(conn) {
-  const r = await callHub(conn, { method: 'GET', route: '/api/watches', timeoutMs: 10_000 });
+async function cmdWatches(conn, flags) {
+  if (flags.session !== undefined && !isSafeSessionRef(flags.session)) return emitError(ERRORS.INVALID_INPUT);
+  const route = flags.session ? `/api/watches?session=${encodeURIComponent(flags.session)}` : '/api/watches';
+  const r = await callHub(conn, { method: 'GET', route, timeoutMs: 10_000 });
   emit(r.body);
   return r.exitCode;
 }
@@ -833,7 +857,7 @@ export async function run(args = []) {
         const v = rest[++i];
         if (v === undefined || v.startsWith('--')) return emitError(ERRORS.INVALID_INPUT);
         flags[name] = v;
-      } else if (name === 'messages' || name === 'once' || name === 'activity' || name === 'debug' || name === 'no-identity') {
+      } else if (name === 'messages' || name === 'once' || name === 'all' || name === 'activity' || name === 'debug' || name === 'no-identity') {
         flags[name] = true;
       } else {
         return emitError(ERRORS.INVALID_INPUT);
@@ -881,7 +905,7 @@ export async function run(args = []) {
     case 'unwatch':
       return cmdWatch(conn, flags, positional, false);
     case 'watches':
-      return cmdWatches(conn);
+      return cmdWatches(conn, flags);
     case 'events':
       return cmdEvents(conn, flags);
     case 'ask':

@@ -53,11 +53,22 @@ const WAKE = {
   'no-session': ['无会话', '', '事件没带会话，无法匹配订阅'],
   'type-not-wake': ['不叫醒类', '', '桥上下线这类事件从不叫醒'],
   'internal': ['内部错误', 'red', 'hub 决策时出错，看 hub 日志'],
-  'peer': ['直接送回对方', 'violet', '这个会话最近的消息是产品经理/施工方直接发来的，回报送回了发送方会话，没有叫醒调度员（调度员用 msgbox talks 查）'],
+  'peer': ['直接送回对方', 'violet', '回报/提问送回了直接发来消息的会话，或把做完/等处理提醒送进了订阅它的会话，没有叫醒调度员（调度员用 msgbox talks 查）'],
+  'stale-peer': ['兜底提醒订阅会话', 'amber', '暂停等后台超过 60 分钟一直没继续，兜底提醒了订阅它的会话'],
 };
+// 订阅者显示名：调度员，或会话标题。
+const subscriberName = (s) => (s === 'dispatcher' ? '调度员' : shortName(s));
+function wakeTitle(ev, base) {
+  if (!Array.isArray(ev.wakeDetail)) return base;
+  const lines = ev.wakeDetail.map((d) => `${subscriberName(d.subscriber)}：${(WAKE[d.result] || [d.result])[0]}`);
+  return [base, '各订阅者：', ...lines].filter(Boolean).join('\n');
+}
 function wakeInfo(ev) {
   if (ev.wake) {
-    if (WAKE[ev.wake]) return WAKE[ev.wake];
+    if (WAKE[ev.wake]) {
+      const [l, c, t] = WAKE[ev.wake];
+      return [l, c, wakeTitle(ev, t)];
+    }
     if (ev.wake.startsWith('stale-')) return ['兜底未叫醒', '', `暂停兜底检查：${(WAKE[ev.wake.slice(6)] || [ev.wake])[0]}`];
     return [ev.wake, '', ''];
   }
@@ -349,14 +360,18 @@ function phaseOf(ref, events) {
   return ['已停下', 'green', '最近一次停下时没有后台任务'];
 }
 
-function subText(w) {
-  if (!w) return chip('无订阅', '', '这个会话停下/等审批都不会叫醒调度员（agent 主动 notify/ask 仍会）');
-  const kinds = w.on.map((k) => (k === 'done' ? '做完' : k === 'attention' ? '等审批/提问' : k)).join(' + ');
-  return el('span', {}, chip(kinds, 'blue'), ' ', el('span', { class: 'why' }, w.once ? '一次性' : '持续'));
+function subText(list) {
+  if (!list || !list.length) return chip('无订阅', '', '这个会话停下/等审批都不会提醒谁（agent 主动 notify/ask 仍会送出）');
+  return el('div', {}, ...list.map((w) => {
+    const kinds = w.on.map((k) => (k === 'done' ? '做完' : k === 'attention' ? '等审批/提问' : k)).join(' + ');
+    return el('div', {}, el('span', { class: 'why' }, `${subscriberName(w.subscriber ?? 'dispatcher')}：`),
+      chip(kinds, 'blue'), ' ', el('span', { class: 'why' }, w.once ? '一次性' : '持续'));
+  }));
 }
 
 function renderSessions(data) {
-  const watches = new Map(data.watches.map((w) => [w.sessionRef, w]));
+  const watches = new Map();
+  for (const w of data.watches) watches.set(w.sessionRef, [...(watches.get(w.sessionRef) || []), w]);
   const refs = [];
   const seen = new Set();
   for (const e of data.events) {

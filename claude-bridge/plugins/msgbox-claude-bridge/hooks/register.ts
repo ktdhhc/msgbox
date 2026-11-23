@@ -18,6 +18,10 @@ import type { Register } from 'claude-code'
 //     (to: "调度员" forces the dispatcher). 调度员 reads these talks with `msgbox talks`.
 //   - 0.3.4: msgbox_list shows ZCode session ids (ZCode rows carry session as an object).
 //   - 0.3.5: the msgbox skill explains the <msgbox_reminder> footer the hub now adds.
+//   - 0.3.6: subscriptions. A session can be watched by several parties; whoever subscribes is the
+//     one reminded when it stops or waits (调度员 by webhook, a session by a message the hub puts in
+//     it). msgbox_watch subscribes or cancels for this session, for 调度员, or for another session;
+//     msgbox_send takes notify_on to subscribe this session to the target's done / attention.
 // The duty session (chosen with /msgbox-duty) also pulls hub tasks for host `claude` and runs them
 // with the desktop's own session tools: list / projects / read / send. Only one copy pulls, so a
 // host-level task never runs in a random session.
@@ -27,7 +31,7 @@ import type { Register } from 'claude-code'
 //
 // Never logs prompts, transcripts or the hub token.
 
-const VERSION = '0.3.5'
+const VERSION = '0.3.6'
 // This host's role in msgbox (see msgbox/src/roles.js): 产品经理.
 const ROLE = 'pm'
 const HOST = 'claude'
@@ -83,15 +87,15 @@ async function loadHub($: any, force = false) {
   return hub
 }
 
-/** POST to the hub; re-reads hub.json once on 401 (the token changes when the hub restarts fresh). */
+/** POST to the hub (GET when body is undefined); re-reads hub.json once on 401 (the token changes when the hub restarts fresh). */
 async function hubPost($: any, path: string, body: unknown): Promise<any> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const cfg = await loadHub($, attempt > 0)
     if (!cfg) throw new Error('hub-config-missing')
     const res = await $.http.fetch(`http://127.0.0.1:${cfg.port}${path}`, {
-      method: 'POST',
+      method: body === undefined ? 'GET' : 'POST',
       headers: { authorization: `Bearer ${cfg.token}`, 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
     if (res.status === 401 && attempt === 0) continue
     let parsed: any = null
@@ -341,7 +345,7 @@ async function askOrNotify($: any, kind: 'ask' | 'notify', text: string, toDispa
 }
 
 /** msgbox_send: message another party's session (施工方 in ZCode, or another Claude session). */
-async function sendToSession($: any, target: string, text: string): Promise<string> {
+async function sendToSession($: any, target: string, text: string, notifyOn: string[] | null = null): Promise<string> {
   const m = /^(zcode|claude):[A-Za-z0-9_.-]{1,120}$/.exec(target)
   if (!m) return 'session must look like zcode:<id> or claude:<id>; find it with msgbox_list.'
   if (!text) return 'message is empty.'
@@ -351,11 +355,13 @@ async function sendToSession($: any, target: string, text: string): Promise<stri
     const r = await hubPost($, '/api/call', {
       host: m[1], action: 'send', input: { session: target, prompt: text },
       from: ROLE, fromSession: id ? `${HOST}:${id}` : undefined, waitMs: 15000,
+      ...(notifyOn ? { notifyOn } : {}),
     })
     const res = r?.result ?? {}
     if (r?.status === 'pending') return `Queued for ${target} (task ${r.taskId}); the host has not confirmed yet.`
     if (r?.status === 'done' && (res.status === 'accepted' || res.admission === 'accepted')) {
-      return `Delivered to ${target}. Its reply (msgbox notify/ask) comes back to this session as a new message, not through 调度员.`
+      const sub = notifyOn ? ` This session is subscribed (once) to its ${notifyOn.join(' + ')}.` : ''
+      return `Delivered to ${target}. Its reply (msgbox notify/ask) comes back to this session as a new message, not through 调度员.${sub}`
     }
     return `Not delivered to ${target}: ${res.reason ?? r?.errorCode ?? r?.status ?? 'unknown'}.`
   } catch (e) {
@@ -388,10 +394,62 @@ async function listSessions($: any, host: string, query: string): Promise<string
   }
 }
 
+const DISPATCHER_NAMES = ['调度员', 'dispatcher', '调度bot', 'grokbot', 'grok', '调度']
+const isDispatcherName = (v: unknown) => DISPATCHER_NAMES.includes(cleanText(v).toLowerCase().replace(/\s+/g, ''))
+
 /** to: "调度员" (or any of its names) forces the dispatcher. */
 function toDispatcher(e: unknown): boolean {
-  const to = cleanText((e as { to?: unknown }).to).toLowerCase().replace(/s+/g, '')
-  return ['调度员', 'dispatcher', '调度bot', 'grokbot', 'grok', '调度'].includes(to)
+  return isDispatcherName((e as { to?: unknown }).to)
+}
+
+/** "done", "attention", "done,attention" or an array of them; anything else → null. */
+function watchKinds(v: unknown): string[] | null {
+  const list = (Array.isArray(v) ? v : String(v ?? '').split(',')).map(x => cleanText(x)).filter(Boolean)
+  if (list.length === 0 || list.some(k => k !== 'done' && k !== 'attention')) return null
+  return [...new Set(list)]
+}
+
+const SESSION_RE = /^(zcode|claude):[A-Za-z0-9_.-]{1,120}$/
+const KIND_NAMES: Record<string, string> = { done: '做完', attention: '等审批/提问' }
+
+/** msgbox_watch: subscribe / cancel / list who is reminded when a session stops or waits. */
+async function watch($: any, x: { session?: unknown; action?: unknown; on?: unknown; once?: unknown; for?: unknown }): Promise<string> {
+  const session = cleanText(x.session)
+  if (!SESSION_RE.test(session)) return 'session must look like zcode:<id> or claude:<id>; find it with msgbox_list.'
+  const action = cleanText(x.action) || 'watch'
+  const id = await myLocalId($)
+  const me = id ? `${HOST}:${id}` : null
+  const name = (s: string) => (s === 'dispatcher' ? '调度员' : s === me ? 'this session' : s)
+  try {
+    if (action === 'list') {
+      const r = await hubPost($, `/api/watches?session=${encodeURIComponent(session)}`, undefined)
+      const rows = (r?.watches ?? []) as any[]
+      if (rows.length === 0) return `Nobody is subscribed to ${session}.`
+      return rows.map(w => `${name(w.subscriber)}: ${w.on.map((k: string) => KIND_NAMES[k] ?? k).join(' + ')}${w.once ? ' (once)' : ''}`).join('\n')
+    }
+    if (action !== 'watch' && action !== 'unwatch') return 'action must be watch, unwatch or list.'
+    const forRaw = cleanText(x.for)
+    const all = action === 'unwatch' && forRaw.toLowerCase() === 'all'
+    let subscriber: string | null = null
+    if (!all) {
+      if (!forRaw || ['me', '我', 'self'].includes(forRaw.toLowerCase())) subscriber = me
+      else if (isDispatcherName(forRaw)) subscriber = 'dispatcher'
+      else if (SESSION_RE.test(forRaw)) subscriber = forRaw
+      else return 'for must be "me", "调度员", a session id (zcode:… / claude:…), or "all" when cancelling.'
+      if (!subscriber) return 'Could not tell this session\'s own id; pass for explicitly.'
+    }
+    if (action === 'watch') {
+      const on = x.on === undefined || x.on === null || x.on === '' ? ['done'] : watchKinds(x.on)
+      if (!on) return 'on must be done, attention, or both.'
+      const r = await hubPost($, '/api/watch', { session, subscriber, on, once: x.once === true })
+      return `${name(subscriber!)} is now reminded when ${session} ${on.map(k => (k === 'done' ? 'finishes a turn' : 'waits for approval/answer')).join(' or ')}${r?.once ? ' (once)' : ''}. Subscribers now: ${(r?.subscribers ?? []).map(name).join(', ')}.`
+    }
+    const r = await hubPost($, '/api/unwatch', all ? { session, all: true } : { session, subscriber })
+    const left = (r?.subscribers ?? []) as string[]
+    return `Cancelled ${r?.removed ?? 0} subscription(s) on ${session}. ${left.length ? `Still subscribed: ${left.map(name).join(', ')}.` : 'Nobody is subscribed now.'}`
+  } catch (e) {
+    return `Could not reach the msgbox hub (${message(e)}). Is "msgbox serve" running?`
+  }
 }
 
 export const register: Register = on => {
@@ -421,6 +479,7 @@ export const register: Register = on => {
         properties: {
           session: { type: 'string', description: 'Target session, e.g. zcode:sess_… (from msgbox_list).' },
           message: { type: 'string', description: 'The full message to put in that session.' },
+          notify_on: { type: 'string', description: 'Optional: "done", "attention" or "done,attention" — remind this session (once) when that session finishes its turn / waits for approval. Use it when you hand off work and need to know it finished even if they forget to report.' },
         },
         required: ['session', 'message'],
       },
@@ -434,6 +493,23 @@ export const register: Register = on => {
         type: 'object',
         properties: { host: { type: 'string', enum: ['zcode', 'claude'] }, query: { type: 'string' } },
         required: ['host'],
+      },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'msgbox_watch',
+      description:
+        'Subscribe to a 施工方 (zcode:…) or 产品经理 (claude:…) session through the local msgbox hub, so someone is reminded when it finishes a turn (on "done") or waits for approval/an answer (on "attention"). A session can have several subscribers; each is reminded separately: 调度员 by webhook, a session by a new message. for: "me" (default, this session), "调度员" (the dispatcher), or another session id — so you can subscribe or cancel on someone else\'s behalf when the user asks (e.g. "帮调度员挂上这个会话的订阅"). action "unwatch" cancels (for: "all" cancels everyone\'s); "list" shows who is subscribed.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          session: { type: 'string', description: 'The session being watched, e.g. zcode:sess_… (from msgbox_list).' },
+          action: { type: 'string', enum: ['watch', 'unwatch', 'list'], description: 'Default watch.' },
+          on: { type: 'string', description: '"done" (default), "attention" or "done,attention".' },
+          once: { type: 'boolean', description: 'End the subscription after the first reminder of a finished turn.' },
+          for: { type: 'string', description: '"me" (default), "调度员", a session id, or "all" (unwatch only).' },
+        },
+        required: ['session'],
       },
       isDeferred: false,
     })
@@ -479,9 +555,18 @@ export const register: Register = on => {
   }))
 
   on('tool.call', { tool: 'mcp__msgbox-claude-bridge__msgbox_send' }, async ($, e) => {
-    const x = e as { session?: unknown; message?: unknown }
-    return { result: await sendToSession($, cleanText(x.session), cleanText(x.message).slice(0, 60000)) }
+    const x = e as { session?: unknown; message?: unknown; notify_on?: unknown }
+    let notifyOn: string[] | null = null
+    if (x.notify_on !== undefined && x.notify_on !== null && x.notify_on !== '') {
+      notifyOn = watchKinds(x.notify_on)
+      if (!notifyOn) return { result: 'notify_on must be done, attention, or done,attention.' }
+    }
+    return { result: await sendToSession($, cleanText(x.session), cleanText(x.message).slice(0, 60000), notifyOn) }
   })
+
+  on('tool.call', { tool: 'mcp__msgbox-claude-bridge__msgbox_watch' }, async ($, e) => ({
+    result: await watch($, e as any),
+  }))
 
   on('tool.call', { tool: 'mcp__msgbox-claude-bridge__msgbox_list' }, async ($, e) => {
     const x = e as { host?: unknown; query?: unknown }

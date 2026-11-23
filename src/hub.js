@@ -382,6 +382,7 @@ export function createHub(options = {}) {
           : webhookOptions.recheckSession,
         recheckAfterMs: webhookOptions.recheckAfterMs,
         recheckEveryMs: webhookOptions.recheckEveryMs,
+        deliverToSession: (a) => deliverSubscription(a),
       })
     : null;
 
@@ -438,8 +439,38 @@ export function createHub(options = {}) {
     return { session: last.fromSession, role: last.fromRole };
   }
 
+  /**
+   * 订阅者：'dispatcher'，或产品经理/施工方的某个会话（宿主角色不是调度员）。
+   * 返回规范化的订阅者，不合法返回 null。
+   */
+  function subscriberOf(value) {
+    if (value === undefined || value === null || value === 'dispatcher') return 'dispatcher';
+    if (!isSafeSessionRef(value)) return null;
+    const role = roleForHost(value.slice(0, value.indexOf(':')), config.roles)?.role ?? null;
+    return role && role !== 'dispatcher' ? value : null;
+  }
+
+  /** 订阅者是会话时：把「做完 / 等处理」提醒作为一条消息送进那个会话（webhook 回调）。 */
+  function deliverSubscription({ subscriber, type, sessionRef, eventId, kind, stale }) {
+    try {
+      const idle = type === EVENTS.SESSION_IDLE;
+      const who = roleForHost(sessionRef.slice(0, sessionRef.indexOf(':')), config.roles)?.name ?? '对方';
+      let what;
+      if (stale) what = '停下等后台任务很久了，一直没继续';
+      else if (idle) what = kind === 'restart' ? '所在宿主重启了，后台任务已结束，按做完处理' : '这一轮做完了';
+      else what = kind === 'approval' ? '在等审批' : kind === 'question' ? '在问用户问题' : '在等人处理';
+      const message = `${who}会话 ${sessionRef} ${what}（你订阅了它的${idle ? '做完' : '等审批/提问'}提醒）。`;
+      routeToPeer({
+        kind: idle ? 'done' : 'attention', sessionRef, message, target: { session: subscriber }, eventId, markWake: false,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** 把回报/提问作为一条转发送进对方会话；记录在任务表里，调度员用 msgbox talks 查。 */
-  function routeToPeer({ kind, sessionRef, message, target, eventId }) {
+  function routeToPeer({ kind, sessionRef, message, target, eventId, markWake = true }) {
     const host = target.session.slice(0, target.session.indexOf(':'));
     const fromRole = roleForHost(sessionRef.slice(0, sessionRef.indexOf(':')), config.roles)?.role ?? null;
     const prompt = config.identityFooter
@@ -455,7 +486,7 @@ export function createHub(options = {}) {
       peerKind: kind,
       now: config.now(),
     });
-    store.setEventWake(eventId, 'peer');
+    if (markWake) store.setEventWake(eventId, 'peer');
     log('api.peer-routed', { action: kind, host, taskId: task.taskId });
     return task;
   }
@@ -771,6 +802,8 @@ export function createHub(options = {}) {
   const ASK_MESSAGE_MAX = 64 * 1024;
   // notify/ask 的 to：缺省按会话自动选（直接发来的送回去，其余给调度员）；只接受 dispatcher。
   const isValidTo = (to) => to === undefined || to === null || to === 'dispatcher';
+  // talks 里 hub 代送的消息类别：回报、提问、订阅的做完 / 等处理提醒。
+  const PEER_KIND_TALK = { notify: 'report', ask: 'question', done: 'done', attention: 'attention' };
 
   async function handleApiRequest(req, res, pathname, query, method, body) {
     if (pathname === '/api/call') {
@@ -1022,29 +1055,45 @@ export function createHub(options = {}) {
       if (!isSafeSessionRef(body.session)) {
         return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
       }
+      // 订阅者：缺省调度员；也可以是产品经理/施工方的某个会话。谁都可以替别人挂或取消。
+      const subscriber = subscriberOf(body.subscriber);
+      if (!subscriber || subscriber === body.session) {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
+      }
       const watching = pathname === '/api/watch';
       if (watching) {
         // on 缺省 done（与旧关注列表同义）；once 仅接受布尔。
         const on = body.on === undefined || body.on === null ? ['done'] : parseWatchKinds(body.on);
-        if (!on || (body.once !== undefined && typeof body.once !== 'boolean')) {
+        if (!on || (body.once !== undefined && typeof body.once !== 'boolean') || body.all !== undefined) {
           return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
         }
         const sub = store.watchSession({
-          sessionRef: body.session, on, once: body.once === true, now: config.now(),
+          sessionRef: body.session, subscriber, on, once: body.once === true, now: config.now(),
         });
         log('api.watch', { action: 'watch' });
         return sendJson(res, 200, {
-          ok: true, session: body.session, watched: true, on: sub.on, once: sub.once,
+          ok: true, session: body.session, subscriber, watched: true, on: sub.on, once: sub.once,
+          subscribers: store.listSubscriptions(body.session).map((s) => s.subscriber),
         });
       }
-      store.unwatchSession({ sessionRef: body.session });
+      if (body.all !== undefined && typeof body.all !== 'boolean') {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
+      }
+      const all = body.all === true;
+      const r = store.unwatchSession({ sessionRef: body.session, subscriber, all });
       log('api.unwatch', { action: 'watch' });
-      return sendJson(res, 200, { ok: true, session: body.session, watched: false });
+      return sendJson(res, 200, {
+        ok: true, session: body.session, subscriber: all ? null : subscriber, watched: false, removed: r.removed,
+        subscribers: store.listSubscriptions(body.session).map((s) => s.subscriber),
+      });
     }
 
     if (pathname === '/api/watches') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watches' });
-      return sendJson(res, 200, { ok: true, watches: store.listWatchedSessions() });
+      const session = query.get('session');
+      if (session && !isSafeSessionRef(session)) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watches' });
+      const watches = session ? store.listSubscriptions(session) : store.listWatchedSessions();
+      return sendJson(res, 200, { ok: true, watches });
     }
 
     // 各方直接沟通的记录（产品经理 ↔ 施工方，不经调度员）：调度员用 msgbox talks 查。
@@ -1070,7 +1119,7 @@ export function createHub(options = {}) {
         .map(({ t, v }) => ({
           taskId: v.taskId,
           at: v.at,
-          kind: t.peerKind === 'notify' ? 'report' : t.peerKind === 'ask' ? 'question' : t.action === 'create' ? 'new-session' : 'message',
+          kind: PEER_KIND_TALK[t.peerKind] ?? (t.action === 'create' ? 'new-session' : 'message'),
           from: { role: v.fromRole, name: nameOf(v.fromRole), session: t.fromSession },
           to: { role: v.toRole, name: nameOf(v.toRole), session: v.sessionRef },
           delivery: v.delivery,
@@ -1132,6 +1181,7 @@ export function createHub(options = {}) {
           ? { id: lastAgentEvent.id, type: lastAgentEvent.type, at: lastAgentEvent.at }
           : null,
         subscription: store.getSubscription(sessionRef),
+        subscriptions: store.listSubscriptions(sessionRef),
       });
     }
 
