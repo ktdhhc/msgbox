@@ -1,6 +1,6 @@
 # 调度员（Grok）速查：msgbox 命令
 
-给 Grok 用的命令速查，与 `README.md` 和 `--help` 保持一致。本机 hub 必须一直运行；命令输出**单行 JSON**，错误也是 JSON 且退出码 1——**业务结果看 JSON 的 `status`/`result`，不要只看退出码**（拿到确定终态含 `pending` 时退出码为 0）。
+给 Grok 用的命令速查，与 `docs/reference.md` 和 `--help` 保持一致。本机 hub 必须一直运行；命令输出**单行 JSON**，错误也是 JSON 且退出码 1——**业务结果看 JSON 的 `status`/`result`，不要只看退出码**（拿到确定终态含 `pending` 时退出码为 0）。
 
 命令可用 `msgbox` 短名（需已把 `bin` 加入用户 PATH，可选），或用完整路径（不依赖 PATH）：
 
@@ -149,4 +149,4 @@ msgbox talks [--session <session>] [--limit <n>]
 
 `unauthorized`、`bad-host`、`bad-json`、`body-too-large`、`invalid-input`、`unknown-action`、`task-not-found`、`bridge-not-found`、`task-expired`、`internal`，以及 CLI 侧 `hub-unreachable`、`wait-timeout`、`prompt-file-unreadable`、`unknown-command`、`mode-requires-plugin-project`。失败任务回执的 `errorCode` 会保留桥上报的受控码（如 `not-declared`/`not-granted`/`forbidden`）。message 均受控，不回显秘密或正文。
 
-完整说明见 `msgbox/README.md`；插件回调技能见 `zcode-bridge/plugins/msgbox-bridge/skills/msgbox-callback/SKILL.md`。
+完整说明见 `docs/reference.md`；插件回调技能见 `zcode-bridge/plugins/msgbox-bridge/skills/msgbox-callback/SKILL.md`。

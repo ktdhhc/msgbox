@@ -14,7 +14,8 @@
 
 $ErrorActionPreference = 'Stop'
 
-$binDir = 'C:\1projects\message_box\msgbox\bin'
+# 仓库里的 bin 目录（按本脚本所在位置算，仓库放在哪都行）。
+$binDir = (Resolve-Path (Join-Path $PSScriptRoot '..\bin')).Path
 $backupDir = Join-Path $env:USERPROFILE '.msgbox'
 $backupFile = Join-Path $backupDir 'path-backup.txt'
 
