@@ -33,6 +33,7 @@ import {
   clientErrorBody,
   isValidHostHeader,
   isValidEventType,
+  HUB_ONLY_EVENTS,
   isValidRefValue,
   isSafeSessionRef,
   isValidAction,
@@ -383,6 +384,8 @@ export function createHub(options = {}) {
         recheckAfterMs: webhookOptions.recheckAfterMs,
         recheckEveryMs: webhookOptions.recheckEveryMs,
         deliverToSession: (a) => deliverSubscription(a),
+        hostStuckAfterMs: webhookOptions.hostStuckAfterMs,
+        hostStuckRepeatMs: webhookOptions.hostStuckRepeatMs,
       })
     : null;
 
@@ -759,7 +762,7 @@ export function createHub(options = {}) {
       let firstSessionRef;
       for (const ev of body.events) {
         // B5：type 必须命中常量表；未知类型跳过，绝不原样记录或入库。
-        if (!ev || !isValidEventType(ev.type)) continue;
+        if (!ev || !isValidEventType(ev.type) || HUB_ONLY_EVENTS.has(ev.type)) continue;
         // session 仅作引用用途，校验为受控格式；非法则丢弃引用，不记原值。
         const sessionRef = isSafeSessionRef(ev.session) ? ev.session : null;
         const at = Number.isFinite(ev.at) ? ev.at : config.now();

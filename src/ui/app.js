@@ -95,6 +95,7 @@ function describe(ev) {
     case 'agent.ask': return [`向调度员提问：${d.message ?? ''}`, 'blue'];
     case 'bridge.online': return ['桥上线', ''];
     case 'bridge.offline': return ['桥离线', 'red'];
+    case 'host.stuck': return [`${d.host === 'claude' ? 'Claude 值班会话' : d.host === 'zcode' ? 'ZCode 桥' : d.host ?? '宿主'}离线，${d.queued ?? '?'} 条任务排队送不出去`, 'red'];
     default: return [ev.type, ''];
   }
 }

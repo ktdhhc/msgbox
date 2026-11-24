@@ -151,7 +151,11 @@ export const EVENTS = Object.freeze({
   AGENT_NOTIFY: 'agent.notify',
   BRIDGE_ONLINE: 'bridge.online',
   BRIDGE_OFFLINE: 'bridge.offline',
+  // hub 自己产生（桥不能上报）：某个宿主没有在线的派活桥，任务排队送不出去。
+  HOST_STUCK: 'host.stuck',
 });
+// 只能由 hub 自己记录的事件类型；桥上报这些类型一律跳过。
+export const HUB_ONLY_EVENTS = Object.freeze(new Set([EVENTS.HOST_STUCK]));
 const EVENT_TYPE_SET = new Set(Object.values(EVENTS));
 
 /** 事件 type 只允许上表常量；未知类型一律跳过，绝不原样记录。 */
@@ -167,6 +171,7 @@ export const WAKE_TYPES = Object.freeze({
   SESSION_NEEDS_ATTENTION: EVENTS.SESSION_NEEDS_ATTENTION,
   AGENT_ASK: EVENTS.AGENT_ASK,
   AGENT_NOTIFY: EVENTS.AGENT_NOTIFY,
+  HOST_STUCK: EVENTS.HOST_STUCK,
 });
 const WAKE_TYPE_SET = new Set(Object.values(WAKE_TYPES));
 
@@ -180,7 +185,14 @@ export const WAKE_SUMMARY = Object.freeze({
   [EVENTS.SESSION_NEEDS_ATTENTION]: 'session needs attention',
   [EVENTS.AGENT_ASK]: 'host agent asks a question',
   [EVENTS.AGENT_NOTIFY]: 'host agent reports a notification',
+  [EVENTS.HOST_STUCK]: 'host is offline; queued tasks are not being delivered',
 });
+
+/** host.stuck 的叫醒摘要：宿主名和条数都是受控值。 */
+export function hostStuckSummary(host, queued) {
+  const name = { claude: 'Claude (产品经理) duty session', zcode: 'ZCode (施工方) bridge' }[host] ?? `host ${host}`;
+  return `${name} is offline; ${queued} queued task(s) are waiting and not being delivered`;
+}
 
 // needs_attention 的细分（桥在 data.kind 里报；ZCode 分不清时不报，用默认短语）。
 export const ATTENTION_SUMMARY = Object.freeze({
@@ -370,6 +382,9 @@ export const DEFAULTS = Object.freeze({
   WEBHOOK_CLIENT_MAX_ATTEMPTS: 4,
   // 暂停兜底：会话停下等后台任务超过这么久仍没有新的状态事件，叫醒一次。
   PAUSED_FALLBACK_MS: 60 * 60 * 1000,
+  // 宿主没有在线的派活桥、最老的排队任务等了这么久，就提醒调度员；仍没恢复时每隔 HOST_STUCK_REPEAT_MS 再提醒一次。
+  HOST_STUCK_AFTER_MS: 5 * 60 * 1000,
+  HOST_STUCK_REPEAT_MS: 2 * 60 * 60 * 1000,
 });
 
 // ---- 校验助手 -------------------------------------------------------------

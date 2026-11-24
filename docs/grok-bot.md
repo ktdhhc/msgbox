@@ -141,6 +141,7 @@ msgbox talks [--session <session>] [--limit <n>]
 - 去重：同一会话这一轮 agent 已经 notify/ask 过，这一轮的“做完”不再叫醒。
 - `needs_attention` 摘要：`session is waiting for approval`（等审批）、`session is asking the user a question`（在提问，Claude 会话才分得清）、`session needs attention`（ZCode，分不清）。
 - `bridge.online/offline` 不叫醒。
+- `host.stuck`：一律叫醒。某个宿主没有在线的派活桥（多半是 Claude 桌面 app 退出又重开，值班会话没起来），任务排队超过 5 分钟送不出去时，hub 提醒你一次；还没恢复，每 2 小时再提醒一次。摘要如 `Claude (产品经理) duty session is offline; 3 queued task(s) are waiting and not being delivered`。收到后告诉 Kaho：“Claude 值班会话离线，有 N 条消息送不进去，请打开它（或打开任意一个 Claude 会话，插件会自动唤醒值班会话）”。不用重发，恢复后排队的会自动送达。
 - 防抖：同会话同类型 60 秒内合并一次 POST，但事件历史完整保留。
 - 未配置 webhook URL/key 时：只记日志、不 POST，事件与 ask/notify 照常入库。
 

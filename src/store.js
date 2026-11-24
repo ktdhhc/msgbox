@@ -600,6 +600,17 @@ export class Store {
       }));
   }
 
+  /** 每个宿主还在排队（没人领）的任务：条数和最老的入队时刻；只算入队超过 olderThanMs 且没过期的。 */
+  queuedByHost({ now = Date.now(), olderThanMs = 0 } = {}) {
+    return this.db
+      .prepare(
+        `SELECT host, COUNT(*) AS queued, MIN(createdAt) AS oldestAt FROM tasks
+         WHERE status = ? AND createdAt <= ? AND expiresAt > ? GROUP BY host`,
+      )
+      .all(STATUS.QUEUED, now - olderThanMs, now)
+      .map((r) => ({ host: r.host, queued: Number(r.queued), oldestAt: Number(r.oldestAt) }));
+  }
+
   markBridgesOffline({ now = Date.now(), timeoutMs } = {}) {
     const t = timeoutMs ?? this.config.onlineTimeoutMs;
     return this.db

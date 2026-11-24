@@ -22,6 +22,11 @@ import type { Register } from 'claude-code'
 //     one reminded when it stops or waits (调度员 by webhook, a session by a message the hub puts in
 //     it). msgbox_watch subscribes or cancels for this session, for 调度员, or for another session;
 //     msgbox_send takes notify_on to subscribe this session to the target's done / attention.
+//   - 0.3.7: keep the duty session alive. The duty session records its desktop session id in the
+//     store; every other open session checks the hub once a minute and, when claude-bridge has been
+//     offline for over 2 minutes (the app was quit and reopened, which does not restart sessions),
+//     sends the duty session a short message so the desktop starts it again. At most one wake per
+//     10 minutes across all sessions.
 // The duty session (chosen with /msgbox-duty) also pulls hub tasks for host `claude` and runs them
 // with the desktop's own session tools: list / projects / read / send. Only one copy pulls, so a
 // host-level task never runs in a random session.
@@ -31,13 +36,21 @@ import type { Register } from 'claude-code'
 //
 // Never logs prompts, transcripts or the hub token.
 
-const VERSION = '0.3.6'
+const VERSION = '0.3.7'
 // This host's role in msgbox (see msgbox/src/roles.js): 产品经理.
 const ROLE = 'pm'
 const HOST = 'claude'
 const DUTY_BRIDGE = 'claude-bridge'
 const EVENT_BRIDGE = 'claude-events'
 const DUTY_KEY = 'dutyEngineSessionId'
+// The duty session's desktop id (local_…), which send_message needs to wake it.
+const DUTY_LOCAL_KEY = 'dutyLocalSessionId'
+// Last time any session tried to wake the duty session (shared through the store).
+const DUTY_WAKE_KEY = 'dutyWakeAt'
+const WAKE_CHECK_EVERY_MS = 60_000
+const DUTY_OFFLINE_FOR_MS = 120_000
+const WAKE_EVERY_MS = 10 * 60_000
+const WAKE_TEXT = 'msgbox：hub 显示值班会话离线，这条消息只是把它重新唤醒，不用做任何事，回复“在”即可。'
 const PULL_EVERY_MS = 2000
 const HEARTBEAT_EVERY_MS = 15000
 
@@ -47,6 +60,8 @@ let localId: string | null = null
 let engineId: string | null = null
 let pulling = false
 let lastHelloAt = 0
+let lastWakeCheckAt = 0
+let dutyLocalSaved = false
 const helloed = new Set<string>()
 
 function message(e: unknown): string {
@@ -283,12 +298,43 @@ async function runTask($: any, task: any): Promise<{ ok: boolean; result: unknow
   }
 }
 
+/**
+ * Run in every session that is not the duty session: when the hub says claude-bridge has been
+ * offline for a while, message the duty session so the desktop starts its process again (a quit
+ * and reopened app leaves every session stopped until something sends to it).
+ */
+async function wakeDutyIfDown($: any, now: number) {
+  if (now - lastWakeCheckAt < WAKE_CHECK_EVERY_MS) return
+  lastWakeCheckAt = now
+  const dutyLocal = await $.store.get(DUTY_LOCAL_KEY)
+  if (typeof dutyLocal !== 'string' || !dutyLocal) return
+  const me = await myLocalId($)
+  if (!me || me === dutyLocal) return
+  const r = await hubPost($, '/api/hosts', undefined)
+  const duty = ((r?.hosts ?? []) as any[]).find(h => h.bridgeId === DUTY_BRIDGE)
+  if (!duty || duty.online || !Number.isFinite(duty.lastSeen) || now - duty.lastSeen < DUTY_OFFLINE_FOR_MS) return
+  const last = Number(await $.store.get(DUTY_WAKE_KEY)) || 0
+  if (now - last < WAKE_EVERY_MS) return
+  await $.store.set(DUTY_WAKE_KEY, now)
+  await $.tool.call({ tool: 'mcp__ccd_session_mgmt__send_message', session_id: dutyLocal, message: WAKE_TEXT })
+}
+
 async function pullOnce($: any) {
   if (pulling) return
   pulling = true
   try {
-    if (!(await isDuty($))) return
     const now = await $.clock.now()
+    if (!(await isDuty($))) {
+      await wakeDutyIfDown($, now)
+      return
+    }
+    if (!dutyLocalSaved) {
+      const me = await myLocalId($)
+      if (me) {
+        if ((await $.store.get(DUTY_LOCAL_KEY)) !== me) await $.store.set(DUTY_LOCAL_KEY, me)
+        dutyLocalSaved = true
+      }
+    }
     if (!helloed.has(DUTY_BRIDGE) || now - lastHelloAt > HEARTBEAT_EVERY_MS) {
       await hello($, DUTY_BRIDGE, ['sessions.read', 'sessions.send', 'models'])
       // The duty session also keeps the shared event identity alive, so `msgbox status`
@@ -521,10 +567,16 @@ export const register: Register = on => {
   on('command.run', { command: 'msgbox-duty' }, async ($, e) => {
     const id = engineId ?? (await $.session.id())
     if (e.args.trim() === 'off') {
-      if ((await $.store.get(DUTY_KEY)) === id) await $.store.delete(DUTY_KEY)
+      if ((await $.store.get(DUTY_KEY)) === id) {
+        await $.store.delete(DUTY_KEY)
+        await $.store.delete(DUTY_LOCAL_KEY)
+      }
       return { text: 'msgbox: this session is no longer the duty session.' }
     }
     await $.store.set(DUTY_KEY, id)
+    const local = await myLocalId($)
+    if (local) await $.store.set(DUTY_LOCAL_KEY, local)
+    dutyLocalSaved = !!local
     helloed.delete(DUTY_BRIDGE)
     return { text: 'msgbox: this session is now the duty session; it runs hub tasks for host "claude". Keep it open.' }
   })

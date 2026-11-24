@@ -244,6 +244,13 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 - 发送失败（HTTP 非 2xx、超时、连接异常）入 SQLite 队列；5xx 与网络错误按指数退避重试，自首次入队 24 小时后放弃。400/401/403/404 每次重试前重读配置，最多额外重试 3 次，仍失败则结束该队列项（记受控日志 `webhook.gave-up`，带 httpStatus/attempts），后续补发（含重启后）不再发送。hub 重启后其余未决项自动补发。队列只存 POST 正文，不存 URL/key。
 - 未配置 `GROK_WEBHOOK_URL`/`GROK_WEBHOOK_KEY` 时：只记日志、不报错、不发 POST，事件与 ask/notify 照常工作。
 
+### 值班会话保活与离线兜底（2026-11-24）
+
+Claude 这边只有值班会话连着 hub。桌面 app 退出时所有会话都会停下，重开后不会自动恢复，值班会话停着，发给 Claude 会话的消息就一直排队（2026-11-23 晚就这样卡了一夜）。
+
+- **插件自动唤醒（Claude 插件 0.3.7）**：值班会话把自己的桌面会话 id 记在插件存储里。其他每个开着的 Claude 会话每分钟问一次 hub；`claude-bridge` 离线超过 2 分钟，就给值班会话发一条短消息，桌面 app 收到消息会把它重新拉起来。所有会话合计 10 分钟最多唤醒一次。前提是 app 开着、至少有一个 Claude 会话在跑。
+- **hub 兜底提醒**：某宿主有任务排队超过 5 分钟、又没有在线的派活桥（只报事件的 `claude-events` 不算），hub 记一条 `host.stuck` 事件（`data: {host, queued, oldestAt}`）并叫醒调度员；还没恢复每 2 小时再提醒一次，恢复后清零。`host.stuck` 只能由 hub 自己记录，桥上报的一律跳过。
+
 ## 7. 隔离测试
 
 ```

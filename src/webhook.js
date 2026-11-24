@@ -32,6 +32,7 @@ import {
   ATTENTION_SUMMARY,
   PAUSED_STALE_SUMMARY,
   HOST_RESTART_SUMMARY,
+  hostStuckSummary,
   sanitizeNotifySummary,
   isWakeType,
   exponentialBackoffMs,
@@ -124,6 +125,7 @@ function suggestedActionFor(type, sessionRef, eventId) {
       ? `msgbox events --since ${eventId - 1}`
       : 'msgbox events';
   }
+  if (type === EVENTS.HOST_STUCK) return 'msgbox status';
   return sessionRef ? `msgbox read ${sessionRef}` : 'msgbox hosts';
 }
 
@@ -154,6 +156,8 @@ export function createWebhook({
   fetchImpl = globalThis.fetch,
   // 订阅者是会话时的送达：({ subscriber, type, sessionRef, eventId, kind, stale }) => boolean，由 hub 提供。
   deliverToSession = null,
+  hostStuckAfterMs = DEFAULTS.HOST_STUCK_AFTER_MS,
+  hostStuckRepeatMs = DEFAULTS.HOST_STUCK_REPEAT_MS,
 } = {}) {
   if (!store || typeof log !== 'function') {
     throw new TypeError('store and log are required');
@@ -165,6 +169,7 @@ export function createWebhook({
   const staleWoken = new Set(); // 本进程已兜底过的暂停事件 id（持久去重靠事件上的 stale-* 结论）
   const rechecked = new Map(); // 暂停事件 id -> 上次复查时刻（内存态，限频）
   let checking = false;
+  const stuckAlertedAt = new Map(); // 宿主 -> 上次提醒「离线、任务排队」的时刻（恢复在线即清）
 
   function resolveConfig() {
     const t = now();
@@ -332,6 +337,7 @@ export function createWebhook({
         session: sessionRef ?? null,
         summary: (stale ? PAUSED_STALE_SUMMARY : null)
           || (type === EVENTS.SESSION_IDLE && kind === 'restart' ? HOST_RESTART_SUMMARY : null)
+          || (type === EVENTS.HOST_STUCK && summary ? summary : null)
           || cleanSummary || attentionSummary || WAKE_SUMMARY[type],
         suggestedAction: suggestedActionFor(type, sessionRef, eventId),
         at: at ?? current,
@@ -408,8 +414,45 @@ export function createWebhook({
     return woke;
   }
 
+  /** 这个宿主有没有在线的派活桥（只报事件的桥不算）。 */
+  function hostHasPuller(host) {
+    return store.listBridges({ now: now() }).some((b) => b.host === host && b.online
+      && Array.isArray(b.capabilities) && b.capabilities.some((c) => c !== 'events'));
+  }
+
+  /**
+   * 离线排队兜底（pump 每轮调用）：某宿主有任务排队超过 hostStuckAfterMs，又没有在线的派活桥，
+   * 记一条 host.stuck 事件并叫醒调度员；仍没恢复时每隔 hostStuckRepeatMs 再提醒一次，恢复在线后清零。
+   */
+  async function checkStuckHosts() {
+    let woke = 0;
+    try {
+      const t = now();
+      const stuck = new Set();
+      for (const q of store.queuedByHost({ now: t, olderThanMs: hostStuckAfterMs })) {
+        if (hostHasPuller(q.host)) continue;
+        stuck.add(q.host);
+        const last = stuckAlertedAt.get(q.host);
+        if (last !== undefined && t - last < hostStuckRepeatMs) continue;
+        stuckAlertedAt.set(q.host, t);
+        const data = { host: q.host, queued: q.queued, oldestAt: q.oldestAt };
+        const eventId = store.appendEvent({ type: EVENTS.HOST_STUCK, sessionRef: null, at: t, data });
+        log('webhook.host-stuck', { eventType: EVENTS.HOST_STUCK });
+        const r = await onEvent({
+          type: EVENTS.HOST_STUCK, eventId, at: t, summary: hostStuckSummary(q.host, q.queued),
+        });
+        if (r.woke) woke += 1;
+      }
+      for (const host of [...stuckAlertedAt.keys()]) if (!stuck.has(host)) stuckAlertedAt.delete(host);
+    } catch {
+      log('webhook.internal');
+    }
+    return woke;
+  }
+
   async function pump() {
     await checkPaused();
+    await checkStuckHosts();
     try {
       const t = now();
       const abandoned = store.expireDueWebhooks({ now: t });
