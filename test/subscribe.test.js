@@ -42,14 +42,14 @@ test('一个会话被 Grok 和两个 Claude 会话同时订阅：做完时各自
   const { ctx, fake } = env;
   try {
     const w1 = await ctx.post('/api/watch', { session: S });
-    assert.equal(w1.body.subscriber, 'grok');
+    assert.equal(w1.body.subscriber, 'webhook');
     await ctx.post('/api/watch', { session: S, subscriber: PM, on: ['done', 'attention'], once: true });
     const w3 = await ctx.post('/api/watch', { session: S, subscriber: PM2 });
-    assert.deepEqual(w3.body.subscribers, ['grok', PM, PM2]);
+    assert.deepEqual(w3.body.subscribers, ['webhook', PM, PM2]);
 
     const list = await ctx.post(`/api/watches?session=${S}`, undefined, { method: 'GET' });
     assert.deepEqual(list.body.watches.map((w) => [w.subscriber, w.on, w.once]),
-      [['grok', ['done'], false], [PM, ['done', 'attention'], true], [PM2, ['done'], false]]);
+      [['webhook', ['done'], false], [PM, ['done', 'attention'], true], [PM2, ['done'], false]]);
 
     // 等审批：只有订了 attention 的 PM 收到。
     const att = ctx.hub.store.appendEvent({ type: 'session.needs_attention', sessionRef: S, at: env.clock.now(), data: { kind: 'approval' } });
@@ -66,12 +66,12 @@ test('一个会话被 Grok 和两个 Claude 会话同时订阅：做完时各自
     const idle = ctx.hub.store.appendEvent({ type: 'session.idle', sessionRef: S, at: env.clock.now(), data: {} });
     const r = await ctx.hub.webhook.onEvent({ type: 'session.idle', sessionRef: S, eventId: idle });
     assert.equal(r.woke, true);
-    assert.deepEqual(r.results.map((x) => [x.subscriber, x.result]), [['grok', 'woke'], [PM, 'peer'], [PM2, 'peer']]);
+    assert.deepEqual(r.results.map((x) => [x.subscriber, x.result]), [['webhook', 'woke'], [PM, 'peer'], [PM2, 'peer']]);
     await fake.waitFor(1);
     assert.equal(fake.requests[0].body.session, S);
     assert.match(remindersTo(ctx, PM2)[0].input.prompt, /这一轮做完了/);
     assert.match(remindersTo(ctx, PM2)[0].input.prompt, /--kind done/);
-    assert.deepEqual(ctx.hub.store.listSubscriptions(S).map((s) => s.subscriber), ['grok', PM2]);
+    assert.deepEqual(ctx.hub.store.listSubscriptions(S).map((s) => s.subscriber), ['webhook', PM2]);
 
     // 事件记下各订阅者的结论；talks 里能看到提醒。
     const ev = ctx.hub.store.recentEvents({ limit: 5 }).find((e) => e.id === idle);
@@ -82,22 +82,22 @@ test('一个会话被 Grok 和两个 Claude 会话同时订阅：做完时各自
   } finally { await env.stop(); }
 });
 
-test('替别人挂和取消：产品经理替调度员挂订阅；取消只动指定订阅者，--all 全取消', async () => {
+test('替别人挂和取消：一个会话替 webhook 接入方挂订阅；取消只动指定订阅者，--all 全取消', async () => {
   const env = await setup();
   const { ctx } = env;
   try {
-    await ctx.post('/api/watch', { session: S, subscriber: 'dispatcher', on: ['attention'] });
+    await ctx.post('/api/watch', { session: S, subscriber: 'webhook', on: ['attention'] });
     await ctx.post('/api/watch', { session: S, subscriber: PM });
     const u = await ctx.post('/api/unwatch', { session: S, subscriber: PM });
     assert.equal(u.body.removed, 1);
-    assert.deepEqual(u.body.subscribers, ['grok']);
+    assert.deepEqual(u.body.subscribers, ['webhook']);
     await ctx.post('/api/watch', { session: S, subscriber: PM2 });
     const all = await ctx.post('/api/unwatch', { session: S, all: true });
     assert.equal(all.body.removed, 2);
     assert.deepEqual(all.body.subscribers, []);
 
     // 订阅者不合法：不是会话、调度员宿主的会话、订阅自己。
-    for (const subscriber of ['产品经理', 'grok:x', S]) {
+    for (const subscriber of ['产品经理', 'webhook:x', S]) {
       const bad = await ctx.post('/api/watch', { session: S, subscriber });
       assert.equal(bad.status, 400, subscriber);
     }
@@ -122,7 +122,7 @@ test('去重按订阅者：施工方已回报过产品经理，做完不再提�
     assert.equal(n.body.routedTo, PM);
     const idle = ctx.hub.store.appendEvent({ type: 'session.idle', sessionRef: S, at: env.clock.now(), data: {} });
     const r = await ctx.hub.webhook.onEvent({ type: 'session.idle', sessionRef: S, eventId: idle });
-    assert.deepEqual(r.results.map((x) => [x.subscriber, x.result]), [[PM, 'absorbed'], ['grok', 'woke']]);
+    assert.deepEqual(r.results.map((x) => [x.subscriber, x.result]), [[PM, 'absorbed'], ['webhook', 'woke']]);
     await fake.waitFor(1);
     assert.equal(remindersTo(ctx, PM).length, 0);
   } finally { await env.stop(); }
@@ -160,7 +160,7 @@ test('旧库升级：单主键订阅表迁成 (会话, 订阅者)，旧订阅归
     const store = new Store({ dbPath });
     try {
       assert.deepEqual(store.getSubscription('zcode:old'),
-        { sessionRef: 'zcode:old', subscriber: 'grok', on: ['done'], once: false, createdAt: 5 });
+        { sessionRef: 'zcode:old', subscriber: 'webhook', on: ['done'], once: false, createdAt: 5 });
       store.watchSession({ sessionRef: 'zcode:old', subscriber: PM, now: 6 });
       assert.equal(store.listSubscriptions('zcode:old').length, 2);
     } finally { store.close(); }

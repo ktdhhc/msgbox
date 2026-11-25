@@ -54,7 +54,7 @@ test('identity / identities / whoami：--target 我 指到调用方会话，whoa
     assert.equal(who.json.you.address, 'zcode:sess_me');
     assert.deepEqual(who.json.you.identities, ['调度员']);
     assert.match(who.json.cli, /msgbox\.mjs"$/);
-    const bad = await cli(['identity', 'x', '--remove', '--target', 'grok'], e.dir);
+    const bad = await cli(['identity', 'x', '--remove', '--target', 'webhook'], e.dir);
     assert.notEqual(bad.code, 0);
     assert.equal(bad.json.error.code, 'invalid-input');
     const rm = await cli(['identity', '调度员', '--remove'], e.dir);
@@ -150,6 +150,6 @@ test('--user-active：先记用户最近在 Grok，再执行命令', async () =>
     const r = await cli(['status', '--user-active'], e.dir);
     assert.equal(r.code, 0, JSON.stringify(r.json));
     const who = await cli(['whoami'], e.dir);
-    assert.equal(who.json.user.lastInput, 'grok');
+    assert.equal(who.json.user.lastInput, 'webhook');
   } finally { await e.stop(); }
 });

@@ -3,39 +3,42 @@
 // 0.4.0 起 hub 不再分调度员 / 产品经理 / 施工方。每一方只是一个地址：
 //   zcode:sess_…   ZCode 的会话
 //   claude:local_… Claude Code 的会话
-//   grok           Grok（没有会话，只能经 webhook 叫醒）
+//   webhook        webhook 接入方：不能装插件或插件不兼容的宿主走这条兜底的通用接入（没有会话，只能经 webhook 叫醒）
 //   user           用户收件箱（没有来处的回报送这里，再由用户最近用的会话转告）
-// 宿主之间只差插件和接入方式。旧角色名（调度员 / 产品经理 / 施工方…）只作别名，旧写法照样能解析；
-// 用户可以给任一宿主或会话起名字、加别名（identities），例如把“调度员”指到某个 ZCode 会话。
+// 宿主之间只差插件和接入方式，不默认区分模型或角色。用户可以给任一宿主或会话起名字、加别名
+// （identities），例如把“前端”指到某个 ZCode 会话。
 
-export const GROK = 'grok';
+export const WEBHOOK = 'webhook';
 export const USER = 'user';
 
-/** 默认宿主表。legacyRole / legacyName 只为认旧写法与读旧记录。 */
+/** 默认宿主表。legacyRole 只为读 0.3.x 的旧记录（任务表 fromRole 列），不参与解析称呼。 */
 export const DEFAULT_HOSTS = Object.freeze([
   Object.freeze({
     host: 'zcode',
     name: 'ZCode',
-    aliases: Object.freeze(['zcode', '施工方', '施工', 'builder']),
+    aliases: Object.freeze(['zcode']),
     via: 'bridge',
     legacyRole: 'builder',
-    legacyName: '施工方',
   }),
   Object.freeze({
     host: 'claude',
     name: 'Claude Code',
-    aliases: Object.freeze(['claude', 'Claude', 'claude code', '产品经理', 'PM', 'pm']),
+    aliases: Object.freeze(['claude', 'claude code']),
     via: 'bridge',
     legacyRole: 'pm',
-    legacyName: '产品经理',
   }),
   Object.freeze({
-    host: GROK,
-    name: 'Grok',
-    aliases: Object.freeze(['grok', 'Grok bot', '调度员', '调度bot', '调度 bot', '调度', 'dispatcher']),
+    host: 'dsh',
+    name: 'DeepSeek Harness',
+    aliases: Object.freeze(['dsh', 'deepseek harness']),
+    via: 'bridge',
+  }),
+  Object.freeze({
+    host: WEBHOOK,
+    name: 'Webhook 接入',
+    aliases: Object.freeze(['webhook', 'web hook']),
     via: 'webhook',
     legacyRole: 'dispatcher',
-    legacyName: '调度员',
   }),
 ]);
 
@@ -43,12 +46,12 @@ export const DEFAULT_HOSTS = Object.freeze([
 export const DEFAULT_ACTIONS = Object.freeze({
   zcode: Object.freeze(['projects', 'models', 'list', 'read', 'create', 'send', 'mode', 'rename', 'wait']),
   claude: Object.freeze(['projects', 'models', 'list', 'read', 'send', 'rename']),
-  grok: Object.freeze([]),
+  webhook: Object.freeze([]),
 });
 export const DEFAULT_EVENTS = Object.freeze({
   zcode: Object.freeze(['events.idle', 'events.attention']),
   claude: Object.freeze(['events.idle', 'events.attention']),
-  grok: Object.freeze(['wake']),
+  webhook: Object.freeze(['wake']),
 });
 
 const USER_NAMES = ['用户', 'user', '你', 'kaho'];
@@ -57,7 +60,7 @@ const norm = (s) => String(s ?? '').toLowerCase().replace(/\s+/g, '');
 export function hostOf(address) {
   if (typeof address !== 'string') return null;
   const i = address.indexOf(':');
-  return i > 0 ? address.slice(0, i) : address === GROK ? GROK : null;
+  return i > 0 ? address.slice(0, i) : address === WEBHOOK ? WEBHOOK : null;
 }
 
 export function hostEntry(host, hosts = DEFAULT_HOSTS) {
@@ -69,24 +72,24 @@ export function isSessionAddress(v) {
   return typeof v === 'string' && SESSION_RE.test(v) && v.length <= 128;
 }
 
-/** 地址合法：会话、grok、user。 */
+/** 地址合法：会话、webhook、user。 */
 export function isAddress(v) {
-  return v === GROK || v === USER || isSessionAddress(v);
+  return v === WEBHOOK || v === USER || isSessionAddress(v);
 }
 
-/** 旧角色 id（dispatcher / pm / builder）→ 地址或宿主。dispatcher 就是 grok。 */
+/** 旧角色 id（dispatcher / pm / builder）→ 地址或宿主。dispatcher 就是 webhook 接入方。 */
 export function legacyRoleAddress(role) {
-  if (role === 'dispatcher') return GROK;
+  if (role === 'dispatcher') return WEBHOOK;
   const h = DEFAULT_HOSTS.find((x) => x.legacyRole === role);
   return h ? h.host : null;
 }
 
 /**
  * 把一段称呼解析成地址：
- *   - 已是地址（会话 / grok / user）原样；
+ *   - 已是地址（会话 / webhook / user）原样；
  *   - 用户身份（identities 的名字或别名）→ 它指向的地址（可再指向别的身份，最多 4 层）；
  *   - “用户 / user” → user；
- *   - 宿主名或别名（含旧角色名）：grok → grok；其他宿主返回 { host }（只说是哪个宿主，没有具体会话）。
+ *   - 宿主名或别名（含旧角色名）：webhook → webhook；其他宿主返回 { host }（只说是哪个宿主，没有具体会话）。
  * 认不出返回 null。返回 { address } 或 { host }。
  */
 export function resolveName(text, { identities = [], hosts = DEFAULT_HOSTS } = {}, depth = 0) {
@@ -102,10 +105,10 @@ export function resolveName(text, { identities = [], hosts = DEFAULT_HOSTS } = {
       if (r) return { ...r, identity: id.name };
     }
   }
-  if (t === GROK) return { address: GROK };
+  if (t === WEBHOOK) return { address: WEBHOOK };
   if (USER_NAMES.some((n) => norm(n) === t)) return { address: USER };
-  const h = hosts.find((x) => [x.host, x.name, x.legacyRole, x.legacyName, ...x.aliases].some((n) => norm(n) === t));
-  if (h) return h.host === GROK ? { address: GROK } : { host: h.host };
+  const h = hosts.find((x) => [x.host, x.name, ...x.aliases].some((n) => norm(n) === t));
+  if (h) return h.host === WEBHOOK ? { address: WEBHOOK } : { host: h.host };
   return null;
 }
 
@@ -116,7 +119,7 @@ export function displayName(address, { identities = [], hosts = DEFAULT_HOSTS } 
   if (id) return id.name;
   const h = hostEntry(hostOf(address), hosts);
   if (!h) return address ?? '';
-  return address === GROK ? h.name : `${h.name} 会话`;
+  return address === WEBHOOK ? h.name : `${h.name} 会话`;
 }
 
 // ---- 转发说明 v2 --------------------------------------------------------------
@@ -157,7 +160,7 @@ export function footerV2({
   if (kind === 'user-notice') reply = `msgbox reply ack ${noticeId ?? '<id>'}   # 原话转告用户后确认；不要替用户回发送方`;
   else if (kind === 'done' || kind === 'attention' || kind === 'notify') {
     reply = `msgbox reply send ${from}   # 知会，不用回；只有还有下一步时才发`;
-  } else if (from === GROK) reply = 'msgbox reply notify|ask   # 要求回报时才回';
+  } else if (from === WEBHOOK) reply = 'msgbox reply notify|ask   # 要求回报时才回';
   else if (from === USER) reply = 'msgbox reply notify|ask --to 用户   # 要求回报时才回';
   else reply = `msgbox reply send ${from}   # 对方提问或要求回报时才回`;
   const lines = [REMINDER_OPEN, recv, reply];
@@ -179,16 +182,21 @@ export function withFooter(prompt, opts) {
 
 /**
  * 拆出正文与说明：返回 { body, from }。from 是发送方地址；三种格式都认：
- *   v2  --from claude:local_x（名字） / --from grok / --from user
- *   v1  --from 产品经理（旧角色名，推回宿主名；调度员 → grok）
+ *   v2  --from claude:local_x（名字） / --from webhook / --from user
+ *   v1  --from 产品经理（0.3.x 旧角色名，推回宿主名；调度员 → webhook）
  *   旧  [msgbox] 这条消息由调度员…
  * 没有说明 from 为 null。
  */
+/** 只用来读 0.3.x 旧消息里的角色名，不参与解析称呼。 */
+const LEGACY_ROLE_NAMES = Object.freeze({ 调度员: WEBHOOK, 产品经理: 'claude', 施工方: 'zcode' });
+
 export function splitFooter(prompt) {
   if (typeof prompt !== 'string') return { body: '', from: null };
   const toAddr = (name) => {
     const n = String(name ?? '').replace(/（.*$/, '');
     if (isAddress(n)) return n;
+    if (n === 'grok') return WEBHOOK; // 0.4.0 早期的写法
+    if (LEGACY_ROLE_NAMES[n]) return LEGACY_ROLE_NAMES[n];
     const r = resolveName(n);
     return r?.address ?? r?.host ?? null;
   };

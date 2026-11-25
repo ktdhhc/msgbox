@@ -31,7 +31,7 @@ test('给用户：没人输入过先叫 Grok；用户在会话里打字后，到
     let x = ctx.hub.store.getNotice(n.body.noticeId);
     // 没配 webhook：叫不醒 Grok，但记已试过一次。
     assert.equal(x.status, 'notified');
-    assert.equal(x.notifiedTo, 'grok');
+    assert.equal(x.notifiedTo, 'webhook');
     assert.equal(x.attempts, 1);
 
     await userInput(ctx, 'zcode:u1', { inputOrigin: 'desktop' });
@@ -276,10 +276,10 @@ test('宿主原生的会话间消息：计入来回次数，超过时告诉用�
 test('Grok 带 --user-active：用户最近在 Grok；whoami 报出来', async () => {
   const ctx = await startHub({ clock: createClock(50_000_000) });
   try {
-    const r = await ctx.post('/api/user-input', { address: 'grok' });
+    const r = await ctx.post('/api/user-input', { address: 'webhook' });
     assert.equal(r.status, 200);
     assert.equal((await ctx.post('/api/user-input', { address: 'nope' })).status, 400);
     const who = await ctx.post('/api/whoami', undefined, { method: 'GET' });
-    assert.deepEqual(who.body.user, { lastInputAt: 50_000_000, lastInput: 'grok' });
+    assert.deepEqual(who.body.user, { lastInputAt: 50_000_000, lastInput: 'webhook' });
   } finally { await ctx.stop(); }
 });

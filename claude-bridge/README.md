@@ -6,10 +6,10 @@ Claude Code 桌面端插件（hooks 模块），把 Claude 会话接到本机 ms
 
 每个打开的 Claude 会话里各运行一份：
 
-- **事件**：主线程每一轮结束报 `session.idle`；审批框或提问框弹出时报 `session.needs_attention`，`data.kind` 为 `approval` 或 `question`（以 `claude-events` 身份上报，会话引用为 `claude:local_…`）。这些事件只有在调度员订阅了该会话时才会叫醒它（见 msgbox README §6）。
+- **事件**：主线程每一轮结束报 `session.idle`；审批框或提问框弹出时报 `session.needs_attention`，`data.kind` 为 `approval` 或 `question`（以 `claude-events` 身份上报，会话引用为 `claude:local_…`）。这些事件只有在有人订阅了该会话时才会提醒订阅者（见 msgbox README「叫醒规则」）。
 - **给 agent 的工具**：
-  - `msgbox_notify`（汇报）、`msgbox_ask`（提问，答复以后作为新消息回到本会话）：送给最近给本会话发消息的一方——一般是调度员；施工方或别的会话直接发来的，就送回对方（不经调度员）。参数 `to: "调度员"` 强制送调度员。hub 还没有 `/api/notify` 时，notify 自动走 ask。
-  - `msgbox_send`（0.3.3+）：直接给施工方（`zcode:<id>`）或别的 Claude 会话发消息，不经调度员；对方的回报会送回本会话。
+  - `msgbox_notify`（汇报）、`msgbox_ask`（提问，答复以后作为新消息回到本会话）：送回最近给本会话发消息的那一方；没有来处（用户直接在本会话里交代的）就进用户收件箱。参数 `to` 可以指定会话、`用户`、`webhook` 或用户起的名字。
+  - `msgbox_send`：直接给 ZCode 会话（`zcode:<id>`）或别的 Claude 会话发消息；对方的回报会送回本会话。
   - `msgbox_list`（0.3.3+）：列出 zcode / claude 的会话，找 `msgbox_send` 要的会话 id。
 - **skill**（0.3.3+）：`skills/msgbox/SKILL.md`，讲各方称呼、怎么找会话发消息、回报送到谁、不要找值班会话转发、工具不可用时的命令行写法。
 

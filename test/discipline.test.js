@@ -1,4 +1,4 @@
-// discipline.test.js — 共用沟通纪律（docs/prompts/hub-discipline.md）逐字出现在各插件技能和 Grok 技能里；
+// discipline.test.js — 共用沟通纪律（docs/prompts/hub-discipline.md）逐字出现在各插件技能和 webhook 接入方技能里；
 // hub 启动时写 cli.txt（一行本机 CLI 写法，不含令牌）。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -24,10 +24,10 @@ const SOURCE = 'docs/prompts/hub-discipline.md';
 const COPIES = [
   'zcode-bridge/plugins/msgbox-bridge/skills/msgbox-callback/SKILL.md',
   'claude-bridge/plugins/msgbox-claude-bridge/skills/msgbox/SKILL.md',
-  'docs/grok/dispatch-skill.md',
+  'docs/webhook/skill.md',
 ];
 
-test('共用纪律逐字出现在两个插件技能和 Grok 技能里', () => {
+test('共用纪律逐字出现在两个插件技能和 webhook 接入方技能里', () => {
   const want = block(SOURCE);
   assert.match(want, /## 纪律/);
   assert.match(want, /从哪来回哪去/);

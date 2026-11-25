@@ -7,11 +7,11 @@
 //     用户最近输入的地方就是发出这条消息的会话本身时，用户已经在那儿看到了，直接记已完成。
 //  3. 已完成：收到的一方 msgbox ack <id>，或用户在那个会话里接着亲手输入了，或管理页手动标。
 //  4. 没确认：30 分钟后用户最近用的会话换了，就转进新的那个；同一条最多提醒 3 次。
-//  5. 兜底：24 小时内找不到用户亲手输入过的会话，叫醒 Grok 转告（Grok 也可能就是用户最近用的地方）。
+//  5. 兜底：24 小时内找不到用户亲手输入过的会话，叫醒 webhook 接入方 转告（webhook 接入方 也可能就是用户最近用的地方）。
 //
 // 只记受控日志：动作、引用、次数；消息正文不进日志。
 
-import { GROK, USER, hostOf, displayName } from './hosts.js';
+import { WEBHOOK, USER, hostOf, displayName } from './hosts.js';
 import { DEFAULTS, EVENTS } from './protocol.js';
 
 export const NOTICE_EVENT = Object.freeze({
@@ -35,8 +35,8 @@ export function createNotices({
   activeWindowMs = DEFAULTS.USER_ACTIVE_WINDOW_MS,
   // forward({ target, notice, prompt }) → task|null：把转告作为一条 user-notice 转发送进会话。
   forward,
-  // wakeGrok(notice) → Promise<boolean>：叫醒 Grok 转告。
-  wakeGrok,
+  // wakeWebhook(notice) → Promise<boolean>：叫醒 webhook 接入方 转告。
+  wakeWebhook,
   identities = () => [],
 }) {
   let ticking = false;
@@ -54,15 +54,15 @@ export function createNotices({
   }
 
   async function sendTo(n, address) {
-    if (address === GROK) {
+    if (address === WEBHOOK) {
       let ok = false;
       try {
-        ok = await wakeGrok(n);
+        ok = await wakeWebhook(n);
       } catch {
         ok = false;
       }
-      store.markNoticeNotified(n.id, { to: GROK, now: now() });
-      log('notice.grok', { action: 'notice', status: ok ? 'woke' : 'not-woke' });
+      store.markNoticeNotified(n.id, { to: WEBHOOK, now: now() });
+      log('notice.webhook', { action: 'notice', status: ok ? 'woke' : 'not-woke' });
       return;
     }
     const task = forward({ target: address, notice: n, prompt: promptFor(n) });
@@ -79,15 +79,15 @@ export function createNotices({
         log('notice.seen-in-source', { action: 'notice' });
         return;
       }
-      await sendTo(n, last ? last.address : GROK);
+      await sendTo(n, last ? last.address : WEBHOOK);
       return;
     }
     if (n.status !== 'notified' || n.attempts >= maxAttempts) return;
     if (n.notifiedAt != null && t - n.notifiedAt < remindMs) return;
     if (last && last.address !== n.notifiedTo && last.address !== n.session) {
       await sendTo(n, last.address);
-    } else if (!last && n.notifiedTo !== GROK) {
-      await sendTo(n, GROK);
+    } else if (!last && n.notifiedTo !== WEBHOOK) {
+      await sendTo(n, WEBHOOK);
     }
   }
 

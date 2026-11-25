@@ -246,7 +246,7 @@ test('02.1 /api/hosts 报告桥能力与在线情况', async () => {
     const empty = await api(ctx, '/api/hosts', { method: 'GET' });
     assert.deepEqual(empty.body.hosts, []);
     // 0.4.0：宿主表总列出默认三方（ZCode / Claude Code / Grok），没桥时按默认能力。
-    assert.deepEqual(empty.body.table.map((h) => h.host), ['zcode', 'claude', 'grok']);
+    assert.deepEqual(empty.body.table.map((h) => h.host), ['zcode', 'claude', 'dsh', 'webhook']);
     assert.ok(!empty.body.table.find((h) => h.host === 'claude').actions.includes('create'));
 
     const bridge = startFakeBridge({
@@ -346,12 +346,12 @@ test('02.1 /api/watch 与 /api/unwatch 增删关注列表', async () => {
   try {
     const w = await api(ctx, '/api/watch', { body: { session: 'zcode:s1' } });
     assert.equal(w.body.ok, true);
-    assert.deepEqual(w.body, { ok: true, session: 'zcode:s1', subscriber: 'grok', watched: true, on: ['done'], once: false, subscribers: ['grok'] });
+    assert.deepEqual(w.body, { ok: true, session: 'zcode:s1', subscriber: 'webhook', watched: true, on: ['done'], once: false, subscribers: ['webhook'] });
     assert.equal(ctx.hub.store.isSessionWatched('zcode:s1'), true);
 
     // 再次 watch 覆盖订阅内容（不重复建行）。
     const again = await api(ctx, '/api/watch', { body: { session: 'zcode:s1', on: ['done', 'attention'], once: true } });
-    assert.deepEqual(again.body, { ok: true, session: 'zcode:s1', subscriber: 'grok', watched: true, on: ['done', 'attention'], once: true, subscribers: ['grok'] });
+    assert.deepEqual(again.body, { ok: true, session: 'zcode:s1', subscriber: 'webhook', watched: true, on: ['done', 'attention'], once: true, subscribers: ['webhook'] });
     assert.equal(ctx.hub.store.listWatchedSessions().length, 1);
     const list = await api(ctx, '/api/watches', { method: 'GET' });
     assert.deepEqual(list.body.watches.map((w2) => [w2.sessionRef, w2.on, w2.once]),
@@ -361,7 +361,7 @@ test('02.1 /api/watch 与 /api/unwatch 增删关注列表', async () => {
     assert.equal(badOn.status, 400);
 
     const uw = await api(ctx, '/api/unwatch', { body: { session: 'zcode:s1' } });
-    assert.deepEqual(uw.body, { ok: true, session: 'zcode:s1', subscriber: 'grok', watched: false, removed: 1, subscribers: [] });
+    assert.deepEqual(uw.body, { ok: true, session: 'zcode:s1', subscriber: 'webhook', watched: false, removed: 1, subscribers: [] });
     assert.equal(ctx.hub.store.isSessionWatched('zcode:s1'), false);
 
     const bad = await api(ctx, '/api/watch', { body: { session: 'nope' } });

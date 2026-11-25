@@ -436,7 +436,7 @@ export const DEFAULTS = Object.freeze({
   LOOP_PAIR_MAX: 8,
   LOOP_SENDER_WINDOW_MS: 10 * 60 * 1000,
   LOOP_SENDER_MAX: 20,
-  // 0.4.0 给用户：没确认多久换地方再提醒、最多提醒几次、多久没亲手输入就叫醒 Grok 兜底。
+  // 0.4.0 给用户：没确认多久换地方再提醒、最多提醒几次、多久没亲手输入就叫醒 webhook 接入方 兜底。
   NOTICE_REMIND_MS: 30 * 60 * 1000,
   NOTICE_MAX_ATTEMPTS: 3,
   USER_ACTIVE_WINDOW_MS: 24 * 60 * 60 * 1000,

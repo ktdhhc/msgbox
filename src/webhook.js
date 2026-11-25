@@ -1,4 +1,4 @@
-// webhook.js — 事件叫醒 Grok：配置读取、唤醒门槛、防抖、发送与持久化重试。
+// webhook.js — 事件叫醒 webhook 接入方：配置读取、唤醒门槛、防抖、发送与持久化重试。
 //
 // 安全约束（票02 02.6/02.7 与共同约束）：
 //  - 配置仅运行时读取：Windows 逐项以 HKCU\Environment（reg query）为准，
@@ -40,6 +40,11 @@ import {
 } from './protocol.js';
 
 export const WEBHOOK_ENV_NAMES = Object.freeze({
+  url: 'MSGBOX_WEBHOOK_URL',
+  key: 'MSGBOX_WEBHOOK_KEY',
+});
+/** 0.3.x 的旧变量名：新名字没设时照读，已有配置不用改。 */
+export const LEGACY_WEBHOOK_ENV_NAMES = Object.freeze({
   url: 'GROK_WEBHOOK_URL',
   key: 'GROK_WEBHOOK_KEY',
 });
@@ -94,8 +99,7 @@ export function resolveWebhookConfig({
   key = null,
 } = {}) {
   const isWin = platform === 'win32';
-  const pick = (name, injected) => {
-    if (typeof injected === 'string' && injected.length > 0) return injected;
+  const pickOne = (name) => {
     if (isWin && typeof readRegistry === 'function') {
       let reg = null;
       try {
@@ -107,8 +111,12 @@ export function resolveWebhookConfig({
     }
     return env && typeof env[name] === 'string' && env[name].length > 0 ? env[name] : null;
   };
-  const resolvedUrl = pick(WEBHOOK_ENV_NAMES.url, url);
-  const resolvedKey = pick(WEBHOOK_ENV_NAMES.key, key);
+  const pick = (name, injected, legacy) => {
+    if (typeof injected === 'string' && injected.length > 0) return injected;
+    return pickOne(name) ?? pickOne(legacy);
+  };
+  const resolvedUrl = pick(WEBHOOK_ENV_NAMES.url, url, LEGACY_WEBHOOK_ENV_NAMES.url);
+  const resolvedKey = pick(WEBHOOK_ENV_NAMES.key, key, LEGACY_WEBHOOK_ENV_NAMES.key);
   return resolvedUrl && resolvedKey ? { url: resolvedUrl, key: resolvedKey } : null;
 }
 
@@ -121,7 +129,7 @@ function isClientErrorStatus(status) {
 function suggestedActionFor(type, sessionRef, eventId) {
   if (type === EVENTS.AGENT_ASK || type === EVENTS.AGENT_NOTIFY) {
     // B3（复审）/票06：events 查询为排他游标（只返回 id > since），
-    // 建议游标取 eventId-1，让 Grok 执行建议命令时能取回该事件本身。
+    // 建议游标取 eventId-1，让 webhook 接入方 执行建议命令时能取回该事件本身。
     return Number.isInteger(eventId) && eventId > 0
       ? `msgbox events --since ${eventId - 1}`
       : 'msgbox events';
@@ -291,7 +299,7 @@ export function createWebhook({
       log('webhook.absorbed', { eventType: type });
       return 'absorbed';
     }
-    if (sub.subscriber === 'grok' || sub.subscriber === 'dispatcher') {
+    if (sub.subscriber === 'webhook' || sub.subscriber === 'dispatcher') {
       const r = await wakeDispatcher(ev);
       return r.woke ? 'woke' : r.reason;
     }
@@ -551,7 +559,7 @@ export function createWebhook({
 
   return {
     onEvent,
-    // 0.4.0：直接叫醒 Grok（给用户的消息兜底转告等），走同样的防抖、发送与失败重试。
+    // 0.4.0：直接叫醒 webhook 接入方（给用户的消息兜底转告等），走同样的防抖、发送与失败重试。
     wake: (ev) => wakeDispatcher(ev),
     pump,
     checkPaused,

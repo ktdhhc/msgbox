@@ -4,28 +4,30 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { startHub, createClock } from './helpers/hub.js';
 import {
-  DEFAULT_HOSTS, GROK, USER, displayName, footerV2, hasFooter, hostOf, isAddress, legacyRoleAddress,
+  DEFAULT_HOSTS, WEBHOOK, USER, displayName, footerV2, hasFooter, hostOf, isAddress, legacyRoleAddress,
   resolveName, splitFooter, withFooter,
 } from '../src/hosts.js';
 
-test('称呼解析：地址原样；旧角色名作别名；用户；只说宿主的只给宿主', () => {
+test('称呼解析：地址原样；不默认认角色名；用户；只说宿主的只给宿主', () => {
   assert.deepEqual(resolveName('zcode:sess_a'), { address: 'zcode:sess_a' });
-  assert.deepEqual(resolveName('调度员'), { address: GROK });
-  assert.deepEqual(resolveName(' grok BOT '), { address: GROK });
+  assert.equal(resolveName('调度员'), null, '不再默认把角色名指到某一方');
+  assert.equal(resolveName('grok'), null, '不默认点名任何模型');
+  assert.deepEqual(resolveName(' Web Hook '), { address: WEBHOOK });
   assert.deepEqual(resolveName('用户'), { address: USER });
-  assert.deepEqual(resolveName('产品经理'), { host: 'claude' });
+  assert.equal(resolveName('产品经理'), null);
   assert.deepEqual(resolveName('claude code'), { host: 'claude' });
-  assert.deepEqual(resolveName('施工方'), { host: 'zcode' });
+  assert.equal(resolveName('施工方'), null);
+  assert.deepEqual(resolveName('dsh'), { host: 'dsh' });
   assert.equal(resolveName('路人'), null);
   assert.equal(resolveName(''), null);
-  assert.equal(legacyRoleAddress('dispatcher'), GROK);
+  assert.equal(legacyRoleAddress('dispatcher'), WEBHOOK);
   assert.equal(legacyRoleAddress('pm'), 'claude');
   assert.equal(hostOf('claude:local_x'), 'claude');
-  assert.equal(hostOf(GROK), GROK);
+  assert.equal(hostOf(WEBHOOK), WEBHOOK);
   assert.equal(hostOf('nope'), null);
-  assert.ok(isAddress(USER) && isAddress(GROK) && isAddress('zcode:s1'));
+  assert.ok(isAddress(USER) && isAddress(WEBHOOK) && isAddress('zcode:s1'));
   assert.ok(!isAddress('产品经理'));
-  assert.equal(DEFAULT_HOSTS.find((h) => h.host === GROK).via, 'webhook');
+  assert.equal(DEFAULT_HOSTS.find((h) => h.host === WEBHOOK).via, 'webhook');
 });
 
 test('用户自定义身份优先，可以层层指向；显示名用身份名', () => {
@@ -41,15 +43,15 @@ test('用户自定义身份优先，可以层层指向；显示名用身份名',
   assert.equal(resolveName('坏的', { identities }), null);
   assert.equal(displayName('zcode:sess_boss', { identities }), '调度员');
   assert.equal(displayName('zcode:sess_x'), 'ZCode 会话');
-  assert.equal(displayName(GROK), 'Grok');
+  assert.equal(displayName(WEBHOOK), 'Webhook 接入');
   assert.equal(displayName(USER), '用户');
 });
 
 test('说明 v2：发送方、收件方、种类、跳数、回话方式、CLI 写法；只附一次', () => {
-  const f = footerV2({ from: GROK, to: 'zcode:sess_a', cli: 'node "/x/msgbox.mjs"' });
+  const f = footerV2({ from: WEBHOOK, to: 'zcode:sess_a', cli: 'node "/x/msgbox.mjs"' });
   assert.equal(f, [
     '', '<msgbox_reminder>',
-    'msgbox recv --from grok --as zcode:sess_a',
+    'msgbox recv --from webhook --as zcode:sess_a',
     'msgbox reply notify|ask   # 要求回报时才回',
     'msgbox := node "/x/msgbox.mjs"',
     '</msgbox_reminder>',
@@ -69,8 +71,8 @@ test('说明 v2：发送方、收件方、种类、跳数、回话方式、CLI �
   assert.match(u, /msgbox reply ack 7/);
   assert.match(footerV2({ from: USER, to: 'zcode:s1' }), /--to 用户/);
 
-  const once = withFooter('做 X', { from: GROK, to: 'zcode:s1' });
-  assert.equal(withFooter(once, { from: GROK, to: 'zcode:s1' }), once);
+  const once = withFooter('做 X', { from: WEBHOOK, to: 'zcode:s1' });
+  assert.equal(withFooter(once, { from: WEBHOOK, to: 'zcode:s1' }), once);
   assert.ok(hasFooter(once));
 });
 
@@ -80,7 +82,7 @@ test('拆说明：v2、v1（旧角色名）、更早的 [msgbox] 格式都拆得
   const v2name = splitFooter(withFooter('好', { from: 'zcode:s1', to: 'claude:x', identities: [{ name: '甲', target: 'zcode:s1' }] }));
   assert.equal(v2name.from, 'zcode:s1');
   const v1 = splitFooter('做 X\n\n<msgbox_reminder>\nmsgbox recv --from 调度员 --as 施工方\nmsgbox reply notify|ask --to 调度员\n</msgbox_reminder>');
-  assert.deepEqual(v1, { body: '做 X', from: GROK });
+  assert.deepEqual(v1, { body: '做 X', from: WEBHOOK });
   const v1pm = splitFooter('Y\n\n<msgbox_reminder>\nmsgbox recv --from 产品经理 --session claude:local_a --direct --as 施工方\n</msgbox_reminder>');
   assert.equal(v1pm.from, 'claude');
   const old = splitFooter('旧正文\n\n---\n[msgbox] 这条消息由施工方经 msgbox 转发，你在 msgbox 里的身份是产品经理。\n汇报…');
@@ -99,9 +101,9 @@ test('/api/call：send/create 附说明 v2；发送方按 fromSession，否则 g
   try {
     const sent = await call(ctx, { host: 'zcode', action: 'send', input: { session: 'zcode:sess_a', prompt: 'P' } });
     assert.ok(sent.input.prompt.startsWith('P\n'));
-    assert.match(sent.input.prompt, /<msgbox_reminder>\nmsgbox recv --from grok --as zcode:sess_a\n/);
+    assert.match(sent.input.prompt, /<msgbox_reminder>\nmsgbox recv --from webhook --as zcode:sess_a\n/);
     assert.match(sent.input.prompt, /msgbox := node "\/x\/msgbox.mjs"/);
-    assert.equal(sent.fromAddr, GROK);
+    assert.equal(sent.fromAddr, WEBHOOK);
     assert.equal(sent.hop, 1);
     assert.ok(sent.chainId);
 
@@ -113,7 +115,7 @@ test('/api/call：send/create 附说明 v2；发送方按 fromSession，否则 g
     assert.match(fromUser.input.prompt, /msgbox recv --from user --as zcode:新会话/);
 
     const unknownFrom = await call(ctx, { host: 'zcode', action: 'create', from: 'nobody', input: { prompt: 'P' } });
-    assert.match(unknownFrom.input.prompt, /msgbox recv --from grok /);
+    assert.match(unknownFrom.input.prompt, /msgbox recv --from webhook /);
 
     const off = await call(ctx, { host: 'zcode', action: 'send', identity: false, input: { session: 'zcode:sess_a', prompt: 'P' } });
     assert.equal(off.input.prompt, 'P');
@@ -143,7 +145,7 @@ test('转发记录：/api/overview 给出发送方、收件方地址与显示名
     const fb = fw.find((x) => x.taskId === b.taskId);
     assert.deepEqual(
       { from: fa.from, fromName: fa.fromName, to: fa.to, toName: fa.toName, text: fa.text, delivery: fa.delivery, reason: fa.reason },
-      { from: GROK, fromName: 'Grok', to: 'zcode:sess_a', toName: 'ZCode 会话', text: '改按钮颜色', delivery: 'rejected', reason: 'proto.sessionNotFound' });
+      { from: WEBHOOK, fromName: 'Webhook 接入', to: 'zcode:sess_a', toName: 'ZCode 会话', text: '改按钮颜色', delivery: 'rejected', reason: 'proto.sessionNotFound' });
     assert.deepEqual(
       { from: fb.from, to: fb.to, text: fb.text, delivery: fb.delivery, hop: fb.hop },
       { from: 'zcode:sess_a', to: 'claude:local_x', text: '验收一下', delivery: 'pending', hop: 1 });
@@ -166,10 +168,10 @@ test('身份：设置、按名字发、显示名、删除；指向认不出的�
     const set = await ctx.post('/api/identity', { name: '调度员', aliases: ['总管'], target: 'zcode:sess_boss', description: '统筹' });
     assert.equal(set.status, 200);
     assert.equal(set.body.identity.target, 'zcode:sess_boss');
-    const host = await ctx.post('/api/identity', { name: '施工队', target: '施工方' });
+    const host = await ctx.post('/api/identity', { name: '施工队', target: 'zcode' });
     assert.equal(host.body.identity.target, 'zcode', '只说宿主的存宿主');
     assert.equal((await ctx.post('/api/identity', { name: 'x', target: '不存在的谁' })).status, 400);
-    assert.equal((await ctx.post('/api/identity', { name: '', target: 'grok' })).status, 400);
+    assert.equal((await ctx.post('/api/identity', { name: '', target: 'webhook' })).status, 400);
     assert.equal((await ctx.post('/api/identity', { name: 'y', aliases: 'nope' })).status, 400);
 
     const list = await ctx.post('/api/identities', undefined, { method: 'GET' });
@@ -188,9 +190,9 @@ test('身份：设置、按名字发、显示名、删除；指向认不出的�
 
     const rm = await ctx.post('/api/identity', { name: '调度员', remove: true });
     assert.ok(rm.body.removed);
-    // 删掉后“调度员”又回到旧别名：grok。
+    // 删掉后“调度员”就谁也不是了：不再默认指到某一方。
     const g = await ctx.post('/api/notify', { message: 'x', session: 'zcode:sess_w', to: '调度员' });
-    assert.equal(g.body.to, GROK);
+    assert.equal(g.status, 400);
   } finally { await ctx.stop(); }
 });
 
@@ -215,9 +217,9 @@ test('握手声明动作与事件；/api/hosts 与 /api/whoami 给出宿主表�
     const table = Object.fromEntries(hosts.body.table.map((h) => [h.host, h]));
     assert.equal(table.zcode.online, true);
     assert.deepEqual(table.zcode.events, ['events.idle', 'events.userInput']);
-    assert.equal(table.grok.via, 'webhook');
-    assert.equal(table.grok.online, false, '未配置 webhook 时 Grok 不可达');
-    assert.ok(table.grok.aliases.includes('调度员'));
+    assert.equal(table.webhook.via, 'webhook');
+    assert.equal(table.webhook.online, false, '未配置 webhook 时不可达');
+    assert.ok(!table.webhook.aliases.includes('调度员'), '不默认认角色名');
     assert.equal(table.newhost.actions, null, '不认识的宿主不拦');
 
     const who = await ctx.post('/api/whoami?host=zcode&session=zcode:sess_a', undefined, { method: 'GET' });
@@ -226,7 +228,7 @@ test('握手声明动作与事件；/api/hosts 与 /api/whoami 给出宿主表�
     assert.deepEqual(who.body.user, { lastInputAt: null, lastInput: null });
 
     const anon = await ctx.post('/api/whoami', undefined, { method: 'GET' });
-    assert.equal(anon.body.you.address, GROK);
+    assert.equal(anon.body.you.address, WEBHOOK);
 
     const bad = await ctx.post('/api/whoami?session=evil%0A', undefined, { method: 'GET' });
     assert.equal(bad.status, 400);

@@ -21,7 +21,7 @@ import { Store } from './store.js';
 import { createWebhook } from './webhook.js';
 import { createNotices, NOTICE_EVENT } from './notices.js';
 import {
-  DEFAULT_HOSTS, DEFAULT_ACTIONS, DEFAULT_EVENTS, GROK, USER, hostOf, hostEntry, isAddress, isSessionAddress,
+  DEFAULT_HOSTS, DEFAULT_ACTIONS, DEFAULT_EVENTS, WEBHOOK, USER, hostOf, hostEntry, isAddress, isSessionAddress,
   legacyRoleAddress, resolveName, displayName, splitFooter, withFooter,
 } from './hosts.js';
 import {
@@ -430,14 +430,14 @@ export function createHub(options = {}) {
   const identities = () => store.listIdentities();
   const nameOf = (address) => (address ? displayName(address, { identities: identities(), hosts: config.hosts }) : null);
 
-  /** 旧记录的发送方地址：fromAddr → fromSession → 旧角色（dispatcher 即 grok）→ 正文说明里推回。 */
+  /** 旧记录的发送方地址：fromAddr → fromSession → 旧角色（dispatcher 即 webhook）→ 正文说明里推回。 */
   function senderAddrOf(t, inferred = null) {
     if (t.fromAddr) return t.fromAddr;
     if (t.fromSession) return t.fromSession;
     const legacy = t.fromRole ? legacyRoleAddress(t.fromRole) : null;
-    if (legacy === GROK) return GROK;
-    if (inferred === GROK || inferred === USER || isSessionAddress(inferred)) return inferred;
-    return legacy ?? (inferred ? (inferred === 'grok' ? GROK : inferred) : null);
+    if (legacy === WEBHOOK) return WEBHOOK;
+    if (inferred === WEBHOOK || inferred === USER || isSessionAddress(inferred)) return inferred;
+    return legacy ?? (inferred ? (inferred === 'webhook' ? WEBHOOK : inferred) : null);
   }
 
   /**
@@ -487,23 +487,22 @@ export function createHub(options = {}) {
   }
 
   /**
-   * 把一个称呼解析成地址（会话 / grok / user），先看用户自定义身份。只说宿主、没有具体会话的
-   * （如“施工方”）不是地址，返回 null。
+   * 把一个称呼解析成地址（会话 / webhook / user），先看用户自定义身份。只说宿主、没有具体会话的
+   * （如“zcode”）不是地址，返回 null。
    */
   function addressOf(value) {
     if (value === undefined || value === null) return null;
-    if (value === 'dispatcher') return GROK;
     const r = isAddress(value) ? { address: value }
       : resolveName(String(value), { identities: identities(), hosts: config.hosts });
     const addr = r?.address ?? null;
-    // 经 webhook 接入的宿主（grok）没有会话：grok:x 这种不是地址。
+    // 经 webhook 接入的宿主（webhook）没有会话：webhook:x 这种不是地址。
     if (isSessionAddress(addr) && hostEntry(hostOf(addr), config.hosts)?.via === 'webhook') return null;
     return addr;
   }
 
-  /** 订阅者：缺省 grok；也可以是 user 或某个会话。不合法返回 null。 */
+  /** 订阅者：缺省 webhook；也可以是 user 或某个会话。不合法返回 null。 */
   function subscriberOf(value) {
-    if (value === undefined || value === null) return GROK;
+    if (value === undefined || value === null) return WEBHOOK;
     return addressOf(value);
   }
 
@@ -512,7 +511,7 @@ export function createHub(options = {}) {
    * 发送方 X 现在发出的这条消息属于哪条链、第几跳：
    *  - X 是会话：送进 X 的最近一条消息在 X 上一次停稳之后送达 → 那条链的下一跳；否则新链第 1 跳
    *    （X 这一轮已做完，或是用户自己在 X 里打字触发的）。
-   *  - Grok 带 chain 接上原链；不带算新链（说明是用户新交代的）。
+   *  - webhook 接入方 带 chain 接上原链；不带算新链（说明是用户新交代的）。
    */
   function chainFor(fromAddr, explicitChain = null) {
     if (isSessionAddress(fromAddr)) {
@@ -575,7 +574,7 @@ export function createHub(options = {}) {
       });
     }
     const legacy = isSessionAddress(fromAddr) ? hostEntry(hostOf(fromAddr), config.hosts)?.legacyRole ?? null
-      : fromAddr === GROK ? 'dispatcher' : null;
+      : fromAddr === WEBHOOK ? 'dispatcher' : null;
     const task = store.submitTask({
       host,
       action,
@@ -724,7 +723,7 @@ export function createHub(options = {}) {
       }
       return r.task;
     },
-    wakeGrok: async (n) => {
+    wakeWebhook: async (n) => {
       if (!webhook) return false;
       const r = await webhook.wake({
         type: NOTICE_EVENT[n.kind] ?? EVENTS.USER_REPORT, sessionRef: n.session, eventId: n.eventId,
@@ -740,9 +739,9 @@ export function createHub(options = {}) {
     const last = store.lastForwardInto(sessionRef, { now: config.now() });
     if (!last) return USER;
     const from = senderAddrOf(last, splitFooter(last.input?.prompt).from);
-    if (from === GROK || from === USER) return from;
+    if (from === WEBHOOK || from === USER) return from;
     if (isSessionAddress(from) && from !== sessionRef) return from;
-    return from ? USER : GROK;
+    return from ? USER : WEBHOOK;
   }
 
   /**
@@ -1117,7 +1116,7 @@ export function createHub(options = {}) {
       }
       const invalid = validateCallInput(body.action, body.input);
       if (invalid) return apiFail(res, invalid, { action: 'api-call', host: hostName });
-      // 派活时附带的一次性订阅（只限 create/send）：做完/等处理时叫醒 Grok。
+      // 派活时附带的一次性订阅（只限 create/send）：做完/等处理时叫醒 webhook 接入方。
       let notifyOn = null;
       if (body.notifyOn !== undefined && body.notifyOn !== null) {
         notifyOn = parseWatchKinds(body.notifyOn);
@@ -1141,13 +1140,13 @@ export function createHub(options = {}) {
       let task;
       if (isForward) {
         // 发送方：会话地址只认 fromSession（CLI 按运行环境、Claude 插件工具自动带上）；from 只能是
-        // grok / 用户这类名字（旧角色名照认：调度员 → grok）；都没有按 grok。
+        // webhook / 用户或用户起的名字；都没有按 webhook。
         const fromSession = isSafeSessionRef(body.fromSession) ? body.fromSession : null;
         let fromAddr = fromSession;
         if (!fromAddr) {
           const named = body.from === undefined || body.from === null ? null
-            : legacyRoleAddress(body.from) === GROK ? GROK : addressOf(body.from);
-          fromAddr = named === USER ? USER : GROK;
+            : addressOf(body.from);
+          fromAddr = named === USER ? USER : WEBHOOK;
         }
         const r = forward({
           host: hostName,
@@ -1250,7 +1249,7 @@ export function createHub(options = {}) {
         return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-whoami' });
       }
       const ids = identities();
-      const address = session ?? (host ? null : GROK);
+      const address = session ?? (host ? null : WEBHOOK);
       const last = store.lastUserInput({ since: config.now() - (config.notices.activeWindowMs ?? DEFAULTS.USER_ACTIVE_WINDOW_MS) });
       return sendJson(res, 200, {
         ok: true,
@@ -1338,15 +1337,15 @@ export function createHub(options = {}) {
       return sendJson(res, 200, { ok: true, task: forwardView(t) });
     }
 
-    // Grok 因用户的聊天而执行命令时带 --user-active：记一条 user.input（地址 grok），给用户的消息就找 Grok 转告。
+    // webhook 接入方 因用户的聊天而执行命令时带 --user-active：记一条 user.input（地址 webhook），给用户的消息就找 webhook 接入方 转告。
     if (pathname === '/api/user-input') {
       if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-user-input' });
-      const address = body.address === GROK ? GROK : isSafeSessionRef(body.address) ? body.address : null;
+      const address = body.address === WEBHOOK ? WEBHOOK : isSafeSessionRef(body.address) ? body.address : null;
       if (!address) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-user-input' });
       const t = config.now();
       const eventId = store.appendEvent({
-        type: EVENTS.USER_INPUT, sessionRef: address === GROK ? null : address, at: t,
-        data: address === GROK ? { address: GROK } : {}, recvAt: t,
+        type: EVENTS.USER_INPUT, sessionRef: address === WEBHOOK ? null : address, at: t,
+        data: address === WEBHOOK ? { address: WEBHOOK } : {}, recvAt: t,
       });
       notices.onUserInput(address, t);
       return sendJson(res, 200, { ok: true, eventId });
@@ -1376,8 +1375,8 @@ export function createHub(options = {}) {
     }
 
     // ask / notify：会话主动提问 / 汇报。送给谁（0.4.0 从哪来回哪去）：
-    //  - 写了 to：照写的送（会话地址、grok、用户，或用户自定义的身份名；旧写法“调度员”即 grok）；
-    //  - 没写：送进这个会话的最近一条转发（24 小时内）是谁发的就回给谁；发送方是 grok 就叫醒 grok；
+    //  - 写了 to：照写的送（会话地址、webhook、用户，或用户自定义的身份名）；
+    //  - 没写：送进这个会话的最近一条转发（24 小时内）是谁发的就回给谁；发送方是 webhook 就叫醒 webhook；
     //    找不到来处（用户自己在会话里交代的、或没带会话）就送“给用户”。
     if (pathname === '/api/ask' || pathname === '/api/notify') {
       const ask = pathname === '/api/ask';
@@ -1413,7 +1412,7 @@ export function createHub(options = {}) {
           ? routeToPeer({ kind: ask ? 'ask' : 'notify', sessionRef, message, target: to, eventId })
           : {
             task: forward({
-              host: hostOf(to), input: { session: to, prompt: message }, target: to, fromAddr: GROK,
+              host: hostOf(to), input: { session: to, prompt: message }, target: to, fromAddr: WEBHOOK,
               kind: ask ? 'ask' : 'notify',
             }).task,
             held: false,
@@ -1424,10 +1423,10 @@ export function createHub(options = {}) {
       }
       if (to === USER) {
         store.setEventWake(eventId, 'user');
-        const n = toUser({ kind: ask ? 'ask' : 'report', from: sessionRef ?? GROK, session: sessionRef, text: message, eventId });
+        const n = toUser({ kind: ask ? 'ask' : 'report', from: sessionRef ?? WEBHOOK, session: sessionRef, text: message, eventId });
         return sendJson(res, 200, { ok: true, eventId, to, noticeId: n.id });
       }
-      // grok：叫醒不阻塞响应；未配置 webhook 时 onEvent 只记受控日志。
+      // webhook：叫醒不阻塞响应；未配置 webhook 时 onEvent 只记受控日志。
       if (webhook) {
         void webhook
           .onEvent({ type, sessionRef, eventId, at: config.now(), ...(ask ? {} : { summary: message }) })
@@ -1441,7 +1440,7 @@ export function createHub(options = {}) {
       if (!isSafeSessionRef(body.session)) {
         return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
       }
-      // 订阅者：缺省 grok；也可以是 user（进用户收件箱）或某个会话（名字按用户自定义身份解析）。
+      // 订阅者：缺省 webhook；也可以是 user（进用户收件箱）或某个会话（名字按用户自定义身份解析）。
       const subscriber = subscriberOf(body.subscriber);
       if (!subscriber || subscriber === body.session) {
         return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });

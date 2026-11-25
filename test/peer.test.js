@@ -11,7 +11,7 @@ function api(ctx, route, opts = {}) {
   return ctx.post(route, opts.body ?? {}, { method: opts.method ?? 'POST' });
 }
 
-test('会话直接派活：对方的 notify/ask 送回发送方会话，不叫醒 Grok；talks 可查', async () => {
+test('会话直接派活：对方的 notify/ask 送回发送方会话，不叫醒 webhook 接入方；talks 可查', async () => {
   const ctx = await startHub(SHORT_WAIT);
   const bridge = startFakeBridge({
     hub: { port: ctx.port, token: ctx.token },
@@ -37,9 +37,10 @@ test('会话直接派活：对方的 notify/ask 送回发送方会话，不叫�
     const events = ctx.hub.listEvents().filter((e) => e.type.startsWith('agent.'));
     assert.deepEqual(events.map((e) => e.data.routedTo), ['claude:local_a', 'claude:local_a']);
 
-    // to=调度员 / dispatcher（旧写法）强制送 Grok；只说宿主没有会话的不是地址。
-    const forced = await api(ctx, '/api/notify', { body: { message: '给 Grok', session: 'zcode:s1', to: 'dispatcher' } });
-    assert.equal(forced.body.to, 'grok');
+    // to=webhook 强制送 webhook 接入方；旧角色名和只说宿主没有会话的都不是地址。
+    const forced = await api(ctx, '/api/notify', { body: { message: '给 webhook', session: 'zcode:s1', to: 'webhook' } });
+    assert.equal((await api(ctx, '/api/notify', { body: { message: 'x', session: 'zcode:s1', to: 'dispatcher' } })).status, 400);
+    assert.equal(forced.body.to, 'webhook');
     assert.equal(forced.body.routedTo, undefined);
     const bad = await api(ctx, '/api/notify', { body: { message: 'x', session: 'zcode:s1', to: 'pm' } });
     assert.equal(bad.status, 400);
@@ -88,7 +89,7 @@ test('之后 Grok 又给这个会话派活：回报回到 Grok；没有来处的
       body: { host: 'zcode', action: 'send', input: { session: 'zcode:s1', prompt: 'B' }, waitMs: 2000 },
     });
     const n = await api(ctx, '/api/notify', { body: { message: '做完', session: 'zcode:s1' } });
-    assert.equal(n.body.to, 'grok');
+    assert.equal(n.body.to, 'webhook');
     assert.equal(n.body.routedTo, undefined);
 
     // 用户交代的（from 用户）回给用户。

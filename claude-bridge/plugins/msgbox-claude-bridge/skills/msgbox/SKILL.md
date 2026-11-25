@@ -1,6 +1,6 @@
 ---
 name: msgbox
-description: 用 msgbox 和其他各方沟通：给别的 ZCode / Claude 会话直接发消息（msgbox_send，先用 msgbox_list 找会话 id），向发消息的一方、Grok 或用户回报、提问（msgbox_notify / msgbox_ask），订阅某个会话“做完 / 等审批”时提醒谁（msgbox_watch），把 hub 转来给用户的消息原话转告并确认（msgbox_ack）。消息末尾有 <msgbox_reminder>、用户说“发给某个会话 / 告诉调度员或 Grok / 做完回报 / 盯着它做完告诉我”时用。
+description: 用 msgbox 和其他各方沟通：给别的 ZCode / Claude 会话直接发消息（msgbox_send，先用 msgbox_list 找会话 id），向发消息的一方或用户回报、提问（msgbox_notify / msgbox_ask），订阅某个会话“做完 / 等审批”时提醒谁（msgbox_watch），把 hub 转来给用户的消息原话转告并确认（msgbox_ack）。消息末尾有 <msgbox_reminder>、用户说“发给某个会话 / 告诉某个名字 / 做完回报 / 盯着它做完告诉我”时用。
 ---
 
 # msgbox（Claude Code）
@@ -9,14 +9,14 @@ description: 用 msgbox 和其他各方沟通：给别的 ZCode / Claude 会话�
 <!-- msgbox-discipline:begin -->
 ## 各方是谁
 
-msgbox 把本机的几个 AI 宿主连在一起。每一方只是一个**地址**，没有固定角色：
+msgbox 把本机的 AI 宿主连在一起。每一方只是一个**地址**，不默认区分模型或角色：
 
-- `zcode:sess_…`：ZCode 的会话；`claude:local_…`：Claude Code 的会话；
-- `grok`：Grok（没有会话，经 webhook 叫醒）；
+- 会话：`<宿主>:<会话 id>`，例如 `zcode:sess_…`、`claude:local_…`。接了哪些宿主、各自能做什么，看 `msgbox hosts`；
+- `webhook`：webhook 接入方。不能装插件或插件不兼容的宿主走这条兜底的通用接入；它没有会话，只能经 webhook 叫醒；
 - `用户`（`user`）：用户本人的收件箱。给用户的消息先存在这里，再由用户最近亲手输入过的会话原话转告。
 
-用户可以给任何一方起名字、加别名（例如把“调度员”“产品经理”“施工方”指到某个会话），`msgbox identities` 能看到。
-旧称呼照样能用：“调度员 / 调度bot / Grok bot”默认就是 Grok。拿不准自己是谁、对方是谁、谁能做什么，先看 `msgbox whoami` 和 `msgbox hosts`。
+用户可以给任何一方起名字、加别名（例如把“前端”指到某个会话），`msgbox identities` 能看到。
+拿不准自己是谁、对方是谁、谁能做什么，先看 `msgbox whoami` 和 `msgbox hosts`。
 
 ## 消息末尾的 `<msgbox_reminder>`
 
@@ -53,9 +53,9 @@ msgbox := node "<本机 msgbox CLI 的路径>"
 
 用插件工具，不用管路径；工具返回的文字会写明实际送到了谁。
 
-- **回报 / 提问**：`msgbox_notify`（汇报，不要求决定）、`msgbox_ask`（等对方决定）。不写 `to` 就回给发消息的一方；`to` 可以写会话 id、`Grok`、`用户`，或用户起的名字。
+- **回报 / 提问**：`msgbox_notify`（汇报，不要求决定）、`msgbox_ask`（等对方决定）。不写 `to` 就回给发消息的一方；`to` 可以写会话 id、`用户`、`webhook`，或用户起的名字。
 - **给会话发消息**：先 `msgbox_list`（`host` 填 `zcode` 或 `claude`，`query` 填标题关键词）找 id。正好一个就用它；好几个列出来请用户选；一个都没有就告诉用户，不要猜。再 `msgbox_send`，`message` 写全，对方看不到你这边的对话。要知道它做完，加 `notify_on: "done"`。
-- **订阅**：`msgbox_watch`，`for` 可以是 `me`（缺省）、`Grok`、`用户`、会话 id 或用户起的名字；`action` 为 `watch` / `unwatch` / `list`。
+- **订阅**：`msgbox_watch`，`for` 可以是 `me`（缺省）、`用户`、`webhook`、会话 id 或用户起的名字；`action` 为 `watch` / `unwatch` / `list`。
 - **转告给用户**：收到 `【给用户的…】` 开头、`--kind user-notice` 的消息，下一次回复用户时原话转告，然后 `msgbox_ack`（`id` 填消息里 `msgbox ack` 后的数字）。
 - 回执 `Held by the hub's loop guard`：消息被扣下了，不要重发，按纪律 5 收口。
 - 回执 `Queued`：对方暂时不在线或在忙，会自动送达，不要换办法重发。`Not delivered`：把原因告诉用户。

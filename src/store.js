@@ -136,15 +136,30 @@ function migrateSubscriptions(db) {
   // 0.4.0：动作级能力与事件能力（握手 actions / events；旧桥没有为 null，按宿主给默认）。
   if (!b.includes('actions')) db.exec('ALTER TABLE bridges ADD COLUMN actions TEXT');
   if (!b.includes('events')) db.exec('ALTER TABLE bridges ADD COLUMN events TEXT');
-  // 0.4.0 去角色：发送方地址（会话 / grok / user），防死循环的对话链与跳数。
+  // 0.4.0 去角色：发送方地址（会话 / webhook / user），防死循环的对话链与跳数。
   if (!t.includes('fromAddr')) db.exec('ALTER TABLE tasks ADD COLUMN fromAddr TEXT');
   if (!t.includes('chainId')) db.exec('ALTER TABLE tasks ADD COLUMN chainId TEXT');
   if (!t.includes('hop')) db.exec('ALTER TABLE tasks ADD COLUMN hop INTEGER');
   if (!t.includes('heldReason')) db.exec('ALTER TABLE tasks ADD COLUMN heldReason TEXT');
-  // 0.4.0：调度员就是 grok 这个地址；旧订阅者 'dispatcher' 改名（主键冲突时保留已有的 grok 那条）。
-  db.exec(`DELETE FROM watched_sessions WHERE subscriber = 'dispatcher'
+  // 0.4.0：旧订阅者 'dispatcher'（0.3.x）和 'grok'（0.4.0 早期）都改成 webhook 这个地址
+  // （主键冲突时保留已有的 webhook 那条）。
+  db.exec(`DELETE FROM watched_sessions WHERE subscriber IN ('dispatcher', 'grok')
+             AND EXISTS (SELECT 1 FROM watched_sessions w2 WHERE w2.sessionRef = watched_sessions.sessionRef AND w2.subscriber = 'webhook');
+           DELETE FROM watched_sessions WHERE subscriber = 'dispatcher'
              AND EXISTS (SELECT 1 FROM watched_sessions w2 WHERE w2.sessionRef = watched_sessions.sessionRef AND w2.subscriber = 'grok');
-           UPDATE watched_sessions SET subscriber = 'grok' WHERE subscriber = 'dispatcher';`);
+           UPDATE watched_sessions SET subscriber = 'webhook' WHERE subscriber IN ('dispatcher', 'grok');`);
+}
+
+/** 0.4.0 早期把 webhook 接入方叫 grok：已有记录里的这个地址改成 webhook。幂等。 */
+function migrateGrokAddress(db) {
+  db.exec(`UPDATE tasks SET fromAddr = 'webhook' WHERE fromAddr = 'grok';
+           UPDATE user_notices SET fromAddr = 'webhook' WHERE fromAddr = 'grok';
+           UPDATE user_notices SET notifiedTo = 'webhook' WHERE notifiedTo = 'grok';
+           UPDATE identities SET target = 'webhook' WHERE target = 'grok';`);
+  for (const key of ['to', 'routedTo', 'address', 'from']) {
+    db.exec(`UPDATE events SET data = json_set(data, '$.${key}', 'webhook')
+             WHERE json_valid(data) AND json_extract(data, '$.${key}') = 'grok';`);
+  }
 }
 
 const SCHEMA_040 = `
@@ -214,7 +229,7 @@ function subscriptionOf(row) {
   if (row.onDone) on.push('done');
   if (row.onAttention) on.push('attention');
   return {
-    sessionRef: row.sessionRef, subscriber: row.subscriber ?? 'grok', on, once: Boolean(row.once), createdAt: row.createdAt,
+    sessionRef: row.sessionRef, subscriber: row.subscriber ?? 'webhook', on, once: Boolean(row.once), createdAt: row.createdAt,
   };
 }
 
@@ -290,6 +305,7 @@ export class Store {
     migrateWebhookQueue(this.db);
     migrateSubscriptions(this.db);
     this.db.exec(SCHEMA_040);
+    migrateGrokAddress(this.db);
     this.closed = false;
   }
 
@@ -393,7 +409,7 @@ export class Store {
       .get();
     // send 提交时已知会话：立即挂一次性订阅（在宿主可能报 idle 之前）。
     if (notify && sessionRef) {
-      this.watchSession({ sessionRef, subscriber: fromSession ?? 'grok', on: notify.split(','), once: true, now });
+      this.watchSession({ sessionRef, subscriber: fromSession ?? 'webhook', on: notify.split(','), once: true, now });
     }
     return toTask(row);
   }
@@ -548,7 +564,7 @@ export class Store {
       // create 成功后才知道会话：此时挂上派活时要求的一次性订阅。
       if (ok && row.action === ACTIONS.CREATE && sessionRef && row.notifyOn) {
         this.watchSession({
-          sessionRef, subscriber: row.fromSession ?? 'grok', on: row.notifyOn.split(','), once: true, now,
+          sessionRef, subscriber: row.fromSession ?? 'webhook', on: row.notifyOn.split(','), once: true, now,
         });
       }
       const current = this.db.prepare('SELECT * FROM tasks WHERE taskId = ?').get(taskId);
@@ -752,8 +768,8 @@ export class Store {
 
   /**
    * 回报该送给谁：送进这个会话的最近一条已送达转发（hub 代送的回报/提问不算）。
-   * 那条转发带发送方会话（别的会话直接发来的）就送回那个会话，否则（Grok 发的、
-   * 太久以前的、没有）返回 null，由调用方按发送方定（Grok 或用户）。
+   * 那条转发带发送方会话（别的会话直接发来的）就送回那个会话，否则（webhook 接入方 发的、
+   * 太久以前的、没有）返回 null，由调用方按发送方定（webhook 接入方 或用户）。
    */
   lastForwardInto(sessionRef, { now = Date.now(), maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
     if (!sessionRef) return null;
@@ -936,7 +952,7 @@ export class Store {
    * on ⊆ {done, attention}，缺省 ['done']；
    * once=true 时：订阅含 done 则在第一次「做完」后结束，否则在第一次叫醒后结束。
    */
-  watchSession({ sessionRef, subscriber = 'grok', on = ['done'], once = false, now = Date.now() }) {
+  watchSession({ sessionRef, subscriber = 'webhook', on = ['done'], once = false, now = Date.now() }) {
     const set = new Set(on);
     const onDone = set.has('done') ? 1 : 0;
     const onAttention = set.has('attention') ? 1 : 0;
@@ -954,7 +970,7 @@ export class Store {
   }
 
   /** 某订阅者对这个会话的订阅（缺省调度员的）；没有返回 null。 */
-  getSubscription(sessionRef, subscriber = 'grok') {
+  getSubscription(sessionRef, subscriber = 'webhook') {
     return subscriptionOf(
       this.db
         .prepare('SELECT * FROM watched_sessions WHERE sessionRef = ? AND subscriber = ?')
@@ -972,21 +988,21 @@ export class Store {
 
   /**
    * 去重：本轮（该会话上一个 idle 事件之后、本 idle 事件之前）是否已有
-   * agent.ask / agent.notify 叫醒过 Grok。maxAgeMs 防止漏报 idle 时把很久以前的
+   * agent.ask / agent.notify 叫醒过 webhook 接入方。maxAgeMs 防止漏报 idle 时把很久以前的
    * 主动汇报算进本轮。
    */
   agentWokeThisTurn({
-    sessionRef, idleEventId, subscriber = 'grok', now = Date.now(), maxAgeMs = 6 * 60 * 60 * 1000,
+    sessionRef, idleEventId, subscriber = 'webhook', now = Date.now(), maxAgeMs = 6 * 60 * 60 * 1000,
   }) {
     if (!sessionRef || !Number.isInteger(idleEventId)) return false;
-    // grok：送 grok 的 notify/ask 才算（旧记录没有 to、也没 routedTo 的按 grok）；
+    // webhook：送 webhook 的 notify/ask 才算（旧记录没有 to、也没 routedTo 的按 webhook）；
     // user：送用户收件箱的；会话订阅者：送进它那个会话的。
-    const sub = subscriber === 'dispatcher' ? 'grok' : subscriber;
+    const sub = subscriber === 'dispatcher' ? 'webhook' : subscriber;
     const row = this.db
       .prepare(
         `SELECT 1 FROM events
           WHERE sessionRef = ? AND type IN ('agent.ask', 'agent.notify')
-            AND (CASE WHEN ? = 'grok' THEN (json_extract(data, '$.to') = 'grok'
+            AND (CASE WHEN ? = 'webhook' THEN (json_extract(data, '$.to') = 'webhook'
                                           OR (json_extract(data, '$.to') IS NULL AND json_extract(data, '$.routedTo') IS NULL))
                       WHEN ? = 'user' THEN json_extract(data, '$.to') = 'user'
                       ELSE json_extract(data, '$.routedTo') = ? END)
@@ -1049,7 +1065,7 @@ export class Store {
   }
 
   /** 取消某订阅者的订阅（缺省调度员的）；all=true 取消这个会话的全部订阅。 */
-  unwatchSession({ sessionRef, subscriber = 'grok', all = false }) {
+  unwatchSession({ sessionRef, subscriber = 'webhook', all = false }) {
     const info = all
       ? this.db.prepare('DELETE FROM watched_sessions WHERE sessionRef = ?').run(sessionRef)
       : this.db.prepare('DELETE FROM watched_sessions WHERE sessionRef = ? AND subscriber = ?').run(sessionRef, subscriber);
@@ -1246,7 +1262,7 @@ export class Store {
       .get(since);
     if (!row) return null;
     const data = parseJson(row.data, null);
-    const address = row.sessionRef ?? (data && data.address === 'grok' ? 'grok' : null);
+    const address = row.sessionRef ?? (data && data.address === 'webhook' ? 'webhook' : null);
     return address ? { address, at: row.at } : null;
   }
 

@@ -48,7 +48,7 @@ const USAGE =
   'identity <名字> [--target <地址|宿主|身份>] [--alias <a,b>] [--desc <说明>] | identity <名字> --remove | identities | ' +
   'interrupt <session> | open <session> | answer <session> --interaction <id> (--option <id> | --text <t> | --decline) | ' +
   'archive <session> [--undo] | pin <session> [--undo] | wait <session> --settled [--timeout <ms>] | ' +
-  '任何命令加 --user-active：Grok 因用户的聊天而执行时带上';
+  '任何命令加 --user-active：webhook 接入方 因用户的聊天而执行时带上';
 
 const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
@@ -74,15 +74,19 @@ const COMMANDS = Object.freeze([
 function defaultAgentSession() {
   const z = process.env.ZCODE_SESSION_ID;
   if (typeof z === 'string' && /^sess_[A-Za-z0-9-]{1,100}$/.test(z)) return `zcode:${z}`;
+  // DeepSeek Harness（dsh 插件）给 agent 的命令设 DSH_SESSION_ID。
+  const d = process.env.DSH_SESSION_ID;
+  if (typeof d === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(d)) return `dsh:${d}`;
   return undefined;
 }
 
 /**
  * 调用方在哪个宿主里：ZCode 给命令设 ZCODE_SESSION_ID，Claude Code 设 CLAUDECODE=1；
- * 都没有视为 Grok 这边（hub 本机的执行器）。只用于推断发送方，不上报环境内容。
+ * 都没有视为 webhook 接入方 这边（hub 本机的执行器）。只用于推断发送方，不上报环境内容。
  */
 function callerHost() {
-  if (defaultAgentSession()) return 'zcode';
+  const s = defaultAgentSession();
+  if (s) return s.slice(0, s.indexOf(':'));
   if (process.env.CLAUDECODE === '1') return 'claude';
   return null;
 }
@@ -102,7 +106,7 @@ function callerSession() {
 }
 
 /**
- * send/create 的 --from：只能是 grok / 用户这类名字（旧角色名照认：调度员即 grok）。会话地址不由
+ * send/create 的 --from：只能是 webhook / 用户或用户起的名字。会话地址不由
  * --from 给，CLI 按运行环境自动带上发送方会话，不能冒充别的会话。认不出返回 null。
  */
 function senderName(flags) {
@@ -370,15 +374,15 @@ async function cmdEvents(conn, flags) {
 }
 
 /**
- * 订阅者：--for 调度员（或别名）、--for <会话引用>、--for 我/me（调用方自己的会话）；
- * 不写时谁订就是谁：在某个会话里运行就是那个会话，否则是 Grok。不认识返回 null。
+ * 订阅者：--for <地址或名字>、--for <会话引用>、--for 我/me（调用方自己的会话）；
+ * 不写时谁订就是谁：在某个会话里运行就是那个会话，否则是 webhook 接入方。不认识返回 null。
  */
 function subscriberFlag(flags) {
   const v = flags.for;
-  if (v === undefined) return callerSession() ?? 'grok';
+  if (v === undefined) return callerSession() ?? 'webhook';
   if (typeof v !== 'string' || v.length === 0) return null;
   if (v === '我' || v.toLowerCase() === 'me') return callerSession() ?? null;
-  return v; // 地址、用户、grok 或用户自定义的身份名，由 hub 解析
+  return v; // 地址、用户、webhook 或用户自定义的身份名，由 hub 解析
 }
 
 async function cmdWatch(conn, flags, positional, watching) {
@@ -425,7 +429,7 @@ async function cmdWatches(conn, flags) {
 /**
  * ask / notify（票06 notify 复用 ask 的校验）：内容必填非空，session 可选（缺省取调用方会话）。
  * 送给谁由 hub 定（0.4.0“从哪来回哪去”）：回给最近给这个会话发消息的那一方，没有来处就给用户；
- * --to 指定收件方（地址、身份名、用户；旧写法“调度员”指 Grok）。
+ * --to 指定收件方（地址、身份名、用户）。
  */
 async function cmdAskOrNotify(conn, flags, positional, route) {
   if (positional.length !== 1 || typeof positional[0] !== 'string' || positional[0].length === 0) {
@@ -438,7 +442,7 @@ async function cmdAskOrNotify(conn, flags, positional, route) {
   const session = flags.session ?? callerSession();
   if (session !== undefined) body.session = session;
   if (flags.to !== undefined) {
-    // 会话地址、grok、用户，或用户自定义的身份名（如“调度员”），由 hub 解析；认不出 hub 报 invalid-input。
+    // 会话地址、webhook、用户，或用户自定义的身份名（如“前端”），由 hub 解析；认不出 hub 报 invalid-input。
     if (typeof flags.to !== 'string' || flags.to.length === 0) return emitError(ERRORS.INVALID_INPUT);
     body.to = flags.to;
   }
@@ -447,7 +451,7 @@ async function cmdAskOrNotify(conn, flags, positional, route) {
   return r.exitCode;
 }
 
-/** 查各方之间直接沟通的记录（会话 ↔ 会话、Grok、用户）。 */
+/** 查各方之间直接沟通的记录（会话 ↔ 会话、webhook 接入方、用户）。 */
 async function cmdTalks(conn, flags, positional) {
   if (positional.length > 0) return emitError(ERRORS.INVALID_INPUT);
   const params = new URLSearchParams();
@@ -541,7 +545,7 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
     input.query = flags.query;
   }
 
-  // 派活时附带一次性订阅（做完/等处理时叫醒 Grok）；只有 create/send 接受。
+  // 派活时附带一次性订阅（做完/等处理时叫醒 webhook 接入方）；只有 create/send 接受。
   let notifyOn;
   if (flags['notify-on'] !== undefined) {
     if (action !== 'create' && action !== 'send') return emitError(ERRORS.INVALID_INPUT);
@@ -565,7 +569,7 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
   // 从某个会话里发：带上这个会话（ZCODE_SESSION_ID / Claude 桌面端会话），对方的回报就送回这里。
   const mine = action === 'create' || action === 'send' ? callerSession() : undefined;
   if (mine) callBody.fromSession = mine;
-  // Grok 接着一条已有的对话链发（webhook 叫醒时给了 chain）；不带算新链。
+  // webhook 接入方 接着一条已有的对话链发（webhook 叫醒时给了 chain）；不带算新链。
   if (flags.chain !== undefined) {
     if (!/^[A-Za-z0-9._:-]{1,80}$/.test(flags.chain)) return emitError(ERRORS.INVALID_INPUT);
     callBody.chain = flags.chain;
@@ -978,9 +982,9 @@ export async function run(args = []) {
   const conn = loadHubConnection();
   if (!conn) return emitError(CLIENT_ERRORS.HUB_UNREACHABLE);
 
-  // Grok 因用户的聊天而执行命令：记下“用户此刻在 Grok”（给用户的消息就找 Grok 转告）；失败不影响命令本身。
+  // webhook 接入方 因用户的聊天而执行命令：记下“用户此刻在 webhook 接入方”（给用户的消息就找 webhook 接入方 转告）；失败不影响命令本身。
   if (flags['user-active']) {
-    await callHub(conn, { method: 'POST', route: '/api/user-input', body: { address: 'grok' }, timeoutMs: 5_000 });
+    await callHub(conn, { method: 'POST', route: '/api/user-input', body: { address: 'webhook' }, timeoutMs: 5_000 });
   }
 
   switch (command) {

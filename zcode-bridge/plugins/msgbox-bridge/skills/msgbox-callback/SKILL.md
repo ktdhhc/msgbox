@@ -1,6 +1,6 @@
 ---
 name: msgbox-callback
-description: 让 ZCode 里的 agent 经本机 msgbox hub 和别的会话、Grok、用户沟通：回报或提问（notify / ask，缺省回给发消息的一方）、给别的会话发消息（send）、订阅某个会话做完或等审批（watch）、转告给用户的消息并确认（ack）、处理被扣下的消息。消息末尾有 <msgbox_reminder>、任务要求回报、用户提到调度员 / Grok / 某个会话或 msgbox 时用。
+description: 让 ZCode 里的 agent 经本机 msgbox hub 和别的会话、webhook 接入方、用户沟通：回报或提问（notify / ask，缺省回给发消息的一方）、给别的会话发消息（send）、订阅某个会话做完或等审批（watch）、转告给用户的消息并确认（ack）、处理被扣下的消息。消息末尾有 <msgbox_reminder>、任务要求回报、用户提到某个会话、某个名字或 msgbox 时用。
 ---
 
 # msgbox（ZCode）
@@ -9,14 +9,14 @@ description: 让 ZCode 里的 agent 经本机 msgbox hub 和别的会话、Grok�
 <!-- msgbox-discipline:begin -->
 ## 各方是谁
 
-msgbox 把本机的几个 AI 宿主连在一起。每一方只是一个**地址**，没有固定角色：
+msgbox 把本机的 AI 宿主连在一起。每一方只是一个**地址**，不默认区分模型或角色：
 
-- `zcode:sess_…`：ZCode 的会话；`claude:local_…`：Claude Code 的会话；
-- `grok`：Grok（没有会话，经 webhook 叫醒）；
+- 会话：`<宿主>:<会话 id>`，例如 `zcode:sess_…`、`claude:local_…`。接了哪些宿主、各自能做什么，看 `msgbox hosts`；
+- `webhook`：webhook 接入方。不能装插件或插件不兼容的宿主走这条兜底的通用接入；它没有会话，只能经 webhook 叫醒；
 - `用户`（`user`）：用户本人的收件箱。给用户的消息先存在这里，再由用户最近亲手输入过的会话原话转告。
 
-用户可以给任何一方起名字、加别名（例如把“调度员”“产品经理”“施工方”指到某个会话），`msgbox identities` 能看到。
-旧称呼照样能用：“调度员 / 调度bot / Grok bot”默认就是 Grok。拿不准自己是谁、对方是谁、谁能做什么，先看 `msgbox whoami` 和 `msgbox hosts`。
+用户可以给任何一方起名字、加别名（例如把“前端”指到某个会话），`msgbox identities` 能看到。
+拿不准自己是谁、对方是谁、谁能做什么，先看 `msgbox whoami` 和 `msgbox hosts`。
 
 ## 消息末尾的 `<msgbox_reminder>`
 
@@ -64,7 +64,7 @@ msgbox notify "<内容>" [--to <地址或名字>]         # 回报（缺省回�
 msgbox ask "<问题>" [--to 用户]                   # 提问，答复以后作为新消息回到本会话
 msgbox list --host zcode|claude [--query <关键词>]
 msgbox send <会话> --prompt-file <UTF-8 文件> [--notify-on done]
-msgbox watch <会话> [--on done,attention] [--once] [--for 我|Grok|用户|<会话或名字>]
+msgbox watch <会话> [--on done,attention] [--once] [--for 我|用户|webhook|<会话或名字>]
 msgbox unwatch <会话> [--for …|--all]
 msgbox ack <id>                                  # 原话转告用户之后
 msgbox inbox                                     # 给用户的消息、被扣下的消息

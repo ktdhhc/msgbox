@@ -40,7 +40,7 @@ const BRIDGE_NAMES = {
 
 // 叫醒结论：[短标签, 颜色, 解释]
 const WAKE = {
-  'woke': ['叫醒了', 'green', '已把事件推给 Grok'],
+  'woke': ['叫醒了', 'green', '已把事件推给 webhook 接入方'],
   'woke-retry': ['补发后叫醒', 'green', '第一次推送失败，后来补发成功'],
   'stale-woke': ['兜底叫醒', 'amber', '暂停等后台超过 60 分钟一直没继续，兜底叫醒一次'],
   'stale-resolved': ['已停下', 'green', '暂停中的后台任务其实已经没了（hub 复查发现，或 ZCode 重启把它们结束了），补记了一条“停下”事件按做完处理'],
@@ -48,23 +48,23 @@ const WAKE = {
   'no-interest': ['没订阅', '', '这个会话没订阅这类事件，按规则不叫醒'],
   'absorbed': ['已去重', 'blue', '这一轮 agent 已主动 notify/ask 过，做完不再重复提醒'],
   'debounced': ['合并', 'blue', '60 秒内同会话同类事件已推过一次，合并'],
-  'queued': ['推送失败，排队重试', 'red', '推给 Grok 失败，正在退避重试'],
-  'gave-up': ['推送放弃', 'red', '重试用尽或超过 24 小时，没送到 Grok'],
-  'unconfigured': ['未配置 webhook', 'red', 'hub 没有 Grok 的 webhook 地址/密钥，只记录不推送'],
+  'queued': ['推送失败，排队重试', 'red', '推给 webhook 接入方 失败，正在退避重试'],
+  'gave-up': ['推送放弃', 'red', '重试用尽或超过 24 小时，没送到 webhook 接入方'],
+  'unconfigured': ['未配置 webhook', 'red', 'hub 没有 webhook 接入方 的 webhook 地址/密钥，只记录不推送'],
   'no-session': ['无会话', '', '事件没带会话，无法匹配订阅'],
   'type-not-wake': ['不叫醒类', '', '桥上下线这类事件从不叫醒'],
   'internal': ['内部错误', 'red', 'hub 决策时出错，看 hub 日志'],
-  'peer': ['送进对方会话', 'violet', '回报/提问送回了发消息的会话，或把做完/等处理提醒送进了订阅它的会话，没有叫醒 Grok（msgbox talks 可查）'],
+  'peer': ['送进对方会话', 'violet', '回报/提问送回了发消息的会话，或把做完/等处理提醒送进了订阅它的会话，没有叫醒 webhook 接入方（msgbox talks 可查）'],
   'user': ['给你', 'violet', '没有来处（你直接在会话里交代的），放进“给你的”，由你最近输入的会话转告'],
   'held': ['被扣下', 'red', '防死循环：这条回报没有送出，等你在“给你的”里放行或丢弃'],
   'stale-peer': ['兜底提醒订阅会话', 'amber', '暂停等后台超过 60 分钟一直没继续，兜底提醒了订阅它的会话'],
 };
-// 订阅者 / 发送方显示名：身份名优先，其次 Grok、用户、会话标题。
+// 订阅者 / 发送方显示名：身份名优先，其次 webhook 接入方、用户、会话标题。
 function addrName(a) {
   if (!a) return '未知';
   const id = (last?.identities || []).find((i) => i.target === a);
   if (id) return id.name;
-  if (a === 'grok' || a === 'dispatcher') return 'Grok';
+  if (a === 'webhook' || a === 'dispatcher') return 'Webhook 接入';
   if (a === 'user') return '用户';
   return shortName(a);
 }
@@ -102,8 +102,8 @@ function describe(ev) {
       if (d.kind === 'approval') return ['在等你审批', 'red'];
       return ['需要你处理（审批或提问）', 'red'];
     }
-    case 'agent.notify': return [`回报给${addrName(d.to ?? 'grok')}：${d.message ?? ''}`, 'blue'];
-    case 'agent.ask': return [`问${addrName(d.to ?? 'grok')}：${d.message ?? ''}`, 'blue'];
+    case 'agent.notify': return [`回报给${addrName(d.to ?? 'webhook')}：${d.message ?? ''}`, 'blue'];
+    case 'agent.ask': return [`问${addrName(d.to ?? 'webhook')}：${d.message ?? ''}`, 'blue'];
     case 'user.input': return [`你在这里亲手输入了${d.inputOrigin === 'mobile' ? '（手机）' : ''}`, ''];
     case 'peer.message': return [`收到 ${addrName(d.from)} 用宿主自带工具发来的消息`, 'violet'];
     case 'chain.held': return [`一条消息被扣下：${HELD_REASON[d.reason] ?? d.reason ?? ''}（第 ${d.hop ?? '?'} 跳）`, 'red'];
@@ -166,7 +166,7 @@ async function loadTitles(hosts) {
     } catch { /* 桥离线时只显示会话 id */ }
   }
 }
-const HOST_LABEL = { zcode: 'ZCode', claude: 'Claude', grok: 'Grok', user: '用户' };
+const HOST_LABEL = { zcode: 'ZCode', claude: 'Claude', webhook: 'Webhook', user: '用户' };
 const HELD_REASON = { hop: '同一条对话链跳数到上限', pair: '两个会话短时间来回太多', rate: '一个会话短时间发得太多' };
 const hostOf = (ref) => (ref ? ref.split(':')[0] : null);
 function hostTag(host) {
@@ -194,7 +194,7 @@ function shortName(ref) {
 // ---- 渲染 -------------------------------------------------------------------
 
 let selected = '';
-let party = ''; // '' 全部 | 'grok' | 宿主名（zcode / claude …）
+let party = ''; // '' 全部 | 'webhook' | 宿主名（zcode / claude …）
 let last = null;
 let tab = 'sessions';
 const PAGE = { sessions: 15, events: 25 };
@@ -218,20 +218,20 @@ function setParty(next) {
   render();
 }
 
-// 与 Grok 有关的事件：推给它的（叫醒/补发/兜底/排队/放弃）和回报给它的。
+// 与 webhook 接入方 有关的事件：推给它的（叫醒/补发/兜底/排队/放弃）和回报给它的。
 const TO_DISPATCHER = new Set(['woke', 'woke-retry', 'stale-woke', 'queued', 'gave-up']);
 const isDispatcherEvent = (e) => TO_DISPATCHER.has(e.wake)
-  || ((e.type === 'agent.notify' || e.type === 'agent.ask') && (e.data?.to ?? 'grok') === 'grok');
+  || ((e.type === 'agent.notify' || e.type === 'agent.ask') && (e.data?.to ?? 'webhook') === 'webhook');
 function eventInParty(e, p = party) {
   if (!p) return true;
-  if (p === 'grok') return isDispatcherEvent(e);
+  if (p === 'webhook') return isDispatcherEvent(e);
   return eventHost(e) === p;
 }
 function sessionInParty(ref, data, p = party) {
   if (!p) return true;
-  if (p === 'grok') {
+  if (p === 'webhook') {
     return data.events.some((e) => e.sessionRef === ref && isDispatcherEvent(e)) ||
-      (data.forwards || []).some((x) => x.sessionRef === ref && x.from === 'grok');
+      (data.forwards || []).some((x) => x.sessionRef === ref && x.from === 'webhook');
   }
   return hostOf(ref) === p;
 }
@@ -251,7 +251,7 @@ const DELIVERY = {
 };
 function forwardInParty(x, p = party) {
   if (!p) return true;
-  return x.host === p || hostOf(x.from) === p || (p === 'grok' && x.from === 'grok');
+  return x.host === p || hostOf(x.from) === p || (p === 'webhook' && x.from === 'webhook');
 }
 function deliveryInfo(x) {
   const [l, c, t] = DELIVERY[x.delivery] || [x.delivery, '', ''];
@@ -281,12 +281,12 @@ function paginate(kind, list) {
   return list.slice(p * size, (p + 1) * size);
 }
 
-/** Grok 没有桥：靠 webhook 叫醒，状态从最近的叫醒结论推出。 */
+/** webhook 接入方 没有桥：靠 webhook 叫醒，状态从最近的叫醒结论推出。 */
 function dispatcherState(data) {
   const woke = data.events.find((e) => e.wake === 'woke' || e.wake === 'woke-retry' || e.wake === 'stale-woke');
   const failing = data.events.find((e) => e.wake === 'queued' || e.wake === 'gave-up');
   const failedLater = failing && (!woke || failing.id > woke.id);
-  if (!data.webhookConfigured) return { ok: false, chip: chip('webhook 未配置', 'red', '只记录事件，不会叫醒 Grok'), woke };
+  if (!data.webhookConfigured) return { ok: false, chip: chip('webhook 未配置', 'red', '只记录事件，不会叫醒 webhook 接入方'), woke };
   if (failedLater) return { ok: false, chip: chip('最近推送失败', 'red', WAKE[failing.wake][2]), woke };
   return { ok: true, chip: chip('可叫醒', 'green', 'webhook 已配置，最近没有推送失败'), woke };
 }
@@ -350,7 +350,7 @@ function renderParties(data) {
   const u = data.user || {};
   box.append(el('div', { class: 'party', style: 'cursor:default' },
     el('div', { class: 'name' }, el('span', { class: 'host user' }, '用户'), '你'),
-    el('div', { class: 'sub' }, u.lastInput ? '最近在 ' + addrName(u.lastInput) + ' 输入（' + ago(u.lastInputAt, data.now) + '）' : '24 小时内没在会话里输入过：给你的消息由 Grok 转告')));
+    el('div', { class: 'sub' }, u.lastInput ? '最近在 ' + addrName(u.lastInput) + ' 输入（' + ago(u.lastInputAt, data.now) + '）' : '24 小时内没在会话里输入过：给你的消息由 webhook 接入方 转告')));
 }
 
 function partyLabel(data) {
@@ -374,7 +374,7 @@ function subText(list) {
   if (!list || !list.length) return chip('无订阅', '', '这个会话停下/等审批都不会提醒谁（agent 主动 notify/ask 仍会送出）');
   return el('div', {}, ...list.map((w) => {
     const kinds = w.on.map((k) => (k === 'done' ? '做完' : k === 'attention' ? '等审批/提问' : k)).join(' + ');
-    return el('div', {}, el('span', { class: 'why' }, `${subscriberName(w.subscriber ?? 'grok')}：`),
+    return el('div', {}, el('span', { class: 'why' }, `${subscriberName(w.subscriber ?? 'webhook')}：`),
       chip(kinds, 'blue'), ' ', el('span', { class: 'why' }, w.once ? '一次性' : '持续'));
   }));
 }
@@ -493,7 +493,7 @@ function renderLegend() {
 const NOTICE_KIND = { report: '回报', ask: '提问', held: '被扣下', done: '做完提醒', attention: '等处理提醒' };
 const NOTICE_STATUS = {
   pending: ['待通知', 'amber', '还没送到你手上'],
-  notified: ['已转告', 'blue', '已转进你最近输入的会话（或叫了 Grok），等你看到'],
+  notified: ['已转告', 'blue', '已转进你最近输入的会话（或叫了 webhook 接入方），等你看到'],
   done: ['已完成', 'green', '你已经看到了'],
 };
 async function act(path, body) {
@@ -547,7 +547,7 @@ function renderIdentities(data) {
   $('countIdentities').textContent = ids.length ? String(ids.length) : '';
   const body = $('identityRows');
   body.replaceChildren();
-  if (!ids.length) body.append(el('tr', {}, el('td', { colspan: 5, class: 'empty' }, '还没有自定义身份。旧称呼照样能用：调度员 / 调度bot 指 Grok。')));
+  if (!ids.length) body.append(el('tr', {}, el('td', { colspan: 5, class: 'empty' }, '还没有自定义身份。')));
   for (const i of ids) {
     body.append(el('tr', {},
       el('td', { class: 'title' }, i.name),
@@ -584,7 +584,7 @@ async function refresh() {
     last = await api('/api/overview?limit=300');
     $('error').hidden = true;
     $('hubState').replaceChildren(el('span', { class: 'dot on' }), `hub 运行中 · 端口 ${last.port}`);
-    $('webhookState').replaceChildren(last.webhookConfigured ? 'Grok webhook 已配置' : chip('Grok webhook 未配置', 'red'));
+    $('webhookState').replaceChildren(last.webhookConfigured ? 'webhook 已配置' : chip('webhook 未配置', 'red'));
     $('refreshed').textContent = `刷新于 ${clock(last.now)}`;
     render();
     loadTitles(last.hosts).then(render, () => {});

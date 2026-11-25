@@ -1,6 +1,6 @@
 // webhook.test.js — 叫醒门槛、防抖、Bearer/正文、持久化重试、配置读取
 // （票02 02.4/02.5/02.6）。只用本地假 webhook（随机端口）与假值/读取桩，
-// 绝不读取真实 GROK_WEBHOOK_URL / GROK_WEBHOOK_KEY 或真实注册表值。
+// 绝不读取真实 MSGBOX_WEBHOOK_URL / MSGBOX_WEBHOOK_KEY 或真实注册表值。
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Store } from '../src/store.js';
@@ -638,13 +638,13 @@ test('02.6 hub 级 webhook 未配置时 pump 仍安全（不发送不报错）',
 
 test('02.A resolveWebhookConfig：Windows 注册表胜出、缺失回退环境；非 Windows 只读环境', () => {
   const regBoth = (name) => {
-    if (name === 'GROK_WEBHOOK_URL') return 'https://reg.example/hook';
-    if (name === 'GROK_WEBHOOK_KEY') return 'reg-key-value';
+    if (name === 'MSGBOX_WEBHOOK_URL') return 'https://reg.example/hook';
+    if (name === 'MSGBOX_WEBHOOK_KEY') return 'reg-key-value';
     return null;
   };
   const both = {
-    GROK_WEBHOOK_URL: 'https://env.example/hook',
-    GROK_WEBHOOK_KEY: 'env-key',
+    MSGBOX_WEBHOOK_URL: 'https://env.example/hook',
+    MSGBOX_WEBHOOK_KEY: 'env-key',
   };
 
   // Windows：两处都有值 → 注册表胜出。
@@ -654,7 +654,7 @@ test('02.A resolveWebhookConfig：Windows 注册表胜出、缺失回退环境�
   // Windows：注册表只有 URL → key 回退进程环境。
   cfg = resolveWebhookConfig({
     platform: 'win32', env: both,
-    readRegistry: (name) => (name === 'GROK_WEBHOOK_URL' ? 'https://reg.example/hook' : null),
+    readRegistry: (name) => (name === 'MSGBOX_WEBHOOK_URL' ? 'https://reg.example/hook' : null),
   });
   assert.deepEqual(cfg, { url: 'https://reg.example/hook', key: 'env-key' });
 
@@ -678,7 +678,7 @@ test('02.A resolveWebhookConfig：Windows 注册表胜出、缺失回退环境�
   assert.equal(resolveWebhookConfig({ platform: 'win32', env: {}, readRegistry: () => null }), null);
   assert.equal(
     resolveWebhookConfig({
-      platform: 'win32', env: { GROK_WEBHOOK_URL: '', GROK_WEBHOOK_KEY: '' },
+      platform: 'win32', env: { MSGBOX_WEBHOOK_URL: '', MSGBOX_WEBHOOK_KEY: '' },
       readRegistry: () => null,
     }),
     null,
@@ -689,24 +689,24 @@ test('02.6 注册表解析器：成功/缺失/异常均受控，输出不外泄'
   const output = [
     '',
     'HKEY_CURRENT_USER\\Environment',
-    '    GROK_WEBHOOK_URL    REG_SZ    https://stub.example/hook',
+    '    MSGBOX_WEBHOOK_URL    REG_SZ    https://stub.example/hook',
     '    OTHER_VAR    REG_SZ    whatever',
     '',
   ].join('\r\n');
   const fakeExec = (exe, args) => {
-    if (!Array.isArray(args) || args[3] !== 'GROK_WEBHOOK_URL') {
+    if (!Array.isArray(args) || args[3] !== 'MSGBOX_WEBHOOK_URL') {
       throw new Error('reg-not-found');
     }
     return output;
   };
   const read = createRegistryReader({ execFile: fakeExec });
-  assert.equal(read('GROK_WEBHOOK_URL'), 'https://stub.example/hook');
-  assert.equal(read('GROK_WEBHOOK_MISSING'), null); // reg 失败 → null 不抛错
+  assert.equal(read('MSGBOX_WEBHOOK_URL'), 'https://stub.example/hook');
+  assert.equal(read('MSGBOX_WEBHOOK_MISSING'), null); // reg 失败 → null 不抛错
 
   // 值缺失（REG_SZ 后为空）→ null。
-  const emptyExec = () => 'HKEY_CURRENT_USER\\Environment\r\n    GROK_WEBHOOK_KEY    REG_SZ    \r\n';
+  const emptyExec = () => 'HKEY_CURRENT_USER\\Environment\r\n    MSGBOX_WEBHOOK_KEY    REG_SZ    \r\n';
   const read2 = createRegistryReader({ execFile: emptyExec });
-  assert.equal(read2('GROK_WEBHOOK_KEY'), null);
+  assert.equal(read2('MSGBOX_WEBHOOK_KEY'), null);
 
   // 非法变量名直接拒绝，不执行 reg。
   let called = false;
@@ -732,8 +732,8 @@ test('02.6 直接注入 url/key 时不读环境与注册表', async () => {
 /** 可变配置源 + 注册表桩：改 source 即模拟用户换地址/密钥，绝不读真实注册表。 */
 function mutableReader(source) {
   return (name) => {
-    if (name === 'GROK_WEBHOOK_URL') return source.url;
-    if (name === 'GROK_WEBHOOK_KEY') return source.key;
+    if (name === 'MSGBOX_WEBHOOK_URL') return source.url;
+    if (name === 'MSGBOX_WEBHOOK_KEY') return source.key;
     return null;
   };
 }
@@ -1122,7 +1122,7 @@ test('票06 hub /api/notify → 入库 agent.notify → 假 webhook POST 截断�
   });
   try {
     const message = '汇报：' + '进'.repeat(300) + '\u0000尾';
-    const res = await ctx.post('/api/notify', { message, session: 'zcode:s1', to: '调度员' });
+    const res = await ctx.post('/api/notify', { message, session: 'zcode:s1', to: 'webhook' });
     assert.equal(res.status, 200);
     assert.equal(res.body.ok, true);
     const evs = ctx.hub.listEvents();

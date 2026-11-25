@@ -34,6 +34,9 @@ import type { Register } from 'claude-code'
 //     user typed in last. UserPromptSubmit reports `user.input` (no content) so the hub knows where
 //     the user is; prompts that msgbox itself put in the session are skipped. msgbox_ack confirms
 //     a relayed message was passed on to the user.
+//   - 0.4.1: no model or role is singled out by default. The party woken by webhook is just the
+//     address `webhook` (the fallback way in for hosts that can't load a plugin); tool texts name
+//     no model.
 // The duty session (chosen with /msgbox-duty) also pulls hub tasks for host `claude` and runs them
 // with the desktop's own session tools: list / projects / read / send. Only one copy pulls, so a
 // host-level task never runs in a random session.
@@ -43,7 +46,7 @@ import type { Register } from 'claude-code'
 //
 // Never logs prompts, transcripts or the hub token.
 
-const VERSION = '0.4.0'
+const VERSION = '0.4.1'
 const HOST = 'claude'
 // What the duty session can do for the hub, and what every session reports (0.4.0 hello).
 const DUTY_ACTIONS = ['list', 'projects', 'read', 'send', 'models', 'rename']
@@ -371,11 +374,11 @@ async function pullOnce($: any) {
 
 // ---- agent tools ------------------------------------------------------------------------
 
-/** Where the hub sent a notify/ask: a session, Grok, or the user's inbox. */
+/** Where the hub sent a notify/ask: a session, the webhook party, or the user's inbox. */
 function deliveredTo(r: any): string {
   if (r?.held) return `${r.to}, but the hub held it (loop guard); the user decides whether to let it through`
   if (r?.to === 'user') return `the user (inbox notice ${r.noticeId ?? '?'}; the hub relays it through the session the user typed in last)`
-  if (r?.to === 'grok') return 'Grok'
+  if (r?.to === 'webhook') return 'the webhook party (woken by webhook)'
   return `${r?.to ?? '?'} directly`
 }
 
@@ -452,7 +455,7 @@ async function listSessions($: any, host: string, query: string): Promise<string
   }
 }
 
-/** to: any address, "用户", "Grok", or a name the user defined; the hub resolves it. */
+/** to: any address, "用户", "webhook", or a name the user defined; the hub resolves it. */
 function toOf(e: unknown): string {
   return cleanText((e as { to?: unknown }).to).slice(0, 128)
 }
@@ -474,7 +477,7 @@ async function watch($: any, x: { session?: unknown; action?: unknown; on?: unkn
   const action = cleanText(x.action) || 'watch'
   const id = await myLocalId($)
   const me = id ? `${HOST}:${id}` : null
-  const name = (s: string) => (s === 'grok' || s === 'dispatcher' ? 'Grok' : s === 'user' ? 'the user' : s === me ? 'this session' : s)
+  const name = (s: string) => (s === 'webhook' ? 'the webhook party' : s === 'user' ? 'the user' : s === me ? 'this session' : s)
   try {
     if (action === 'list') {
       const r = await hubPost($, `/api/watches?session=${encodeURIComponent(session)}`, undefined)
@@ -488,7 +491,7 @@ async function watch($: any, x: { session?: unknown; action?: unknown; on?: unkn
     let subscriber: string | null = null
     if (!all) {
       if (!forRaw || ['me', '我', 'self'].includes(forRaw.toLowerCase())) subscriber = me
-      else subscriber = forRaw.slice(0, 128) // a session id, "Grok", "用户", or a name the user defined
+      else subscriber = forRaw.slice(0, 128) // a session id, "webhook", "用户", or a name the user defined
       if (!subscriber) return 'Could not tell this session\'s own id; pass for explicitly.'
     }
     if (action === 'watch') {
@@ -531,21 +534,21 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'msgbox_notify',
       description:
-        "Send a short report through the local msgbox hub. By default it goes back to whoever sent this session its latest msgbox message (another session, or Grok); if nobody did (the user asked you here directly), it goes to the user's inbox and the hub relays it through the session the user typed in last. Use only when the message or the task asked for a report, or for a scheduled check-in; reminders marked 知会 need no reply. Keep it under 200 characters; put details in this session.",
-      inputSchema: { type: 'object', properties: { message: { type: 'string', description: 'Short report, under 200 characters.' }, to: { type: 'string', description: 'Optional: a session id, "Grok", "用户" (the user), or a name the user defined (msgbox identity).' } }, required: ['message'] },
+        "Send a short report through the local msgbox hub. By default it goes back to whoever sent this session its latest msgbox message (another session, or the webhook party); if nobody did (the user asked you here directly), it goes to the user's inbox and the hub relays it through the session the user typed in last. Use only when the message or the task asked for a report, or for a scheduled check-in; reminders marked 知会 need no reply. Keep it under 200 characters; put details in this session.",
+      inputSchema: { type: 'object', properties: { message: { type: 'string', description: 'Short report, under 200 characters.' }, to: { type: 'string', description: 'Optional: a session id, "webhook", "用户" (the user), or a name the user defined (msgbox identity).' } }, required: ['message'] },
       isDeferred: false,
     })
     await $.tool.register({
       name: 'msgbox_ask',
       description:
         'Ask a question via the local msgbox hub when you need a decision and the user is not watching this session. Like msgbox_notify it goes back to whoever sent this session its latest msgbox message, else to the user. Returns at once; the answer arrives later as a new message here.',
-      inputSchema: { type: 'object', properties: { question: { type: 'string' }, to: { type: 'string', description: 'Optional: a session id, "Grok", "用户", or a name the user defined.' } }, required: ['question'] },
+      inputSchema: { type: 'object', properties: { question: { type: 'string' }, to: { type: 'string', description: 'Optional: a session id, "webhook", "用户", or a name the user defined.' } }, required: ['question'] },
       isDeferred: false,
     })
     await $.tool.register({
       name: 'msgbox_send',
       description:
-        'Message another session directly through the local msgbox hub: a ZCode session (zcode:<id>) or another Claude Code session (claude:<id>). Use when the user asks you to send something to a session (by id, or by a name the user defined; check msgbox_list or `msgbox identities`). Their reports (msgbox notify/ask) come back to this session as new messages. The hub counts hops on a back-and-forth chain and holds a message when it runs too long; then stop and report to the user. To reach Grok or the user, use msgbox_notify with to.',
+        'Message another session directly through the local msgbox hub: a ZCode session (zcode:<id>) or another Claude Code session (claude:<id>). Use when the user asks you to send something to a session (by id, or by a name the user defined; check msgbox_list or `msgbox identities`). Their reports (msgbox notify/ask) come back to this session as new messages. The hub counts hops on a back-and-forth chain and holds a message when it runs too long; then stop and report to the user. To reach the webhook party or the user, use msgbox_notify with to.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -571,7 +574,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'msgbox_watch',
       description:
-        'Subscribe to a ZCode (zcode:…) or Claude Code (claude:…) session through the local msgbox hub, so someone is reminded when it finishes a turn (on "done") or waits for approval/an answer (on "attention"). A session can have several subscribers; each is reminded separately: Grok by webhook, the user through their inbox, a session by a new message. for: "me" (default, this session), "Grok", "用户", another session id, or a name the user defined — so you can subscribe or cancel on someone else\'s behalf when the user asks. action "unwatch" cancels (for: "all" cancels everyone\'s); "list" shows who is subscribed.',
+        'Subscribe to a ZCode (zcode:…) or Claude Code (claude:…) session through the local msgbox hub, so someone is reminded when it finishes a turn (on "done") or waits for approval/an answer (on "attention"). A session can have several subscribers; each is reminded separately: the webhook party by webhook, the user through their inbox, a session by a new message. for: "me" (default, this session), "webhook", "用户", another session id, or a name the user defined — so you can subscribe or cancel on someone else\'s behalf when the user asks. action "unwatch" cancels (for: "all" cancels everyone\'s); "list" shows who is subscribed.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -579,7 +582,7 @@ export const register: Register = on => {
           action: { type: 'string', enum: ['watch', 'unwatch', 'list'], description: 'Default watch.' },
           on: { type: 'string', description: '"done" (default), "attention" or "done,attention".' },
           once: { type: 'boolean', description: 'End the subscription after the first reminder of a finished turn.' },
-          for: { type: 'string', description: '"me" (default), "Grok", "用户", a session id, a name the user defined, or "all" (unwatch only).' },
+          for: { type: 'string', description: '"me" (default), "webhook", "用户", a session id, a name the user defined, or "all" (unwatch only).' },
         },
         required: ['session'],
       },

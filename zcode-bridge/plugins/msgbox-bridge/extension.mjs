@@ -38,6 +38,7 @@
 //  - 0.3.9：代码不变，回调技能补上“回报送到谁”（产品经理直接发来的送回产品经理）与 send。
 //  - 0.3.10：代码不变，回调技能讲清消息末尾 <msgbox_reminder> 的含义（hub 把身份说明缩成两行）。
 //  - 0.3.11：代码不变，回调技能加上订阅（watch --for，一个会话可被多方订阅）与 --kind done/attention 提醒。
+//  - 0.4.1：代码不变；回调技能不再默认点名任何模型或角色，webhook 接入方的地址叫 webhook。
 //  - 0.4.0（对照 ZCode 4.0 插件接口，msgbox 0.4.0 去角色）：
 //    · 握手不再报角色，改报能做的动作（actions，按 ctx 上实际有的方法）与会上报的事件（events）。
 //    · 新动作：interrupt（readSession 取 executionId → interruptSession；没在跑回 rejected/not-running）、
@@ -65,7 +66,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.4.0';
+const PLUGIN_VERSION = '0.4.1';
 const SESSION_NOT_FOUND = 'proto.sessionNotFound'; // 宿主冷会话拒收码（0.3.5 实测）
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
