@@ -34,6 +34,7 @@ import {
   HOST_RESTART_SUMMARY,
   hostStuckSummary,
   sanitizeNotifySummary,
+  FREE_TEXT_WAKE_TYPES,
   isWakeType,
   exponentialBackoffMs,
 } from './protocol.js';
@@ -126,6 +127,7 @@ function suggestedActionFor(type, sessionRef, eventId) {
       : 'msgbox events';
   }
   if (type === EVENTS.HOST_STUCK) return 'msgbox status';
+  if (type === EVENTS.USER_REPORT || type === EVENTS.USER_ASK || type === EVENTS.CHAIN_HELD) return 'msgbox inbox';
   return sessionRef ? `msgbox read ${sessionRef}` : 'msgbox hosts';
 }
 
@@ -289,7 +291,7 @@ export function createWebhook({
       log('webhook.absorbed', { eventType: type });
       return 'absorbed';
     }
-    if (sub.subscriber === 'dispatcher') {
+    if (sub.subscriber === 'grok' || sub.subscriber === 'dispatcher') {
       const r = await wakeDispatcher(ev);
       return r.woke ? 'woke' : r.reason;
     }
@@ -308,7 +310,7 @@ export function createWebhook({
 
   /** 叫醒调度员（webhook）：防抖、组正文、发送，失败入队重试。 */
   async function wakeDispatcher({
-    type, sessionRef = null, eventId = null, at = null, summary = null, kind = null, stale = false,
+    type, sessionRef = null, eventId = null, at = null, summary = null, kind = null, stale = false, extra = null,
   } = {}) {
     try {
       const config = resolveConfig();
@@ -317,7 +319,7 @@ export function createWebhook({
         return { woke: false, reason: 'unconfigured' };
       }
 
-      const key = `${sessionRef ?? ''}|${type}${stale ? '|stale' : ''}`;
+      const key = `${sessionRef ?? ''}|${type}${stale ? '|stale' : ''}${extra?.noticeId != null ? `|n${extra.noticeId}` : ''}`;
       const current = now();
       const last = lastAttemptAt.get(key);
       if (last !== undefined && current - last < debounceMs) {
@@ -328,7 +330,7 @@ export function createWebhook({
 
       // 票06：仅 agent.notify 允许调用方自由文本摘要（去 Cc + 码点截 200）；
       // 未提供/无效时回退受控默认短语。其他事件一律用 WAKE_SUMMARY[type]。
-      const cleanSummary = type === EVENTS.AGENT_NOTIFY ? sanitizeNotifySummary(summary) : null;
+      const cleanSummary = FREE_TEXT_WAKE_TYPES.has(type) ? sanitizeNotifySummary(summary) : null;
       const attentionSummary = type === EVENTS.SESSION_NEEDS_ATTENTION && ATTENTION_SUMMARY[kind]
         ? ATTENTION_SUMMARY[kind]
         : null;
@@ -341,6 +343,8 @@ export function createWebhook({
           || cleanSummary || attentionSummary || WAKE_SUMMARY[type],
         suggestedAction: suggestedActionFor(type, sessionRef, eventId),
         at: at ?? current,
+        // 0.4.0：给用户的消息带 noticeId（转告后 msgbox ack <id>）；消息所在的对话链带 chain（接着发时 --chain）。
+        ...(extra && typeof extra === 'object' ? extra : {}),
       };
 
       const result = await attemptSend(payload, config);
@@ -547,6 +551,8 @@ export function createWebhook({
 
   return {
     onEvent,
+    // 0.4.0：直接叫醒 Grok（给用户的消息兜底转告等），走同样的防抖、发送与失败重试。
+    wake: (ev) => wakeDispatcher(ev),
     pump,
     checkPaused,
     resolveHostRestart,

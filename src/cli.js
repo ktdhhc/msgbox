@@ -28,7 +28,7 @@ import {
   isValidTitle,
   parseWatchKinds,
 } from './protocol.js';
-import { resolveRole, roleForHost } from './roles.js';
+import { resolveName } from './hosts.js';
 
 const USAGE =
   'msgbox serve | status | hosts | projects --host <h> [--query <q>] | ' +
@@ -43,17 +43,28 @@ const USAGE =
   'watch <session> [--on <done,attention>] [--once] [--for <调度员|会话|我>] | unwatch <session> [--for <调度员|会话|我> | --all] | ' +
   'watches [--session <session>] | events [--since <id>] | ' +
   'ask "<问题>" [--session <session>] [--to 调度员] | ' +
-  'notify "<内容>" [--session <session>] [--to 调度员] | talks [--session <session>] [--limit <n>] | whoami | ui';
+  'notify "<内容>" [--session <session>] [--to <地址|用户|身份>] | talks [--session <session>] [--limit <n>] | whoami | ui | ' +
+  'inbox [--all] | ack <id> | release <taskId> | drop <taskId> | ' +
+  'identity <名字> [--target <地址|宿主|身份>] [--alias <a,b>] [--desc <说明>] | identity <名字> --remove | identities | ' +
+  'interrupt <session> | open <session> | answer <session> --interaction <id> (--option <id> | --text <t> | --decline) | ' +
+  'archive <session> [--undo] | pin <session> [--undo] | wait <session> --settled [--timeout <ms>] | ' +
+  '任何命令加 --user-active：Grok 因用户的聊天而执行时带上';
 
 const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
   'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session', 'command',
   'on', 'notify-on', 'from', 'title', 'to', 'for',
+  'chain', 'target', 'alias', 'desc', 'interaction', 'option', 'text',
+]);
+const BOOL_FLAGS = new Set([
+  'messages', 'once', 'all', 'activity', 'debug', 'no-identity', 'interactions',
+  'settled', 'remove', 'decline', 'undo', 'user-active',
 ]);
 
 const COMMANDS = Object.freeze([
   'status', 'hosts', 'projects', 'models', 'list', 'read', 'brief', 'create', 'send', 'mode', 'rename',
   'wait', 'task', 'watch', 'unwatch', 'watches', 'events', 'ask', 'notify', 'talks', 'ui', 'whoami',
+  'inbox', 'ack', 'release', 'drop', 'identity', 'identities', 'interrupt', 'open', 'answer', 'archive', 'pin',
 ]);
 
 /**
@@ -90,11 +101,13 @@ function callerSession() {
   return undefined;
 }
 
-/** send/create 的发送方角色：--from（正式名/别名/id）优先，否则按调用方宿主推断。 */
-function senderRole(flags) {
-  if (flags.from !== undefined) return resolveRole(flags.from)?.role ?? null;
-  const host = callerHost();
-  return host ? roleForHost(host)?.role ?? 'dispatcher' : 'dispatcher';
+/**
+ * send/create 的 --from：只能是 grok / 用户这类名字（旧角色名照认：调度员即 grok）。会话地址不由
+ * --from 给，CLI 按运行环境自动带上发送方会话，不能冒充别的会话。认不出返回 null。
+ */
+function senderName(flags) {
+  if (flags.from === undefined) return undefined;
+  return resolveName(flags.from) ? flags.from : null;
 }
 
 function emit(obj) {
@@ -326,7 +339,7 @@ async function cmdWhoami(conn) {
   const params = new URLSearchParams();
   const host = callerHost();
   if (host) params.set('host', host);
-  const session = defaultAgentSession();
+  const session = callerSession();
   if (session) params.set('session', session);
   const qs = params.toString();
   const r = await callHub(conn, { method: 'GET', route: `/api/whoami${qs ? `?${qs}` : ''}`, timeoutMs: 10_000 });
@@ -362,11 +375,10 @@ async function cmdEvents(conn, flags) {
  */
 function subscriberFlag(flags) {
   const v = flags.for;
-  if (v === undefined) return callerSession() ?? 'dispatcher';
-  if (typeof v !== 'string') return null;
+  if (v === undefined) return callerSession() ?? 'grok';
+  if (typeof v !== 'string' || v.length === 0) return null;
   if (v === '我' || v.toLowerCase() === 'me') return callerSession() ?? null;
-  if (resolveRole(v)?.role === 'dispatcher') return 'dispatcher';
-  return isSafeSessionRef(v) ? v : null;
+  return v; // 地址、用户、grok 或用户自定义的身份名，由 hub 解析
 }
 
 async function cmdWatch(conn, flags, positional, watching) {
@@ -426,8 +438,9 @@ async function cmdAskOrNotify(conn, flags, positional, route) {
   const session = flags.session ?? callerSession();
   if (session !== undefined) body.session = session;
   if (flags.to !== undefined) {
-    if (resolveRole(flags.to)?.role !== 'dispatcher') return emitError(ERRORS.INVALID_INPUT);
-    body.to = 'dispatcher';
+    // 会话地址、grok、用户，或用户自定义的身份名（如“调度员”），由 hub 解析；认不出 hub 报 invalid-input。
+    if (typeof flags.to !== 'string' || flags.to.length === 0) return emitError(ERRORS.INVALID_INPUT);
+    body.to = flags.to;
   }
   const r = await callHub(conn, { method: 'POST', route, body, timeoutMs: 10_000 });
   emit(r.body);
@@ -511,8 +524,8 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
     }
   }
   if (action === 'read') {
-    if (flags.messages && flags.activity) return emitError(ERRORS.INVALID_INPUT);
-    input.view = flags.messages ? 'messages' : flags.activity ? 'activity' : 'summary';
+    if ([flags.messages, flags.activity, flags.interactions].filter(Boolean).length > 1) return emitError(ERRORS.INVALID_INPUT);
+    input.view = flags.messages ? 'messages' : flags.activity ? 'activity' : flags.interactions ? 'interactions' : 'summary';
     if (flags.debug) {
       if (!flags.activity) return emitError(ERRORS.INVALID_INPUT);
       input.debug = true; // 只给结构字段（ZCode 行形状），不含正文
@@ -536,12 +549,12 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
     if (!notifyOn) return emitError(ERRORS.INVALID_INPUT);
   }
 
-  // 发送方角色与身份说明开关（hub 据此在正文末尾附说明，见 roles.js）。
+  // 发送方与说明开关（hub 据此在正文末尾附说明，见 hosts.js）。
   let from;
   if (action === 'create' || action === 'send') {
-    from = senderRole(flags);
-    if (!from) return emitError(ERRORS.INVALID_INPUT); // --from 写了表里没有的称呼
-  } else if (flags.from !== undefined || flags['no-identity']) {
+    from = senderName(flags);
+    if (from === null) return emitError(ERRORS.INVALID_INPUT); // --from 写了认不出的称呼
+  } else if (flags.from !== undefined || flags['no-identity'] || flags.chain !== undefined) {
     return emitError(ERRORS.INVALID_INPUT);
   }
 
@@ -549,9 +562,14 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
   const callBody = { host, action, input, waitMs };
   if (notifyOn) callBody.notifyOn = notifyOn;
   if (from) callBody.from = from;
-  // 产品经理/施工方从自己会话里发：带上会话，hub 把对方的回报送回这里（不经调度员）。
-  const mine = from && from !== 'dispatcher' ? callerSession() : undefined;
+  // 从某个会话里发：带上这个会话（ZCODE_SESSION_ID / Claude 桌面端会话），对方的回报就送回这里。
+  const mine = action === 'create' || action === 'send' ? callerSession() : undefined;
   if (mine) callBody.fromSession = mine;
+  // Grok 接着一条已有的对话链发（webhook 叫醒时给了 chain）；不带算新链。
+  if (flags.chain !== undefined) {
+    if (!/^[A-Za-z0-9._:-]{1,80}$/.test(flags.chain)) return emitError(ERRORS.INVALID_INPUT);
+    callBody.chain = flags.chain;
+  }
   if (flags['no-identity']) callBody.identity = false;
   const r = await callHub(conn, {
     method: 'POST',
@@ -630,6 +648,9 @@ async function cmdBrief(conn, positional) {
   let phase;
   if (summary.status === 'running') phase = 'running';
   else if (summary.status === 'needs_attention') phase = 'waiting-you';
+  // 0.4.0 修：等审批时宿主列表状态可能仍是 idle（例如后台子 agent 在等审批），hub 最近一次状态事件是
+  // needs_attention、或桥读到待处理的交互，就是在等用户，不是“暂停等后台”。
+  else if (state?.phase === 'waiting-you' || (activity && activity.pendingInteractions > 0)) phase = 'waiting-you';
   else if (background > 0) phase = 'paused';
   else if (activity || state?.phase === 'stopped' || state?.phase === 'paused') phase = 'stopped';
   else phase = state?.phase ?? 'unknown';
@@ -645,6 +666,7 @@ async function cmdBrief(conn, positional) {
     lastText,
     updatedAt: summary.updatedAt ?? null,
     lastEvent: state?.lastEvent ?? null,
+    settled: state?.settled ?? null,
     subscription: state?.subscription ?? null,
     checkedAt: new Date().toISOString(),
   };
@@ -773,7 +795,35 @@ function deriveHostFromOperations(operations) {
   return null;
 }
 
+/**
+ * wait <session> --settled：等这个会话“停稳”——一轮做完、后台任务也都回来了（idle 且后台为 0，
+ * 并且晚于最近一条送进它的消息）。后台结果回流开的新一轮也算在同一件事里，不会提前返回。
+ */
+async function cmdWaitSettled(conn, flags, positional) {
+  if (positional.length !== 1 || !isSafeSessionRef(positional[0]) || flags.command !== undefined || flags.mode !== undefined) {
+    return emitError(ERRORS.INVALID_INPUT);
+  }
+  const timeout = parseTimeoutMs(flags, 10 * 60_000);
+  if (timeout.error) return emitError(timeout.error);
+  const deadline = Date.now() + timeout.value;
+  const route = `/api/session-state?session=${encodeURIComponent(positional[0])}`;
+  while (true) {
+    const r = await callHub(conn, { method: 'GET', route, timeoutMs: 10_000 });
+    if (!r.ok) {
+      emit(r.body);
+      return r.exitCode;
+    }
+    if (r.body.settled) {
+      emit({ ok: true, session: positional[0], settled: true, phase: r.body.phase, lastEvent: r.body.lastEvent });
+      return 0;
+    }
+    if (Date.now() >= deadline) return emitError(CLIENT_ERRORS.WAIT_TIMEOUT);
+    await sleep(Math.min(Number(process.env.MSGBOX_SETTLED_POLL_MS) || 3_000, Math.max(1, deadline - Date.now())));
+  }
+}
+
 async function cmdWait(conn, flags, positional) {
+  if (flags.settled) return cmdWaitSettled(conn, flags, positional);
   const parsedArgs = parseWaitArgs(positional, flags.command);
   if (parsedArgs.error) return emitError(parsedArgs.error);
   const timeout = parseTimeoutMs(flags, callWaitMs());
@@ -828,6 +878,61 @@ async function cmdWait(conn, flags, positional) {
   return r.exitCode;
 }
 
+// ---- 0.4.0 新命令 ------------------------------------------------------------
+
+/** 无复杂参数的查询 / 提交：参数不对报 invalid-input。 */
+async function cmdSimple(conn, method, route, valid, body) {
+  if (!valid) return emitError(ERRORS.INVALID_INPUT);
+  const r = await callHub(conn, { method, route, body, timeoutMs: 10_000 });
+  emit(r.body);
+  return r.exitCode;
+}
+
+/** identity <名字> [--target …] [--alias a,b] [--desc …] | identity <名字> --remove */
+async function cmdIdentity(conn, flags, positional) {
+  if (positional.length !== 1) return emitError(ERRORS.INVALID_INPUT);
+  const body = { name: positional[0] };
+  if (flags.remove) {
+    if (flags.target !== undefined || flags.alias !== undefined || flags.desc !== undefined) return emitError(ERRORS.INVALID_INPUT);
+    body.remove = true;
+  } else {
+    if (flags.target !== undefined) body.target = flags.target === '我' ? callerSession() ?? flags.target : flags.target;
+    if (flags.alias !== undefined) body.aliases = flags.alias.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
+    if (flags.desc !== undefined) body.description = flags.desc;
+  }
+  return cmdSimple(conn, 'POST', '/api/identity', true, body);
+}
+
+/** interrupt / open / archive / pin / answer：会话级动作，host 由会话前缀派生。 */
+async function cmdSessionAction(conn, flags, positional, action) {
+  if (positional.length !== 1 || !isSafeSessionRef(positional[0])) return emitError(ERRORS.INVALID_INPUT);
+  const session = positional[0];
+  const input = { session };
+  if (action === 'archive') input.archived = !flags.undo;
+  if (action === 'pin') input.pinned = !flags.undo;
+  if (action === 'answer') {
+    // 替用户回答审批 / 提问：只在用户明确同意时用（只限插件项目里的 ZCode 会话）。
+    if (!flags.interaction) return emitError(ERRORS.INVALID_INPUT);
+    input.interactionId = flags.interaction;
+    const picks = [flags.option !== undefined, flags.text !== undefined, Boolean(flags.decline)].filter(Boolean).length;
+    if (picks !== 1) return emitError(ERRORS.INVALID_INPUT);
+    if (flags.option !== undefined) input.optionId = flags.option;
+    if (flags.text !== undefined) input.freeText = flags.text;
+    if (flags.decline) input.action = 'decline';
+  } else if (flags.undo && action !== 'archive' && action !== 'pin') {
+    return emitError(ERRORS.INVALID_INPUT);
+  }
+  const waitMs = callWaitMs();
+  const r = await callHub(conn, {
+    method: 'POST',
+    route: '/api/call',
+    body: { host: session.slice(0, session.indexOf(':')), action, input, waitMs },
+    timeoutMs: waitMs + 5_000,
+  });
+  emit(r.body);
+  return r.exitCode;
+}
+
 // ---- 入口 -------------------------------------------------------------------
 
 export async function run(args = []) {
@@ -857,7 +962,7 @@ export async function run(args = []) {
         const v = rest[++i];
         if (v === undefined || v.startsWith('--')) return emitError(ERRORS.INVALID_INPUT);
         flags[name] = v;
-      } else if (name === 'messages' || name === 'once' || name === 'all' || name === 'activity' || name === 'debug' || name === 'no-identity') {
+      } else if (BOOL_FLAGS.has(name)) {
         flags[name] = true;
       } else {
         return emitError(ERRORS.INVALID_INPUT);
@@ -872,6 +977,11 @@ export async function run(args = []) {
 
   const conn = loadHubConnection();
   if (!conn) return emitError(CLIENT_ERRORS.HUB_UNREACHABLE);
+
+  // Grok 因用户的聊天而执行命令：记下“用户此刻在 Grok”（给用户的消息就找 Grok 转告）；失败不影响命令本身。
+  if (flags['user-active']) {
+    await callHub(conn, { method: 'POST', route: '/api/user-input', body: { address: 'grok' }, timeoutMs: 5_000 });
+  }
 
   switch (command) {
     case 'status':
@@ -918,6 +1028,27 @@ export async function run(args = []) {
       return cmdUi(conn);
     case 'whoami':
       return cmdWhoami(conn);
+    case 'inbox':
+      return cmdSimple(conn, 'GET', `/api/inbox${flags.all ? '?status=all' : ''}`, positional.length === 0);
+    case 'ack': {
+      const id = Number(positional[0]);
+      const by = callerSession();
+      return cmdSimple(conn, 'POST', '/api/ack', positional.length === 1 && Number.isInteger(id) && id > 0,
+        { id, ...(by ? { by } : {}) });
+    }
+    case 'release':
+    case 'drop':
+      return cmdSimple(conn, 'POST', `/api/${command}`, positional.length === 1, { taskId: positional[0] });
+    case 'identities':
+      return cmdSimple(conn, 'GET', '/api/identities', positional.length === 0);
+    case 'identity':
+      return cmdIdentity(conn, flags, positional);
+    case 'interrupt':
+    case 'open':
+    case 'archive':
+    case 'pin':
+    case 'answer':
+      return cmdSessionAction(conn, flags, positional, command);
     default:
       return emitError(CLIENT_ERRORS.UNKNOWN_COMMAND);
   }

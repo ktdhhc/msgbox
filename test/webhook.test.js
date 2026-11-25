@@ -1122,7 +1122,7 @@ test('票06 hub /api/notify → 入库 agent.notify → 假 webhook POST 截断�
   });
   try {
     const message = '汇报：' + '进'.repeat(300) + '\u0000尾';
-    const res = await ctx.post('/api/notify', { message, session: 'zcode:s1' });
+    const res = await ctx.post('/api/notify', { message, session: 'zcode:s1', to: '调度员' });
     assert.equal(res.status, 200);
     assert.equal(res.body.ok, true);
     const evs = ctx.hub.listEvents();

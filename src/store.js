@@ -119,6 +119,8 @@ function migrateSubscriptions(db) {
   if (!e.includes('wake')) db.exec('ALTER TABLE events ADD COLUMN wake TEXT');
   // 多方订阅时每个订阅者各自的结论：[{ subscriber, result }]（JSON）。
   if (!e.includes('wakeDetail')) db.exec('ALTER TABLE events ADD COLUMN wakeDetail TEXT');
+  // 0.4.0：hub 收到事件的时刻（与任务表同一个时钟；at 是桥报的时刻），对话链按它判定“这一轮做完之后”。
+  if (!e.includes('recvAt')) db.exec('ALTER TABLE events ADD COLUMN recvAt INTEGER');
   // 转发（create/send）的发送方角色；旧任务为 null，读时从正文身份说明推断。
   if (!t.includes('fromRole')) db.exec('ALTER TABLE tasks ADD COLUMN fromRole TEXT');
   // 各方直接沟通：发送方的会话（产品经理/施工方从自己会话里发时才有），
@@ -131,6 +133,79 @@ function migrateSubscriptions(db) {
   // 宿主主进程 pid 与「看到它换了」的时刻：pid 变了说明宿主重启过，之前的后台任务都已结束。
   if (!b.includes('hostPid')) db.exec('ALTER TABLE bridges ADD COLUMN hostPid INTEGER');
   if (!b.includes('hostStartedAt')) db.exec('ALTER TABLE bridges ADD COLUMN hostStartedAt INTEGER');
+  // 0.4.0：动作级能力与事件能力（握手 actions / events；旧桥没有为 null，按宿主给默认）。
+  if (!b.includes('actions')) db.exec('ALTER TABLE bridges ADD COLUMN actions TEXT');
+  if (!b.includes('events')) db.exec('ALTER TABLE bridges ADD COLUMN events TEXT');
+  // 0.4.0 去角色：发送方地址（会话 / grok / user），防死循环的对话链与跳数。
+  if (!t.includes('fromAddr')) db.exec('ALTER TABLE tasks ADD COLUMN fromAddr TEXT');
+  if (!t.includes('chainId')) db.exec('ALTER TABLE tasks ADD COLUMN chainId TEXT');
+  if (!t.includes('hop')) db.exec('ALTER TABLE tasks ADD COLUMN hop INTEGER');
+  if (!t.includes('heldReason')) db.exec('ALTER TABLE tasks ADD COLUMN heldReason TEXT');
+  // 0.4.0：调度员就是 grok 这个地址；旧订阅者 'dispatcher' 改名（主键冲突时保留已有的 grok 那条）。
+  db.exec(`DELETE FROM watched_sessions WHERE subscriber = 'dispatcher'
+             AND EXISTS (SELECT 1 FROM watched_sessions w2 WHERE w2.sessionRef = watched_sessions.sessionRef AND w2.subscriber = 'grok');
+           UPDATE watched_sessions SET subscriber = 'grok' WHERE subscriber = 'dispatcher';`);
+}
+
+const SCHEMA_040 = `
+CREATE TABLE IF NOT EXISTS identities (
+  name        TEXT PRIMARY KEY,
+  aliases     TEXT,
+  target      TEXT,
+  description TEXT,
+  updatedAt   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_notices (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind        TEXT NOT NULL,
+  fromAddr    TEXT,
+  sessionRef  TEXT,
+  text        TEXT,
+  status      TEXT NOT NULL,
+  createdAt   INTEGER NOT NULL,
+  eventId     INTEGER,
+  taskId      TEXT,
+  chainId     TEXT,
+  notifiedTo  TEXT,
+  notifiedAt  INTEGER,
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  doneAt      INTEGER,
+  doneBy      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_user_notices_status ON user_notices(status);
+CREATE INDEX IF NOT EXISTS idx_tasks_fromSession ON tasks(fromSession);
+CREATE INDEX IF NOT EXISTS idx_events_type ON events(type, sessionRef);
+`;
+
+function toNotice(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    kind: row.kind,
+    from: row.fromAddr ?? null,
+    session: row.sessionRef ?? null,
+    text: row.text ?? '',
+    status: row.status,
+    createdAt: row.createdAt,
+    eventId: row.eventId ?? null,
+    taskId: row.taskId ?? null,
+    chainId: row.chainId ?? null,
+    notifiedTo: row.notifiedTo ?? null,
+    notifiedAt: row.notifiedAt ?? null,
+    attempts: row.attempts,
+    doneAt: row.doneAt ?? null,
+    doneBy: row.doneBy ?? null,
+  };
+}
+
+function toIdentity(row) {
+  return {
+    name: row.name,
+    aliases: parseJson(row.aliases, []),
+    target: row.target ?? null,
+    description: row.description ?? null,
+    updatedAt: row.updatedAt,
+  };
 }
 
 function subscriptionOf(row) {
@@ -139,7 +214,7 @@ function subscriptionOf(row) {
   if (row.onDone) on.push('done');
   if (row.onAttention) on.push('attention');
   return {
-    sessionRef: row.sessionRef, subscriber: row.subscriber ?? 'dispatcher', on, once: Boolean(row.once), createdAt: row.createdAt,
+    sessionRef: row.sessionRef, subscriber: row.subscriber ?? 'grok', on, once: Boolean(row.once), createdAt: row.createdAt,
   };
 }
 
@@ -176,6 +251,10 @@ function toTask(row) {
     fromRole: row.fromRole ?? null,
     fromSession: row.fromSession ?? null,
     peerKind: row.peerKind ?? null,
+    fromAddr: row.fromAddr ?? null,
+    chainId: row.chainId ?? null,
+    hop: row.hop ?? null,
+    heldReason: row.heldReason ?? null,
   };
 }
 
@@ -210,6 +289,7 @@ export class Store {
     this.db.exec(SCHEMA);
     migrateWebhookQueue(this.db);
     migrateSubscriptions(this.db);
+    this.db.exec(SCHEMA_040);
     this.closed = false;
   }
 
@@ -272,6 +352,10 @@ export class Store {
     fromRole = null,
     fromSession = null,
     peerKind = null,
+    fromAddr = null,
+    chainId = null,
+    hop = null,
+    heldReason = null,
     now = Date.now(),
   }) {
     const expiresAt = now + this.config.taskLifetimeMs;
@@ -280,15 +364,16 @@ export class Store {
       .prepare(
         `INSERT INTO tasks
            (taskId, host, action, input, status, requestId, sessionRef,
-            createdAt, expiresAt, nextDispatchAt, retries, notifyOn, fromRole, fromSession, peerKind)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+            createdAt, expiresAt, nextDispatchAt, retries, notifyOn, fromRole, fromSession, peerKind,
+            fromAddr, chainId, hop, heldReason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         randomUUID(),
         host,
         action,
         JSON.stringify(input ?? {}),
-        STATUS.QUEUED,
+        heldReason ? STATUS.HELD : STATUS.QUEUED,
         requestId,
         sessionRef,
         now,
@@ -298,13 +383,17 @@ export class Store {
         fromRole,
         fromSession,
         peerKind,
+        fromAddr,
+        chainId,
+        Number.isInteger(hop) ? hop : null,
+        heldReason,
       );
     const row = this.db
       .prepare('SELECT * FROM tasks WHERE rowid = last_insert_rowid()')
       .get();
     // send 提交时已知会话：立即挂一次性订阅（在宿主可能报 idle 之前）。
     if (notify && sessionRef) {
-      this.watchSession({ sessionRef, subscriber: fromSession ?? 'dispatcher', on: notify.split(','), once: true, now });
+      this.watchSession({ sessionRef, subscriber: fromSession ?? 'grok', on: notify.split(','), once: true, now });
     }
     return toTask(row);
   }
@@ -459,7 +548,7 @@ export class Store {
       // create 成功后才知道会话：此时挂上派活时要求的一次性订阅。
       if (ok && row.action === ACTIONS.CREATE && sessionRef && row.notifyOn) {
         this.watchSession({
-          sessionRef, subscriber: row.fromSession ?? 'dispatcher', on: row.notifyOn.split(','), once: true, now,
+          sessionRef, subscriber: row.fromSession ?? 'grok', on: row.notifyOn.split(','), once: true, now,
         });
       }
       const current = this.db.prepare('SELECT * FROM tasks WHERE taskId = ?').get(taskId);
@@ -524,17 +613,22 @@ export class Store {
   }
 
   // ---- bridges ------------------------------------------------------------
-  upsertBridge({ bridgeId, host, version = null, capabilities = null, sessions = null, role = null, now = Date.now() }) {
+  upsertBridge({
+    bridgeId, host, version = null, capabilities = null, sessions = null, role = null,
+    actions = null, events = null, now = Date.now(),
+  }) {
     this.db
       .prepare(
-        `INSERT INTO bridges (bridgeId, host, version, capabilities, sessions, role, lastSeen, online)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+        `INSERT INTO bridges (bridgeId, host, version, capabilities, sessions, role, actions, events, lastSeen, online)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
          ON CONFLICT(bridgeId) DO UPDATE SET
            host = excluded.host,
            version = excluded.version,
            capabilities = excluded.capabilities,
            sessions = excluded.sessions,
            role = excluded.role,
+           actions = excluded.actions,
+           events = excluded.events,
            lastSeen = excluded.lastSeen,
            online = 1`,
       )
@@ -545,6 +639,8 @@ export class Store {
         capabilities == null ? null : JSON.stringify(capabilities),
         sessions == null ? null : JSON.stringify(sessions),
         role,
+        actions == null ? null : JSON.stringify(actions),
+        events == null ? null : JSON.stringify(events),
         now,
       );
     return this.getBridge(bridgeId);
@@ -561,6 +657,8 @@ export class Store {
       capabilities: parseJson(row.capabilities, null),
       sessions: parseJson(row.sessions, null),
       role: row.role ?? null,
+      actions: parseJson(row.actions, null),
+      events: parseJson(row.events, null),
       hostPid: row.hostPid ?? null,
       hostStartedAt: row.hostStartedAt ?? null,
       lastSeen: row.lastSeen,
@@ -595,6 +693,8 @@ export class Store {
         capabilities: parseJson(row.capabilities, null),
         sessions: parseJson(row.sessions, null),
         role: row.role ?? null,
+        actions: parseJson(row.actions, null),
+        events: parseJson(row.events, null),
         lastSeen: row.lastSeen,
         online: Boolean(row.online),
       }));
@@ -619,10 +719,10 @@ export class Store {
   }
 
   // ---- events -------------------------------------------------------------
-  appendEvent({ type, sessionRef = null, at = Date.now(), data = null }) {
+  appendEvent({ type, sessionRef = null, at = Date.now(), data = null, recvAt = at }) {
     const info = this.db
-      .prepare('INSERT INTO events (type, sessionRef, at, data) VALUES (?, ?, ?, ?)')
-      .run(type, sessionRef, at, data == null ? null : JSON.stringify(data));
+      .prepare('INSERT INTO events (type, sessionRef, at, data, recvAt) VALUES (?, ?, ?, ?, ?)')
+      .run(type, sessionRef, at, data == null ? null : JSON.stringify(data), recvAt);
     return Number(info.lastInsertRowid);
   }
 
@@ -669,11 +769,11 @@ export class Store {
     return toTask(row);
   }
 
-  /** 各方直接沟通的记录（带发送方会话的转发，含 hub 代送的回报/提问），新→旧。 */
+  /** 经 hub 的全部转发（0.4.0 起不分角色，含 hub 代送的回报/提问/提醒/给用户的转告），新→旧。 */
   peerForwards({ limit = 200 } = {}) {
     return this.db
       .prepare(
-        `SELECT * FROM tasks WHERE action IN ('create', 'send') AND fromSession IS NOT NULL
+        `SELECT * FROM tasks WHERE action IN ('create', 'send')
           ORDER BY createdAt DESC, rowid DESC LIMIT ?`,
       )
       .all(limit)
@@ -836,7 +936,7 @@ export class Store {
    * on ⊆ {done, attention}，缺省 ['done']；
    * once=true 时：订阅含 done 则在第一次「做完」后结束，否则在第一次叫醒后结束。
    */
-  watchSession({ sessionRef, subscriber = 'dispatcher', on = ['done'], once = false, now = Date.now() }) {
+  watchSession({ sessionRef, subscriber = 'grok', on = ['done'], once = false, now = Date.now() }) {
     const set = new Set(on);
     const onDone = set.has('done') ? 1 : 0;
     const onAttention = set.has('attention') ? 1 : 0;
@@ -854,7 +954,7 @@ export class Store {
   }
 
   /** 某订阅者对这个会话的订阅（缺省调度员的）；没有返回 null。 */
-  getSubscription(sessionRef, subscriber = 'dispatcher') {
+  getSubscription(sessionRef, subscriber = 'grok') {
     return subscriptionOf(
       this.db
         .prepare('SELECT * FROM watched_sessions WHERE sessionRef = ? AND subscriber = ?')
@@ -876,24 +976,27 @@ export class Store {
    * 主动汇报算进本轮。
    */
   agentWokeThisTurn({
-    sessionRef, idleEventId, subscriber = 'dispatcher', now = Date.now(), maxAgeMs = 6 * 60 * 60 * 1000,
+    sessionRef, idleEventId, subscriber = 'grok', now = Date.now(), maxAgeMs = 6 * 60 * 60 * 1000,
   }) {
     if (!sessionRef || !Number.isInteger(idleEventId)) return false;
-    // 调度员：没送去别处的 notify/ask 才算；会话订阅者：送进它那个会话的才算。
-    const peer = subscriber !== 'dispatcher';
+    // grok：送 grok 的 notify/ask 才算（旧记录没有 to、也没 routedTo 的按 grok）；
+    // user：送用户收件箱的；会话订阅者：送进它那个会话的。
+    const sub = subscriber === 'dispatcher' ? 'grok' : subscriber;
     const row = this.db
       .prepare(
         `SELECT 1 FROM events
           WHERE sessionRef = ? AND type IN ('agent.ask', 'agent.notify')
-            AND (CASE WHEN ? = 1 THEN json_extract(data, '$.routedTo') = ?
-                      ELSE json_extract(data, '$.routedTo') IS NULL END)
+            AND (CASE WHEN ? = 'grok' THEN (json_extract(data, '$.to') = 'grok'
+                                          OR (json_extract(data, '$.to') IS NULL AND json_extract(data, '$.routedTo') IS NULL))
+                      WHEN ? = 'user' THEN json_extract(data, '$.to') = 'user'
+                      ELSE json_extract(data, '$.routedTo') = ? END)
             AND id < ? AND at >= ?
             AND id > COALESCE((SELECT MAX(id) FROM events
                                 WHERE sessionRef = ? AND type = 'session.idle' AND id < ?
                                   AND COALESCE(json_extract(data, '$.background'), 0) = 0), 0)
           LIMIT 1`,
       )
-      .get(sessionRef, peer ? 1 : 0, peer ? subscriber : null, idleEventId, now - maxAgeMs, sessionRef, idleEventId);
+      .get(sessionRef, sub, sub, sub, idleEventId, now - maxAgeMs, sessionRef, idleEventId);
     return Boolean(row);
   }
 
@@ -907,7 +1010,7 @@ export class Store {
         )
         .get(sessionRef, ...types);
       return row
-        ? { id: row.id, type: row.type, at: row.at, data: parseJson(row.data, null) }
+        ? { id: row.id, type: row.type, at: row.at, recvAt: row.recvAt ?? row.at, data: parseJson(row.data, null) }
         : null;
     };
     return {
@@ -946,7 +1049,7 @@ export class Store {
   }
 
   /** 取消某订阅者的订阅（缺省调度员的）；all=true 取消这个会话的全部订阅。 */
-  unwatchSession({ sessionRef, subscriber = 'dispatcher', all = false }) {
+  unwatchSession({ sessionRef, subscriber = 'grok', all = false }) {
     const info = all
       ? this.db.prepare('DELETE FROM watched_sessions WHERE sessionRef = ?').run(sessionRef)
       : this.db.prepare('DELETE FROM watched_sessions WHERE sessionRef = ? AND subscriber = ?').run(sessionRef, subscriber);
@@ -965,6 +1068,186 @@ export class Store {
       .prepare('SELECT * FROM watched_sessions ORDER BY createdAt ASC, rowid ASC')
       .all()
       .map(subscriptionOf);
+  }
+
+  // ---- 0.4.0 防死循环：对话链、来回次数、扣下的消息 ------------------------
+  /** 会话最近一次「停稳」（idle 且后台为 0）的时刻；没有返回 0。 */
+  lastSettledAt(sessionRef) {
+    const row = this.db
+      .prepare(
+        `SELECT MAX(COALESCE(recvAt, at)) AS at FROM events WHERE sessionRef = ? AND type = 'session.idle'
+            AND COALESCE(json_extract(data, '$.background'), 0) = 0`,
+      )
+      .get(sessionRef);
+    return Number(row?.at ?? 0) || 0;
+  }
+
+  /**
+   * 送进这个会话的最近一条已送达消息（不含给用户的转告）；since 之后送达的才算。
+   * 用来判定会话 X 现在发出的消息属于哪条链。
+   */
+  lastDeliveredInto(sessionRef, { since = 0 } = {}) {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM tasks
+          WHERE action IN ('create', 'send') AND ok = 1
+            AND (sessionRef = ? OR json_extract(result, '$.session') = ?)
+            AND COALESCE(peerKind, '') <> 'user-notice'
+            AND COALESCE(finishedAt, createdAt) > ?
+          ORDER BY COALESCE(finishedAt, createdAt) DESC, rowid DESC LIMIT 1`,
+      )
+      .get(sessionRef, sessionRef, since);
+    return toTask(row);
+  }
+
+  chainMaxHop(chainId) {
+    const row = this.db.prepare('SELECT MAX(hop) AS hop FROM tasks WHERE chainId = ?').get(chainId);
+    return Number.isInteger(row?.hop) ? row.hop : null;
+  }
+
+  /** 两个会话之间 since 之后互发的条数（订阅提醒与给用户的转告不算；宿主原生互发 peer.message 也算）。 */
+  countPairSince(a, b, since) {
+    const t = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM tasks
+          WHERE action IN ('create', 'send') AND createdAt >= ?
+            AND COALESCE(peerKind, '') NOT IN ('done', 'attention', 'user-notice')
+            AND ((fromSession = ? AND sessionRef = ?) OR (fromSession = ? AND sessionRef = ?))`,
+      )
+      .get(since, a, b, b, a);
+    const e = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM events
+          WHERE type = 'peer.message' AND COALESCE(recvAt, at) >= ?
+            AND ((sessionRef = ? AND json_extract(data, '$.from') = ?) OR (sessionRef = ? AND json_extract(data, '$.from') = ?))`,
+      )
+      .get(since, a, b, b, a);
+    return Number(t?.n ?? 0) + Number(e?.n ?? 0);
+  }
+
+  /** 一个会话 since 之后向外发的条数（订阅提醒与给用户的转告不算）。 */
+  countSentSince(sessionRef, since) {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM tasks
+          WHERE action IN ('create', 'send') AND fromSession = ? AND createdAt >= ?
+            AND COALESCE(peerKind, '') NOT IN ('done', 'attention', 'user-notice')`,
+      )
+      .get(sessionRef, since);
+    return Number(row?.n ?? 0);
+  }
+
+  /** 放行扣下的消息：held → queued，立即可派发。返回任务；不是 held 返回 null。 */
+  releaseHeld(taskId, { now = Date.now() } = {}) {
+    const info = this.db
+      .prepare('UPDATE tasks SET status = ?, nextDispatchAt = ?, expiresAt = ? WHERE taskId = ? AND status = ?')
+      .run(STATUS.QUEUED, now, now + this.config.taskLifetimeMs, taskId, STATUS.HELD);
+    return info.changes === 1 ? this.getTask(taskId) : null;
+  }
+
+  /** 丢弃扣下的消息：held → failed（dropped）。 */
+  dropHeld(taskId, { now = Date.now() } = {}) {
+    const info = this.db
+      .prepare('UPDATE tasks SET status = ?, ok = 0, errorCode = ?, finishedAt = ? WHERE taskId = ? AND status = ?')
+      .run(STATUS.FAILED, 'dropped', now, taskId, STATUS.HELD);
+    return info.changes === 1 ? this.getTask(taskId) : null;
+  }
+
+  heldTasks({ limit = 200 } = {}) {
+    return this.db
+      .prepare('SELECT * FROM tasks WHERE status = ? ORDER BY createdAt DESC LIMIT ?')
+      .all(STATUS.HELD, limit)
+      .map(toTask);
+  }
+
+  // ---- 0.4.0 用户自定义身份 -------------------------------------------------
+  listIdentities() {
+    return this.db.prepare('SELECT * FROM identities ORDER BY name').all().map(toIdentity);
+  }
+
+  setIdentity({ name, aliases = [], target = null, description = null, now = Date.now() }) {
+    this.db
+      .prepare(
+        `INSERT INTO identities (name, aliases, target, description, updatedAt) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET aliases = excluded.aliases, target = excluded.target,
+           description = excluded.description, updatedAt = excluded.updatedAt`,
+      )
+      .run(name, JSON.stringify(aliases), target, description, now);
+    return toIdentity(this.db.prepare('SELECT * FROM identities WHERE name = ?').get(name));
+  }
+
+  removeIdentity(name) {
+    return Number(this.db.prepare('DELETE FROM identities WHERE name = ?').run(name).changes);
+  }
+
+  // ---- 0.4.0 给用户的消息 ----------------------------------------------------
+  addNotice({
+    kind, from = null, session = null, text = '', eventId = null, taskId = null, chainId = null, now = Date.now(),
+  }) {
+    const info = this.db
+      .prepare(
+        `INSERT INTO user_notices (kind, fromAddr, sessionRef, text, status, createdAt, eventId, taskId, chainId)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+      )
+      .run(kind, from, session, text, now, eventId, taskId, chainId);
+    return this.getNotice(Number(info.lastInsertRowid));
+  }
+
+  getNotice(id) {
+    return toNotice(this.db.prepare('SELECT * FROM user_notices WHERE id = ?').get(id));
+  }
+
+  listNotices({ status = null, limit = 100 } = {}) {
+    const rows = status === 'open'
+      ? this.db.prepare("SELECT * FROM user_notices WHERE status <> 'done' ORDER BY id DESC LIMIT ?").all(limit)
+      : status
+        ? this.db.prepare('SELECT * FROM user_notices WHERE status = ? ORDER BY id DESC LIMIT ?').all(status, limit)
+        : this.db.prepare('SELECT * FROM user_notices ORDER BY id DESC LIMIT ?').all(limit);
+    return rows.map(toNotice);
+  }
+
+  markNoticeNotified(id, { to, now = Date.now() }) {
+    this.db
+      .prepare(
+        `UPDATE user_notices SET status = 'notified', notifiedTo = ?, notifiedAt = ?, attempts = attempts + 1
+          WHERE id = ? AND status <> 'done'`,
+      )
+      .run(to, now, id);
+    return this.getNotice(id);
+  }
+
+  markNoticeDone(id, { by, now = Date.now() }) {
+    const info = this.db
+      .prepare(`UPDATE user_notices SET status = 'done', doneAt = ?, doneBy = ? WHERE id = ? AND status <> 'done'`)
+      .run(now, by, id);
+    return info.changes === 1 ? this.getNotice(id) : null;
+  }
+
+  /** 转告进 session 之后，用户在那个会话里又亲手输入了：这些消息都算用户看到了。 */
+  noticesNotifiedTo(address) {
+    return this.db
+      .prepare("SELECT * FROM user_notices WHERE status = 'notified' AND notifiedTo = ?")
+      .all(address)
+      .map(toNotice);
+  }
+
+  noticeByTask(taskId) {
+    return toNotice(this.db.prepare('SELECT * FROM user_notices WHERE taskId = ? ORDER BY id DESC LIMIT 1').get(taskId));
+  }
+
+  /** 用户最近亲手输入过的地方：{ address, at, host }；since 之前的不算。 */
+  lastUserInput({ since = 0 } = {}) {
+    const row = this.db
+      .prepare(
+        `SELECT sessionRef, COALESCE(recvAt, at) AS at, data FROM events
+          WHERE type = 'user.input' AND COALESCE(recvAt, at) >= ?
+          ORDER BY COALESCE(recvAt, at) DESC, id DESC LIMIT 1`,
+      )
+      .get(since);
+    if (!row) return null;
+    const data = parseJson(row.data, null);
+    const address = row.sessionRef ?? (data && data.address === 'grok' ? 'grok' : null);
+    return address ? { address, at: row.at } : null;
   }
 
   // ---- 叫醒门槛与 awaitingIdle 收尾（票02 02.4，主管裁定）------------------

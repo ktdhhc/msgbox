@@ -788,12 +788,12 @@ test('02.2 watch / unwatch / events / ask 输出契约正确', async () => {
   try {
     const w = await runCli(['watch', 'zcode:s1'], { dataDir: env.dataDir });
     assert.equal(w.code, 0);
-    assert.deepEqual(parseSingleJson(w), { ok: true, session: 'zcode:s1', subscriber: 'dispatcher', watched: true, on: ['done'], once: false, subscribers: ['dispatcher'] });
+    assert.deepEqual(parseSingleJson(w), { ok: true, session: 'zcode:s1', subscriber: 'grok', watched: true, on: ['done'], once: false, subscribers: ['grok'] });
     assert.equal(env.ctx.hub.store.isSessionWatched('zcode:s1'), true);
 
     const w2 = await runCli(['watch', 'zcode:s1', '--on', 'attention,done', '--once'], { dataDir: env.dataDir });
     assert.equal(w2.code, 0);
-    assert.deepEqual(parseSingleJson(w2), { ok: true, session: 'zcode:s1', subscriber: 'dispatcher', watched: true, on: ['attention', 'done'], once: true, subscribers: ['dispatcher'] });
+    assert.deepEqual(parseSingleJson(w2), { ok: true, session: 'zcode:s1', subscriber: 'grok', watched: true, on: ['attention', 'done'], once: true, subscribers: ['grok'] });
     const ws = await runCli(['watches'], { dataDir: env.dataDir });
     assert.equal(ws.code, 0);
     assert.deepEqual(parseSingleJson(ws).watches.map((x) => [x.sessionRef, x.on.sort(), x.once]),
@@ -834,7 +834,7 @@ test('02.2 watch / unwatch / events / ask 输出契约正确', async () => {
 
     const uw = await runCli(['unwatch', 'zcode:s1'], { dataDir: env.dataDir });
     assert.equal(uw.code, 0);
-    assert.deepEqual(parseSingleJson(uw), { ok: true, session: 'zcode:s1', subscriber: 'dispatcher', watched: false, removed: 1, subscribers: [] });
+    assert.deepEqual(parseSingleJson(uw), { ok: true, session: 'zcode:s1', subscriber: 'grok', watched: false, removed: 1, subscribers: [] });
     assert.equal(env.ctx.hub.store.isSessionWatched('zcode:s1'), false);
 
     // 多方订阅：在产品经理会话里不写 --for 就是订给自己；--for 调度员 替调度员挂；--all 全取消。
@@ -842,7 +842,7 @@ test('02.2 watch / unwatch / events / ask 输出契约正确', async () => {
     assert.equal(mine.subscriber, 'claude:local_abc-1');
     const forD = parseSingleJson(await runCli(['watch', 'zcode:s1', '--for', '调度bot', '--on', 'attention'],
       { dataDir: env.dataDir, extraEnv: claudeEnv }));
-    assert.deepEqual(forD.subscribers, ['claude:local_abc-1', 'dispatcher']);
+    assert.deepEqual(forD.subscribers, ['claude:local_abc-1', 'grok']);
     const forS = parseSingleJson(await runCli(['watch', 'zcode:s1', '--for', 'claude:local_other'], { dataDir: env.dataDir }));
     assert.equal(forS.subscriber, 'claude:local_other');
     const listed = parseSingleJson(await runCli(['watches', '--session', 'zcode:s1'], { dataDir: env.dataDir }));
@@ -850,7 +850,7 @@ test('02.2 watch / unwatch / events / ask 输出契约正确', async () => {
     assert.equal((await runCli(['watch', 'zcode:s1', '--for', '路人'], { dataDir: env.dataDir })).code, 1);
     assert.equal((await runCli(['watch', 'zcode:s1', '--all'], { dataDir: env.dataDir })).code, 1);
     const one = parseSingleJson(await runCli(['unwatch', 'zcode:s1', '--for', '我'], { dataDir: env.dataDir, extraEnv: claudeEnv }));
-    assert.deepEqual(one.subscribers, ['dispatcher', 'claude:local_other']);
+    assert.deepEqual(one.subscribers, ['grok', 'claude:local_other']);
     const all = parseSingleJson(await runCli(['unwatch', 'zcode:s1', '--all'], { dataDir: env.dataDir }));
     assert.equal(all.removed, 2);
     assert.equal(env.ctx.hub.store.isSessionWatched('zcode:s1'), false);
