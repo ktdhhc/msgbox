@@ -1,51 +1,53 @@
-// msgbox-dsh-bridge 0.1.0 — DeepSeek Harness (dsh) 桌面端里的 msgbox 桥（初版，用于真机验证）。
+// msgbox-dsh-bridge 0.2.0 — DeepSeek Harness (dsh) 桌面端里的 msgbox 桥，对接 msgbox 0.4.0 hub。
 //
 // 形态同 zcode-bridge：插件和 dsh 宿主跑在同一个 Node 进程里，读
 // %USERPROFILE%\.msgbox\hub.json 主动连本机 hub（hello / 长轮询 pull / result / event），
-// 本身不监听端口。
+// 本身不监听端口。日志写 %USERPROFILE%\.msgbox\logs\dsh-bridge.log。
 //
 // 动作映射（全部走宿主的 ctx.sessionController，见 dsh packages/api/session-controller）：
 //   list     → sessionController.list()
 //   projects → workspaceRegistry.list()
 //   models   → sessionController.modelCatalog()
-//   read     → sessionController.state() + events()（view: 'state' | 'messages' | 'shapes'）
+//   read     → state() + events()（view: summary | messages | activity | interactions）
 //   create   → sessionController.create({cwd|workspaceId}) + prompt()
 //   send     → sessionController.prompt({mode: 'queue' | 'steer'})
 //   wait     → sessionController.wait()
-//   mode     → permissionPresets.setPreset()（build→workspace-write，yolo→danger-full-access，guarded→auto）
+//   mode     → permissionPresets.setPreset()：build→workspace-write，guarded→auto，yolo→danger-full-access，
+//              只声明本机 catalog 里真有的档位。注意 dsh 没有“每次变更前确认”这一档，build 在工作区内写不问。
 //   rename   → sessionController.rename()
 //   interrupt→ sessionController.cancel()
 // 送进会话的 prompt 一律用 requestId = "msgbox-<hub requestId>"：宿主按它去重，
 // 桥也靠这个前缀把 msgbox 送进去的消息和用户亲手输入分开（两者 source.kind 都是 'user'）。
 //
 // 事件：
-//   agent/status running→idle      → session.idle，data {kind:'stop', background:n}
-//   session/event approval/asked   → session.needs_attention，data {kind:'approval'}
-//   user-questions/request（旁路） → session.needs_attention，data {kind:'question'}
-//   session/event user/message      → user.input（用户亲手输入）/ peer.message（dsh 自带 session_send_message）
+//   agent/status running→idle        → session.idle，data {kind:'stop', background:n}
+//   session/event approval/asked     → session.needs_attention，data {kind:'approval', interactionId, tool, reason}
+//   session/event approval/decided   → 只记进 activity / interactions（hub 没有“已处理”事件；会话继续跑完会报 idle）
+//   user-questions/request（旁路）   → session.needs_attention，data {kind:'question'}
+//   session/event user/message        → user.input {inputOrigin:'desktop'}（用户亲手输入）/
+//                                       peer.message {from}（dsh 自带 session_send_message）
 // 子代理会话不报（它们属于父会话；父会话停下时算进 background）。
-// 0.3.x 的 hub 不认识 user.input / peer.message，会直接跳过，不影响其他事件。
+//
+// 给模型的工具（msgbox_send / notify / ask / list / watch / ack / hosts）和共用纪律见 tools.js、discipline.md。
 //
 // 日志只含动作、受控错误码与耗时；不记 prompt、会话正文、令牌、宿主异常原文。
 
-import http from 'node:http';
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import {
+  CODE_RE, ControlledError, controlled, readHubConfig, postJson, defaultConfigPath, fileLogger,
+} from './hub.js';
+import { createTools, mountTools } from './tools.js';
 
 export const name = 'msgbox-dsh-bridge';
 export const inject = ['sessionController'];
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 const BRIDGE_ID = 'dsh-bridge';
 const HOST = 'dsh';
 const REQUEST_PREFIX = 'msgbox-';
-const CAPABILITIES = Object.freeze([
-  'sessions.read', 'sessions.write', 'sessions.create',
-  'models', 'mode', 'rename', 'interrupt', 'wait',
-  'events.idle', 'events.attention', 'events.user-input', 'events.peer-message',
-  'background-count',
-]);
+// 0.3.x hub 只看 capabilities（粗粒度）；0.4.0 hub 看 actions / events（按动作）。两样都报。
+const LEGACY_CAPABILITIES = Object.freeze(['sessions.read', 'sessions.write', 'sessions.create', 'models']);
+const EVENTS_DECLARED = Object.freeze(['events.idle', 'events.attention', 'events.userInput', 'events.peer']);
 const MODE_PRESET = Object.freeze({ build: 'workspace-write', guarded: 'auto', yolo: 'danger-full-access' });
 
 const DEFAULT_TIMINGS = Object.freeze({
@@ -59,19 +61,11 @@ const DEFAULT_TIMINGS = Object.freeze({
   maxInFlight: 4,
 });
 
-const CODE_RE = /^[a-z][a-z0-9-]{0,63}$/;
 const SESSION_REF_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const RECENT_MAX = 200;
+const PENDING_MAX = 50;
 const CONVERSATION_SOURCES = new Set(['user', 'agent-message', 'webhook', 'retry']);
 
-class ControlledError extends Error {
-  constructor(code) {
-    super(code);
-    this.name = 'ControlledError';
-    this.code = code;
-  }
-}
-const controlled = (code) => new ControlledError(code);
 
 /** 宿主 RemoteError 的 code 形如 'session/not-found'；只保留受控形状，其余归 internal。 */
 export function hostErrorCode(err) {
@@ -93,6 +87,20 @@ export function toSessionId(ref) {
 }
 export const toRef = (id) => `${HOST}:${id}`;
 
+/** 短文字：去控制字符，按码点截断；不是字符串返回 undefined。 */
+function clip(v, max) {
+  if (typeof v !== 'string') return undefined;
+  const s = Array.from(v.replace(/[\u0000-\u001f\u007f]/g, ' ').trim());
+  if (s.length === 0) return undefined;
+  return s.length > max ? `${s.slice(0, max - 1).join('')}…` : s.join('');
+}
+
+function titleOf(row) {
+  const v = row?.projections?.values ?? row?.projections;
+  const t = v?.title ?? v?.sessionTitle;
+  return typeof t === 'string' && t.length > 0 ? t.slice(0, 200) : undefined;
+}
+
 function textOf(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
@@ -113,85 +121,15 @@ export function eventShape(event) {
   return o;
 }
 
-// ---- hub 配置与 HTTP ----------------------------------------------------------
-
-export function readHubConfig(configPath) {
-  let raw;
-  try {
-    raw = fs.readFileSync(configPath, 'utf8');
-  } catch {
-    throw controlled('hub-config-missing');
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw controlled('hub-config-bad-json');
-  }
-  if (!Number.isInteger(parsed?.port) || parsed.port < 1 || parsed.port > 65535
-    || typeof parsed?.token !== 'string' || parsed.token.length === 0) {
-    throw controlled('hub-config-invalid');
-  }
-  return { port: parsed.port, token: parsed.token };
-}
-
-const httpAgent = new http.Agent({ keepAlive: false });
-
-function postJson(cfg, route, body, timeoutMs, aborts) {
-  return new Promise((resolve, reject) => {
-    const ac = new AbortController();
-    aborts?.add(ac);
-    const timer = setTimeout(() => ac.abort(), Math.max(1, timeoutMs));
-    const done = (fn, arg) => {
-      clearTimeout(timer);
-      aborts?.delete(ac);
-      fn(arg);
-    };
-    const payload = Buffer.from(JSON.stringify(body ?? {}), 'utf8');
-    const req = http.request({
-      hostname: '127.0.0.1',
-      port: cfg.port,
-      method: 'POST',
-      path: route,
-      agent: httpAgent,
-      signal: ac.signal,
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Length': payload.length,
-        Host: `127.0.0.1:${cfg.port}`,
-        Authorization: `Bearer ${cfg.token}`,
-      },
-    }, (res) => {
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('error', () => done(reject, controlled('hub-unreachable')));
-      res.on('end', () => {
-        let parsed;
-        try {
-          parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        } catch {
-          done(reject, controlled('hub-bad-response'));
-          return;
-        }
-        if (res.statusCode < 200 || res.statusCode >= 300 || parsed?.ok === false) {
-          const code = typeof parsed?.error === 'string' ? parsed.error : parsed?.error?.code;
-          done(reject, controlled(typeof code === 'string' && CODE_RE.test(code) ? code : 'hub-error'));
-          return;
-        }
-        done(resolve, parsed);
-      });
-    });
-    req.on('error', () => done(reject, controlled(ac.signal.aborted ? 'request-timeout' : 'hub-unreachable')));
-    req.end(payload);
-  });
-}
+export { readHubConfig };
 
 // ---- 桥 ---------------------------------------------------------------------
 
 export function createBridge(ctx, options = {}) {
   const timings = { ...DEFAULT_TIMINGS, ...(options.timings ?? {}) };
-  const configPath = options.configPath ?? path.join(os.homedir(), '.msgbox', 'hub.json');
-  const log = options.logger ?? (ctx.logger && typeof ctx.logger.info === 'function' ? ctx.logger : console);
+  const configPath = options.configPath ?? defaultConfigPath();
+  const log = options.logger
+    ?? fileLogger(options.logFile, { mirror: ctx.logger && typeof ctx.logger.info === 'function' ? ctx.logger : undefined });
   const info = (m) => { try { log.info(`[msgbox-dsh] ${m}`); } catch { /* ignore */ } };
   const warn = (m) => { try { log.warn(`[msgbox-dsh] ${m}`); } catch { /* ignore */ } };
 
@@ -205,6 +143,8 @@ export function createBridge(ctx, options = {}) {
     sleepers: new Set(),
     status: new Map(), // sessionId → 'running' | 'idle'
     recent: [], // 最近观察到的宿主事件形状（调试用，不含正文）
+    pending: new Map(), // sessionId → Map(interactionId → {kind, tool, reason, at})：还没处理的审批
+    helloSig: '', // 上次 hello 报的动作 / 事件；档位等变了就重新 hello
     loop: null,
     heartbeat: null,
   };
@@ -305,6 +245,7 @@ export function createBridge(ctx, options = {}) {
       const next = payload.status;
       core.status.set(id, next);
       remember({ status: next, session: id, subagent: isSubagent(agent) });
+      if (next === 'idle') core.pending.delete(id); // 一轮结束时不会还有挂着的审批
       if (prev === 'running' && next === 'idle' && !isSubagent(agent)) {
         const background = backgroundOf(agent);
         report('session.idle', id, background === undefined ? { kind: 'stop' } : { kind: 'stop', background });
@@ -318,11 +259,34 @@ export function createBridge(ctx, options = {}) {
     try {
       const id = session?.id;
       if (typeof id !== 'string' || !event || typeof event.type !== 'string') return;
-      if (event.type === 'user/message' || event.type === 'approval/asked' || event.type === 'turn/end') {
+      if (event.type === 'user/message' || event.type.startsWith('approval/') || event.type === 'turn/end') {
         remember({ session: id, event: eventShape(event) });
       }
       if (event.type === 'approval/asked') {
-        report('session.needs_attention', id, { kind: 'approval' });
+        const d = event.data ?? {};
+        const interactionId = typeof d.id === 'string' ? d.id.slice(0, 200) : undefined;
+        const entry = { kind: 'approval', tool: clip(d.toolName, 80), reason: clip(d.reason, 200), at: Date.now() };
+        if (interactionId) {
+          const m = core.pending.get(id) ?? new Map();
+          m.set(interactionId, entry);
+          if (m.size > PENDING_MAX) m.delete(m.keys().next().value);
+          core.pending.set(id, m);
+        }
+        report('session.needs_attention', id, {
+          kind: 'approval',
+          ...(interactionId ? { interactionId } : {}),
+          ...(entry.tool ? { tool: entry.tool } : {}),
+          ...(entry.reason ? { reason: entry.reason } : {}),
+        });
+        return;
+      }
+      if (event.type === 'approval/decided') {
+        const iid = typeof event.data?.id === 'string' ? event.data.id.slice(0, 200) : undefined;
+        const m = core.pending.get(id);
+        if (iid && m) {
+          m.delete(iid);
+          if (m.size === 0) core.pending.delete(id);
+        }
         return;
       }
       if (event.type !== 'user/message') return;
@@ -332,7 +296,7 @@ export function createBridge(ctx, options = {}) {
         const rpc = typeof src.rpcId === 'string' ? src.rpcId : '';
         if (rpc.startsWith(REQUEST_PREFIX)) return; // msgbox 自己送进去的
         if (src.principal !== undefined) return; // 非本机所有者（远程访问者）
-        report('user.input', id, { origin: 'desktop' });
+        report('user.input', id, { inputOrigin: 'desktop' });
       } else if (src.kind === 'agent-message' && typeof src.senderSessionId === 'string') {
         report('peer.message', id, { from: toRef(src.senderSessionId) });
       }
@@ -362,7 +326,7 @@ export function createBridge(ctx, options = {}) {
     const q = optString(input.query);
     if (q) {
       items = items.filter((s) => {
-        const title = s.projections?.values?.title ?? s.projections?.values?.sessionTitle;
+        const title = titleOf(s);
         return String(s.sessionId).includes(q) || (typeof title === 'string' && title.includes(q))
           || (typeof s.cwd === 'string' && s.cwd.includes(q));
       });
@@ -372,6 +336,8 @@ export function createBridge(ctx, options = {}) {
     return {
       sessions: items.slice(0, limit).map((s) => ({
         session: toRef(s.sessionId),
+        title: titleOf(s),
+        status: s.running === true ? 'running' : 'idle',
         running: s.running === true,
         blank: s.blank === true,
         loaded: s.agentAvailable === true,
@@ -396,42 +362,93 @@ export function createBridge(ctx, options = {}) {
     return { models: catalog };
   }
 
+  function pendingOf(sessionId) {
+    const m = core.pending.get(sessionId);
+    return m ? [...m.entries()].map(([interactionId, e]) => ({ interactionId, ...e })) : [];
+  }
+
+  async function readMessages(sessionId, limit) {
+    const page = await call('events', { address: { kind: 'session', sessionId }, maxMessages: limit });
+    const records = Array.isArray(page?.records) ? page.records : [];
+    const messages = records
+      .map((r) => r?.event ?? r)
+      .filter((e) => e?.type === 'user/message' || e?.type === 'assistant/message')
+      .map((e) => ({
+        seq: e.seq,
+        role: e.type === 'user/message' ? 'user' : 'assistant',
+        source: e.data?.source?.kind,
+        text: textOf(e.data?.content ?? e.data?.message?.content).slice(0, 4000),
+      }))
+      // 宿主注入的上下文（runtime-context / skill-catalog / time-context …）和只有工具调用的空回复不算对话。
+      .filter((m) => (m.role === 'assistant' ? m.text.trim().length > 0 : CONVERSATION_SOURCES.has(m.source)));
+    return { messages, hasMore: page?.hasMore === true };
+  }
+
+  /**
+   * read 的视图（与 hub 0.4.0 校验的一致）：
+   *   summary（缺省）  摘要：标题、状态（running / needs_attention / idle）、排队数、待处理
+   *   messages         最近的对话（去掉宿主注入的上下文）
+   *   activity         后台数、待处理审批、最近观察到的宿主事件形状（只结构字段，调试用）
+   *   interactions     还没处理的审批（工具名、理由摘要）
+   */
   async function runRead(input) {
     const sessionId = toSessionId(input.session);
-    const view = input.view ?? 'state';
-    if (view === 'shapes' || view === 'activity') {
-      // 调试：最近观察到的宿主事件形状（只结构字段），看真机字段用。
-      return { recent: core.recent.filter((r) => !input.session || r.session === sessionId).slice(-50) };
+    const view = input.view ?? 'summary';
+    const limit = Number.isInteger(input.limit) && input.limit > 0 ? Math.min(input.limit, 200) : 20;
+    if (view === 'interactions') {
+      return { session: toRef(sessionId), view, interactions: pendingOf(sessionId) };
     }
+    if (view === 'activity' || view === 'shapes') {
+      let agent;
+      try {
+        const r = await controller().resolveAgent?.(sessionId);
+        agent = r && !('error' in r) ? r.agent : undefined;
+      } catch { /* 没加载的会话：没有后台 */ }
+      const pending = pendingOf(sessionId);
+      return {
+        session: toRef(sessionId),
+        view: 'activity',
+        running: core.status.get(sessionId) === 'running',
+        background: agent ? backgroundOf(agent) ?? null : 0,
+        pendingInteractions: pending.length,
+        interactions: pending,
+        recent: core.recent.filter((r) => r.session === sessionId).slice(-Math.min(limit, 50)),
+      };
+    }
+    if (view === 'messages') {
+      return { session: toRef(sessionId), view, ...(await readMessages(sessionId, limit)) };
+    }
+    if (view !== 'summary' && view !== 'state') throw controlled('invalid-input');
     const state = await call('state', { sessionId });
-    const out = {
+    let row;
+    try {
+      const res = await call('list', {}, 10_000);
+      row = (Array.isArray(res?.items) ? res.items : []).find((s) => s?.sessionId === sessionId);
+    } catch { /* 列表读不到就不带标题 */ }
+    const pendingInput = Array.isArray(state?.pendingInput) ? state.pendingInput : [];
+    const status = pendingInput.length > 0 || pendingOf(sessionId).length > 0
+      ? 'needs_attention'
+      : state?.running === true ? 'running' : 'idle';
+    return {
       session: toRef(sessionId),
+      view: 'summary',
+      summary: {
+        title: row ? titleOf(row) ?? null : null,
+        status,
+        updatedAt: row?.updatedAt ?? null,
+        cwd: row?.cwd ?? null,
+        queued: Array.isArray(state?.queue) ? state.queue.length : null,
+        pendingInput,
+      },
+      // 0.1.0 的字段，旧调用方还在读。
       state: {
         running: state?.running === true,
         active: state?.active === true,
         cursor: state?.cursor,
         queued: Array.isArray(state?.queue) ? state.queue.length : null,
-        pendingInput: state?.pendingInput ?? [],
+        pendingInput,
       },
     };
-    if (view === 'messages' || view === 'summary') {
-      const limit = Number.isInteger(input.limit) && input.limit > 0 ? Math.min(input.limit, 200) : 20;
-      const page = await call('events', { address: { kind: 'session', sessionId }, maxMessages: limit });
-      const records = Array.isArray(page?.records) ? page.records : [];
-      out.messages = records
-        .map((r) => r?.event ?? r)
-        .filter((e) => e?.type === 'user/message' || e?.type === 'assistant/message')
-        .map((e) => ({
-          seq: e.seq,
-          role: e.type === 'user/message' ? 'user' : 'assistant',
-          source: e.data?.source?.kind,
-          text: textOf(e.data?.content ?? e.data?.message?.content).slice(0, 4000),
-        }))
-        // 宿主注入的上下文（runtime-context / skill-catalog / time-context …）和只有工具调用的空回复不算对话。
-        .filter((m) => (m.role === 'assistant' ? m.text.trim().length > 0 : CONVERSATION_SOURCES.has(m.source)));
-      out.hasMore = page?.hasMore === true;
-    }
-    return out;
   }
 
   async function resolveCwd(project) {
@@ -507,11 +524,24 @@ export function createBridge(ctx, options = {}) {
     return { status: running ? 'queued' : 'start_now', delivery: mode, session: toRef(sessionId) };
   }
 
+  /** 本机真有的档位：permissionPresets.catalog() 里出现的预设对应的 msgbox 档位。读不到 catalog 就按三档都在。 */
+  function availableModes() {
+    const presets = svc('permissionPresets');
+    if (!presets || typeof presets.setPreset !== 'function') return [];
+    let values = null;
+    try {
+      const cat = typeof presets.catalog === 'function' ? presets.catalog() : null;
+      if (Array.isArray(cat?.options)) values = new Set(cat.options.map((o) => o?.value));
+    } catch { /* 按三档都在 */ }
+    return Object.keys(MODE_PRESET).filter((m) => !values || values.has(MODE_PRESET[m]));
+  }
+
   async function setMode(sessionId, mode) {
     const preset = MODE_PRESET[mode];
     if (!preset) throw controlled('invalid-input');
     const presets = svc('permissionPresets');
     if (!presets || typeof presets.setPreset !== 'function') throw controlled('unsupported');
+    if (!availableModes().includes(mode)) throw controlled('mode-unavailable');
     // setPreset 只接受已加载的会话：先读一次状态把它拉起来不行（state 不激活），用 resolveAgent。
     const c = controller();
     if (typeof c.resolveAgent === 'function') {
@@ -522,14 +552,14 @@ export function createBridge(ctx, options = {}) {
       return presets.setPreset({ sessionId, preset });
     } catch (err) {
       const code = hostErrorCode(err);
-      throw controlled(code === 'gateway-bad-request' && mode === 'guarded' ? 'unsupported' : code);
+      throw controlled(code === 'gateway-bad-request' && mode === 'guarded' ? 'mode-unavailable' : code);
     }
   }
 
   async function runMode(input) {
     const sessionId = toSessionId(input.session);
     const sel = await setMode(sessionId, input.mode);
-    return { status: 'applied', session: toRef(sessionId), preset: sel?.preset ?? MODE_PRESET[input.mode] };
+    return { status: 'applied', session: toRef(sessionId), mode: input.mode, preset: sel?.currentValue ?? sel?.preset ?? MODE_PRESET[input.mode] };
   }
 
   async function runRename(input) {
@@ -612,9 +642,41 @@ export function createBridge(ctx, options = {}) {
   }
 
   // ---- 连接循环 -------------------------------------------------------------
-  const hello = (cfg) => postJson(cfg, '/bridge/hello', {
-    host: HOST, bridgeId: BRIDGE_ID, version: VERSION, capabilities: CAPABILITIES, hostPid: process.pid,
-  }, timings.helloTimeoutMs, core.aborts);
+  // 动作 → 宿主上要有的方法（sessionController 上的，或服务）。握手只报真能做的。
+  const ACTION_NEEDS = Object.freeze({
+    list: ['list'], read: ['state', 'events'], send: ['prompt'], create: ['create', 'prompt'],
+    models: ['modelCatalog'], rename: ['rename'], interrupt: ['cancel'], wait: ['wait'],
+  });
+
+  function declaredActions() {
+    let c;
+    try { c = controller(); } catch { return []; }
+    const out = Object.entries(ACTION_NEEDS)
+      .filter(([, need]) => need.every((m) => typeof c[m] === 'function'))
+      .map(([a]) => a);
+    if (typeof svc('workspaceRegistry')?.list === 'function') out.push('projects');
+    if (availableModes().length > 0) out.push('mode');
+    return out;
+  }
+
+  function declaration() {
+    return { actions: declaredActions(), events: [...EVENTS_DECLARED], modes: availableModes() };
+  }
+
+  const hello = (cfg) => {
+    const d = declaration();
+    core.helloSig = JSON.stringify(d);
+    return postJson(cfg, '/bridge/hello', {
+      host: HOST,
+      bridgeId: BRIDGE_ID,
+      version: VERSION,
+      capabilities: [...LEGACY_CAPABILITIES, ...(d.actions.includes('mode') ? ['mode'] : [])],
+      actions: d.actions,
+      events: d.events,
+      modes: d.modes, // hub 0.4.0 不认这个字段，只是给 msgbox hosts 以后用
+      hostPid: process.pid,
+    }, timings.helloTimeoutMs, core.aborts);
+  };
 
   async function runLoop() {
     let backoff = timings.backoffInitialMs;
@@ -632,6 +694,11 @@ export function createBridge(ctx, options = {}) {
           if (core.stopped) break;
           const tasks = Array.isArray(res?.tasks) ? res.tasks : [];
           if (tasks.length > 0) void executeTasks(cfg, tasks);
+          // 档位或服务变了（比如装了 Auto 评审插件），重新 hello 让 hub 拿到新的动作表。
+          if (JSON.stringify(declaration()) !== core.helloSig) {
+            await hello(cfg);
+            info('hub-hello declaration-changed');
+          }
         }
       } catch (err) {
         if (!core.stopped) warn(`hub-disconnected code=${err?.code ?? 'internal'}`);
@@ -668,8 +735,20 @@ export function createBridge(ctx, options = {}) {
     info('stopped');
   }
 
+  /** 工具调用方的地址：子代理算到它所属的主会话上。 */
+  function sessionOf(agent) {
+    if (!agent || typeof agent.id !== 'string') return undefined;
+    let root = agent;
+    try {
+      const subagents = svc('subagents');
+      if (subagents && typeof subagents.rootOf === 'function') root = subagents.rootOf(agent) ?? agent;
+    } catch { /* 不是树成员：就是它自己 */ }
+    const ref = toRef(typeof root?.id === 'string' ? root.id : agent.id);
+    return SESSION_REF_RE.test(ref) ? ref : undefined;
+  }
+
   return {
-    start, stop, onStatus, onSessionEvent, onQuestion, runAction,
+    start, stop, onStatus, onSessionEvent, onQuestion, runAction, sessionOf, declaration, info, warn, log,
     state: () => ({ started: core.started, stopped: core.stopped, connected: core.connected, inFlight: core.inFlight }),
   };
 }
@@ -687,4 +766,18 @@ export function apply(ctx) {
     bridge.start();
     return () => bridge.stop();
   }, 'msgbox-dsh-bridge: hub loop');
+  // 给模型的工具和纪律放在子插件里：tools / systemPrompt 不在时只是没有工具，桥照样跑。
+  try {
+    const tools = createTools({ sessionOf: (agent) => bridge.sessionOf(agent) });
+    ctx.plugin({
+      name: 'msgbox-dsh-bridge-tools',
+      inject: ['tools', 'systemPrompt'],
+      apply(inner) {
+        mountTools(inner, { tools, log: { info: bridge.info, warn: bridge.warn } });
+        bridge.info(`tools mounted ${tools.defs.length}`);
+      },
+    });
+  } catch {
+    bridge.warn('tools-mount-failed');
+  }
 }
