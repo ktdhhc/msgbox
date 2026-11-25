@@ -62,6 +62,7 @@ const DEFAULT_TIMINGS = Object.freeze({
 const CODE_RE = /^[a-z][a-z0-9-]{0,63}$/;
 const SESSION_REF_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const RECENT_MAX = 200;
+const CONVERSATION_SOURCES = new Set(['user', 'agent-message', 'webhook', 'retry']);
 
 class ControlledError extends Error {
   constructor(code) {
@@ -382,7 +383,7 @@ export function createBridge(ctx, options = {}) {
   }
 
   async function runProjects(input) {
-    const reg = ctx.workspaceRegistry ?? svc('workspaceRegistry');
+    const reg = svc('workspaceRegistry');
     if (!reg || typeof reg.list !== 'function') throw controlled('unsupported');
     let list = reg.list().map((w) => ({ id: w.id, title: w.title, path: w.path }));
     const q = optString(input.query);
@@ -425,7 +426,9 @@ export function createBridge(ctx, options = {}) {
           role: e.type === 'user/message' ? 'user' : 'assistant',
           source: e.data?.source?.kind,
           text: textOf(e.data?.content ?? e.data?.message?.content).slice(0, 4000),
-        }));
+        }))
+        // 宿主注入的上下文（runtime-context / skill-catalog / time-context …）和只有工具调用的空回复不算对话。
+        .filter((m) => (m.role === 'assistant' ? m.text.trim().length > 0 : CONVERSATION_SOURCES.has(m.source)));
       out.hasMore = page?.hasMore === true;
     }
     return out;
@@ -433,7 +436,7 @@ export function createBridge(ctx, options = {}) {
 
   async function resolveCwd(project) {
     if (project === undefined || project === null) return {};
-    const reg = ctx.workspaceRegistry ?? svc('workspaceRegistry');
+    const reg = svc('workspaceRegistry');
     const key = typeof project === 'string' ? project : project?.id;
     if (typeof key !== 'string') throw controlled('invalid-input');
     const ws = reg?.list?.().find((w) => w.id === key || w.title === key || w.path === key);
@@ -446,7 +449,7 @@ export function createBridge(ctx, options = {}) {
     const prompt = reqString(input.prompt);
     const placement = await resolveCwd(input.project);
     if (!placement.workspaceId && !placement.cwd) {
-      const reg = ctx.workspaceRegistry ?? svc('workspaceRegistry');
+      const reg = svc('workspaceRegistry');
       const first = reg?.list?.()[0];
       if (first) placement.workspaceId = first.id;
     }
@@ -507,7 +510,7 @@ export function createBridge(ctx, options = {}) {
   async function setMode(sessionId, mode) {
     const preset = MODE_PRESET[mode];
     if (!preset) throw controlled('invalid-input');
-    const presets = ctx.permissionPresets ?? svc('permissionPresets');
+    const presets = svc('permissionPresets');
     if (!presets || typeof presets.setPreset !== 'function') throw controlled('unsupported');
     // setPreset 只接受已加载的会话：先读一次状态把它拉起来不行（state 不激活），用 resolveAgent。
     const c = controller();
