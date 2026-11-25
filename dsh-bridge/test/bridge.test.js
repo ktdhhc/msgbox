@@ -220,7 +220,7 @@ test('model tools talk to the hub as the calling session', async () => {
     assert.match(await tools.call('msgbox_ack', { id: '7' }, child), /第 7 条已转告/);
     assert.equal(hub.seen.api.find((x) => x.url === '/api/ack').body.by, 'dsh:s1');
     const hosts = await tools.call('msgbox_hosts', {}, child);
-    assert.match(hosts, /你：dsh:s1/);
+    assert.match(hosts, /你：dsh:s1（dsh 会话）/);
     assert.match(hosts, /zcode（ZCode）在线：send list；身份 写代码的/);
     assert.equal(hub.seen.api.find((x) => x.url.startsWith('/api/whoami')).method, 'GET');
   } finally {
@@ -255,6 +255,16 @@ test('discipline prompt: verbatim shared block plus the dsh how-to', () => {
 });
 
 test('apply mounts tools and the prompt section in a child plugin', async () => {
+  // apply 用默认日志路径（~/.msgbox/logs）：测试里把家目录指到临时目录，不写真实日志。
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dshh-'));
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  const restore = () => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } };
+  try { await applyCase(); } finally { restore(); }
+});
+
+async function applyCase() {
   const { ctx } = fakeCtx();
   const registered = [];
   const sections = [];
@@ -276,7 +286,7 @@ test('apply mounts tools and the prompt section in a child plugin', async () => 
   assert.equal(sections[0].interpolate, false);
   assert.ok(handlers['agent/status'] && handlers['session/event'] && handlers['user-questions/request']);
   assert.equal(typeof effect, 'function');
-});
+}
 
 test('mountTools turns a throwing tool into text', async () => {
   const registered = [];

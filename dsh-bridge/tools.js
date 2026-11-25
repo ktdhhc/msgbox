@@ -183,7 +183,8 @@ export function createTools({ configPath = defaultConfigPath(), sessionOf, timeo
     try {
       const r = await hub('GET', `/api/whoami${me ? `?session=${encodeURIComponent(me)}` : '?host=dsh'}`);
       const you = r?.you ?? {};
-      const lines = [`你：${you.address ?? me ?? 'dsh'}${you.name ? `（${you.name}）` : ''}${you.identities?.length ? `，身份 ${you.identities.join('、')}` : ''}`];
+      const addr = you.address ?? me ?? 'dsh';
+      const lines = [`你：${addr}${you.name && you.name !== addr ? `（${you.name}）` : ''}${you.identities?.length ? `，身份 ${you.identities.join('、')}` : ''}`];
       for (const h of r?.hosts ?? []) {
         const acts = h.via === 'webhook' ? '只能叫醒' : (h.actions ?? []).join(' ') || '（无）';
         const ids = h.identities?.length ? `；身份 ${h.identities.join('、')}` : '';

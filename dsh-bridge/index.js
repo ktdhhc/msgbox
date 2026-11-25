@@ -343,7 +343,6 @@ export function createBridge(ctx, options = {}) {
         loaded: s.agentAvailable === true,
         cwd: s.cwd,
         updatedAt: s.updatedAt,
-        projections: s.projections?.values,
       })),
     };
   }
