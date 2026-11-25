@@ -752,8 +752,8 @@ export class Store {
 
   /**
    * 回报该送给谁：送进这个会话的最近一条已送达转发（hub 代送的回报/提问不算）。
-   * 那条转发带发送方会话（产品经理/施工方直接发来的）就送回那个会话，否则（调度员发的、
-   * 太久以前的、没有）返回 null，照旧送调度员。
+   * 那条转发带发送方会话（别的会话直接发来的）就送回那个会话，否则（Grok 发的、
+   * 太久以前的、没有）返回 null，由调用方按发送方定（Grok 或用户）。
    */
   lastForwardInto(sessionRef, { now = Date.now(), maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
     if (!sessionRef) return null;

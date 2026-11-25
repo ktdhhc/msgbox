@@ -90,8 +90,8 @@
   #legendPop h3 { font-size: 12.5px; margin: 10px 0 2px; color: var(--muted); }
   .host { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 0 6px; border-radius: 4px;
     margin-right: 6px; border: 1px solid currentColor; vertical-align: 1px; }
-  .host.zcode { color: #7a4fd6; } .host.claude { color: #c2603a; } .host.grok { color: #1f8a8a; }
-  @media (prefers-color-scheme: dark) { .host.zcode { color: #b79bff; } .host.claude { color: #f0a07e; } .host.grok { color: #6fd0d0; } }
+  .host.zcode { color: #7a4fd6; } .host.claude { color: #c2603a; } .host.grok { color: #1f8a8a; } .host.user { color: #2f7d32; }
+  @media (prefers-color-scheme: dark) { .host.zcode { color: #b79bff; } .host.claude { color: #f0a07e; } .host.grok { color: #6fd0d0; } .host.user { color: #7fd483; } }
   .card.dispatcher { border-left: 4px solid #1f8a8a; }
   .aliases { color: var(--muted); font-size: 12px; }
   .why { color: var(--muted); font-size: 12.5px; }
@@ -113,6 +113,7 @@
   .pager { display: flex; gap: 10px; align-items: center; justify-content: flex-end; margin-top: 10px; color: var(--muted); font-size: 13px; }
   .pager button:disabled { opacity: .4; cursor: default; }
   #tokenForm { display: grid; gap: 8px; max-width: 560px; }
+  form.toolbar input { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); min-width: 140px; }
   #tokenForm input { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
 </style>
 </head>
@@ -132,6 +133,8 @@
 <nav class="tabs" id="tabs">
   <button data-tab="sessions" class="active">会话<span class="count" id="countSessions"></span></button>
   <button data-tab="events">时间线<span class="count" id="countEvents"></span></button>
+  <button data-tab="inbox">给你的<span class="count" id="countInbox"></span></button>
+  <button data-tab="identities">身份<span class="count" id="countIdentities"></span></button>
 </nav>
 <main>
   <section id="needToken" hidden>
@@ -160,12 +163,12 @@
 
   <section data-panel="events" hidden>
     <h2>时间线</h2>
-    <p class="hint">新的在上。事件写明 hub 叫没叫醒调度员；转发是经 hub 送进某个会话的消息，写明有没有送到。</p>
+    <p class="hint">新的在上。事件写明 hub 叫没叫醒 Grok；转发是经 hub 送进某个会话的消息，写明有没有送到。</p>
     <div class="toolbar">
       <label>会话 <select id="sessionFilter"><option value="">全部</option></select></label>
       <label><input type="checkbox" id="hideBridge" checked> 隐藏桥上下线</label>
       <label><input type="checkbox" id="showFwd" checked> 显示转发</label>
-      <label><input type="checkbox" id="onlyWoke"> 只看叫醒了调度员的</label>
+      <label><input type="checkbox" id="onlyWoke"> 只看叫醒了 Grok 的</label>
       <span class="why" id="eventCount"></span>
     </div>
     <div class="table-wrap"><table>
@@ -173,6 +176,37 @@
       <tbody id="events"></tbody>
     </table></div>
     <div class="pager" id="eventsPager"></div>
+  </section>
+
+  <section data-panel="inbox" hidden>
+    <h2>给你的</h2>
+    <p class="hint">各方发给你的回报和提问。hub 先存在这里，再由你最近亲手输入过的会话原话转告；你在那个会话里接着输入，或点“标为已看到”，就算看到了。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>时间</th><th>类型</th><th>内容</th><th>状态</th><th></th></tr></thead>
+      <tbody id="notices"></tbody>
+    </table></div>
+    <h2>已扣下<span class="why" id="countHeld"></span></h2>
+    <p class="hint">防死循环扣下的消息，没有派出去。放行就照常送出，丢弃就不再送。</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>时间</th><th>谁发给谁</th><th>内容</th><th></th></tr></thead>
+      <tbody id="held"></tbody>
+    </table></div>
+  </section>
+
+  <section data-panel="identities" hidden>
+    <h2>身份</h2>
+    <p class="hint">给某一方起名字、加别名，各会话就能用这个名字互相称呼和发消息。目标填地址（如 <code>zcode:sess_…</code>、<code>claude:local_…</code>、<code>grok</code>、<code>user</code>）或另一个名字；不填目标就只是一个称呼。</p>
+    <form id="identityForm" class="toolbar">
+      <input id="idName" placeholder="名字，如 产品经理" required>
+      <input id="idTarget" placeholder="目标地址或名字">
+      <input id="idAliases" placeholder="别名，用逗号分隔">
+      <input id="idDesc" placeholder="说明（可选）">
+      <button type="submit">保存</button>
+    </form>
+    <div class="table-wrap"><table>
+      <thead><tr><th>名字</th><th>别名</th><th>指向</th><th>说明</th><th></th></tr></thead>
+      <tbody id="identityRows"></tbody>
+    </table></div>
   </section>
 
   </div>

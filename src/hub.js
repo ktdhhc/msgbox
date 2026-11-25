@@ -824,6 +824,19 @@ export function createHub(options = {}) {
     }
   }
 
+  /**
+   * cli.txt：一行本机 CLI 的写法（与转发说明里 msgbox := … 相同），不含令牌。没有收到过 msgbox 消息的
+   * 会话（用户直接在里面交代的）照技能读这个文件就知道怎么调用，技能里不用写死路径。
+   */
+  function persistCliHint() {
+    if (!config.cli) return;
+    try {
+      fs.writeFileSync(path.join(dataDir, 'cli.txt'), `${config.cli}\n`, 'utf8');
+    } catch {
+      log('cli-hint-write-failed');
+    }
+  }
+
   function fail(res, code, extra = {}) {
     log(code, { httpStatus: statusForError(code), ...extra });
     sendJson(res, statusForError(code), { ...errorBody(code), ...extra });
@@ -1469,7 +1482,7 @@ export function createHub(options = {}) {
       return sendJson(res, 200, { ok: true, watches });
     }
 
-    // 各方直接沟通的记录（产品经理 ↔ 施工方，不经调度员）：调度员用 msgbox talks 查。
+    // 各方之间直接沟通的记录：msgbox talks 查。
     // 旧→新排，便于按对话读；可按会话筛（发送方或收件方是它）。
     if (pathname === '/api/talks') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-talks' });
@@ -1695,6 +1708,7 @@ export function createHub(options = {}) {
       actualPort = server.address().port;
       try {
         await persistHubJsonAndProtect();
+        persistCliHint();
       } catch (err) {
         await new Promise((r) => server.close(r));
         store.close();

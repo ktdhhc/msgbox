@@ -1,4 +1,4 @@
-# msgbox — 本机 hub ＋ CLI（Grok / 宿主 agent 的调度中枢）
+# msgbox — 本机 hub ＋ CLI（0.4.0：各方地址、给用户、防死循环）
 
 msgbox 在单台 Windows 机器上提供：
 
@@ -20,6 +20,8 @@ msgbox 在单台 Windows 机器上提供：
 |---|---|
 | `hub.json` | `{ port, token }`。首次启动生成 32 字节随机令牌；仅当前用户可读（Windows icacls 去继承）。CLI 与桥都从这里发现连接。 |
 | `msgbox.sqlite` | 任务、事件、桥、关注列表、webhook 发送队列（WAL 模式，跨重启保留）。 |
+| `cli.txt` | 一行本机 CLI 的写法（`node "<仓库>\bin\msgbox.mjs"`），hub 启动时写，不含令牌；插件技能和 Grok 靠它找到命令。 |
+| `config.json`（可选，自己建） | `{ "loop": {…}, "notices": {…} }`：防死循环阈值（`remindHop` 6、`holdHop` 10、`pairWindowMs` 15 分钟、`pairMax` 8、`senderWindowMs` 10 分钟、`senderMax` 20）与给用户的提醒（`remindMs` 30 分钟、`maxAttempts` 3、`activeWindowMs` 24 小时）。 |
 | `logs/hub-YYYY-MM-DD.log` | 运行日志：只有动作、引用、耗时、受控错误码。**绝不包含** prompt/会话正文、令牌、webhook URL 与密钥。 |
 
 环境变量：`MSGBOX_DATA_DIR`（运行目录）、`MSGBOX_PORT`（监听端口，默认 47831）。
@@ -43,34 +45,47 @@ msgbox hosts                                       桥的能力/版本/在线明
 msgbox projects --host <h> [--query <q>]           项目列表（zcode 桥侧精确匹配）
 msgbox models --host <h> [--query <q>]             模型列表；--query 按 providerName/modelId 子串过滤
 msgbox list --host <h> [--query <q>] [--project <id>] [--limit <n>]
-msgbox read <session> [--messages] [--limit <n>]   默认摘要视图；--messages 读最近消息
+msgbox read <session> [--messages|--activity|--interactions] [--limit <n>]
+            默认摘要视图；--messages 最近消息；--activity 会话动态（ZCode）；--interactions 在等的审批 / 提问（ZCode 插件项目）
 msgbox brief <session>                             进展快照：阶段（running/waiting-you/paused/stopped）、后台任务、最后一段回复及时间、之后的工具调用
 msgbox create --host <h> (--prompt <t> | --prompt-file <p> | --prompt -)
             [--project <id>] [--model <id>] [--mode <build|guarded|yolo>]
-            [--notify-on <done,attention>] [--from <称呼>] [--no-identity]
+            [--notify-on <done,attention>] [--from <grok|用户>] [--chain <链>] [--no-identity]
             新建会话并提交首条 prompt；--mode 与 --project 互斥
 msgbox send <session> (--prompt <t> | --prompt-file <p> | --prompt -)
-            [--model <id>] [--notify-on <done,attention>] [--from <称呼>] [--no-identity]  续发到已有会话
-            （create/send 正文末尾由 hub 附身份说明，见 §5½）
+            [--model <id>] [--notify-on <done,attention>] [--from <grok|用户>] [--chain <链>] [--no-identity]
+            续发到已有会话（正文末尾由 hub 附说明，见 §5½）；发送方会话按运行环境自动带上
 msgbox mode <session> <build|guarded|yolo>          切换插件项目会话的权限模式
 msgbox rename <session> --title <新名字>             改会话标题（ZCode 桥 0.3.8+、Claude 桥 0.3.2+）
 msgbox wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any]
 msgbox wait <session> --command <commandId> [--timeout <ms>]  无需 JSON 等宿主操作
+msgbox wait <session> --settled [--timeout <ms>]   等会话停稳（idle、没有后台任务、没有排队的消息；默认 10 分钟）
+msgbox interrupt <session>                         打断在跑的会话（ZCode；没在跑回 rejected/not-running）
+msgbox open <session>                              在 ZCode 窗口里打开会话
+msgbox archive|pin <session> [--undo]              归档 / 置顶（ZCode）
+msgbox answer <session> --interaction <id> (--option <optionId> | --text <回答> | --decline)
+            替用户回答审批 / 提问（ZCode 插件项目；只在用户明确同意时用）
 msgbox task <taskId>                               查单个任务当前状态
-msgbox watch <session> [--on <done,attention>] [--once] [--for <调度员|会话|我>]  订阅：会话做完/等处理时提醒订阅者
-msgbox unwatch <session> [--for <调度员|会话|我> | --all]   取消某订阅者的（或全部）订阅
+msgbox watch <session> [--on <done,attention>] [--once] [--for <我|grok|用户|会话|身份名>]  订阅：会话做完/等处理时提醒订阅者
+msgbox unwatch <session> [--for <…> | --all]       取消某订阅者的（或全部）订阅
 msgbox watches [--session <session>]                       列出订阅（可只看一个会话）
-msgbox whoami                                      我是谁、各方称呼（含别名）与在线情况
+msgbox whoami                                      我是谁、宿主表、身份、用户最近在哪亲手输入
+msgbox identity <名字> [--target <地址|宿主|身份|我>] [--alias a,b] [--desc …] | identity <名字> --remove
+msgbox identities                                  列出用户自定义的身份
+msgbox inbox [--all]                               给用户的消息（默认没完成的）与被扣下的消息
+msgbox ack <id>                                    给用户的消息已原话转告
+msgbox release|drop <taskId>                       放行 / 丢弃被扣下的消息
 msgbox events [--since <id>]                       事件历史（持久化递增 ID）
-msgbox ask "<问题>" [--session <session>] [--to 调度员]     宿主 agent 主动提问，等对方决定
-msgbox notify "<内容>" [--session <session>] [--to 调度员]  宿主 agent 主动汇报/定时回调，不要求决定
-msgbox talks [--session <session>] [--limit <n>]  各方直接沟通的记录（产品经理 ↔ 施工方，不经调度员）
+msgbox ask "<问题>" [--session <session>] [--to <地址|grok|用户|身份名>]     主动提问，等对方决定
+msgbox notify "<内容>" [--session <session>] [--to <…>]  主动汇报/定时回调；不写 --to 回给发消息的一方
+msgbox talks [--session <session>] [--limit <n>]  各方之间的消息记录（含跳数、送达、扣下）
+任何命令加 --user-active                           Grok 因用户的聊天而执行时带上：记一条“用户在 Grok”
 msgbox ui                                          用默认浏览器打开管理页（链接带令牌，不打印令牌）
 ```
 
 `ask`/`notify` 未给 `--session` 时，若环境变量 `ZCODE_SESSION_ID`（ZCode 给 agent 运行的命令设置）是 `sess_…`，自动补 `--session zcode:<id>`；在 Claude Code 桌面端里跑（`CLAUDECODE=1`）则用 `CLAUDE_CODE_HOST_SESSION_ID`（`local_…`）补 `claude:<id>`。hub 靠它去重，也靠它决定回报送给谁（见 §5½“各方直接沟通”）。
 
-`ask` 与 `notify` 都叫醒 Grok（无需订阅），区别是：`ask` 提问等 Grok 决定，摘要为受控短语；`notify` 汇报状态/定时回调，摘要取调用方内容（先去 Unicode 控制字符，再按码点截前 200 字），内容必填但不会写入日志。两者的 `suggestedAction` 都能用 `msgbox events --since <id-1>` 取回本事件。
+`ask` 与 `notify` 送给谁见 §5½（0.4.0 起不再总是叫醒 Grok），区别是：`ask` 提问等 Grok 决定，摘要为受控短语；`notify` 汇报状态/定时回调，摘要取调用方内容（先去 Unicode 控制字符，再按码点截前 200 字），内容必填但不会写入日志。两者的 `suggestedAction` 都能用 `msgbox events --since <id-1>` 取回本事件。
 
 默认值一览：
 
@@ -173,42 +188,63 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 
 要点：`msgbox create/send` 退出码 0 且 `status:"done"` 只说明**拿到了桥回执**；回执是不是 `accepted` 要看 `result`。`done ≠ 执行完成`。
 
-## 5½. 各方身份与称呼
+## 5½. 各方、地址与送达（0.4.0）
 
-角色表在 `src/roles.js`，hub 是唯一来源：
+### 地址、宿主表与身份
 
-| 正式称呼 | 别名（容错识别用） | 宿主 |
-|---|---|---|
-| 调度员 | 调度bot、调度 bot、Grok bot、Grok、调度 | grok（经 webhook 叫醒，没有桥） |
-| 产品经理 | PM、Claude Code、Claude | claude |
-| 施工方 | ZCode、施工 | zcode |
+- 每一方只是一个地址：`zcode:sess_…`、`claude:local_…`（会话）、`grok`（经 webhook 叫醒，没有会话）、`user`（用户收件箱，命令里写“用户”）。宿主表在 `src/hosts.js`：名字、别名、接入方式（bridge / webhook）；旧角色名只作别名（调度员 → grok，产品经理 → claude 宿主，施工方 → zcode 宿主），旧写法照样能解析。
+- **用户自定义身份**（`identities` 表）：名字、别名、指向（地址、宿主或另一个身份，最多 4 层）、说明。`msgbox identity 调度员 --target zcode:sess_x --alias 总管`、`--target 我`（调用方会话）、`--remove`；`GET /api/identities`、`POST /api/identity`。身份优先于宿主表，所以把“调度员”指到某个会话后，`--to 调度员` 就送那个会话；删掉后回到默认（Grok）。
+- `msgbox whoami`（`GET /api/whoami?host=&session=`）：`you`（地址、宿主、显示名、身份名）、宿主表、身份、`user.lastInput`（用户最近亲手输入的地方）、`cli`。`msgbox hosts`（`GET /api/hosts`）：各桥（含声明的 `actions` / `events`）与宿主表 `table`。
+- **能力声明**：桥在 `/bridge/hello` 带 `actions`（能做的动作）和 `events`（会上报的事件）。没带的旧桥按宿主默认（zcode：projects、models、list、read、create、send、mode、rename、wait；claude：projects、models、list、read、send、rename）。`/api/call` 对宿主没声明的动作当场回 `unsupported-by-host`（400），不再排队后失败；不认识的宿主不拦。`role` 字段 0.4.0 起不再使用（hub 记为 null）。
 
-- `msgbox whoami`（`GET /api/whoami`）：调用方的角色（按 `ZCODE_SESSION_ID` / `CLAUDECODE` 推断宿主）＋整张角色表与各宿主在线情况。
-- 桥在 `/bridge/hello` 带 `role`（必须是表内角色 id：`dispatcher`/`pm`/`builder`），没带或不认识的按 host 默认映射；`/api/hosts`、`/api/overview` 里每个桥都带 `role`。zcode-bridge 0.3.6、msgbox-claude-bridge 0.3.1 起声明角色。
-- **转发身份说明**：hub 转发进会话的每条正文（`create`/`send`，以及代送的回报/提问）末尾附两行伪命令，包在 `<msgbox_reminder>` 里：
+### 转发说明 v2
 
-  ```
-  <msgbox_reminder>
-  msgbox recv [--kind report|question] --from <发送方> [--session <发送方会话> --direct] --as <收件方>
-  msgbox reply notify|ask --to <回报送到哪>   或   msgbox reply send <发送方会话>
-  </msgbox_reminder>
-  ```
+hub 转发进会话的每条正文（create / send，以及代送的回报、提问、订阅提醒、给用户的转告）末尾附：
 
-  含义写在两边插件的 skill 里（Claude：`skills/msgbox`；ZCode：`skills/msgbox-callback`），这里不再写回报命令，约 100–150 字。2026-11-20 前的转发记录是旧的多行 `[msgbox] 这条消息由…` 格式，读取时两种都认。已附过的不重复附；`--no-identity`（`identity:false`）单条关闭；hub 选项 `identityFooter:false` 全局关闭。
-- 发送方：`--from <称呼>`（正式名/别名/id 都认，不认识报 `invalid-input`）；不写时按调用环境推断，推断不出按调度员。
+```
+<msgbox_reminder>
+msgbox recv [--kind report|question|done|attention|user-notice] --from <发送方地址>[（身份名）] --as <收件方地址>[（身份名）] [--hop N] [--id N]
+msgbox reply …   # 什么时候才回的注释
+[已第 N 跳，请收口：把进展报给用户，不再继续来回。]
+msgbox := node "<本机 CLI 路径>"
+</msgbox_reminder>
+```
 
-### 各方直接沟通（不经调度员）
+含义写在共用纪律（`docs/prompts/hub-discipline.md`）里。`msgbox :=` 行让技能不用写死路径（hub 选项 `cli:false` 不附）。读取时 v2、v1（旧角色名）和 2026-11-20 前的 `[msgbox] 这条消息由…` 三种格式都认。已附过的不重复附；`--no-identity`（`identity:false`）单条关闭；hub 选项 `identityFooter:false` 全局关闭。
 
-- 产品经理/施工方从自己会话里 `send`/`create`（Claude 里也可以用插件工具 `msgbox_send`）时，CLI 带上发送方会话（`fromSession`），hub 只在该会话所在宿主的角色就是发送方角色时才认。身份说明里 `recv` 带 `--session <发送方会话> --direct`，`reply` 是 `notify|ask --to <发送方会话>`；hub 代送的回报/提问带 `--kind report|question`，`reply` 是 `send <发送方会话>`。
-- **回报送给谁**：会话调 `notify`/`ask` 时，hub 看送进这个会话的最近一条已送达转发（24 小时内）。它带发送方会话，就把回报/提问作为一条转发送进那个会话（任务表 `peerKind` = notify/ask），**不叫醒调度员、不抄送**，事件叫醒结论记 `peer`；否则照旧叫醒调度员。`--to 调度员`（`to:"dispatcher"`）强制送调度员。回执多带 `to`（对方角色）、`routedTo`（对方会话）、`taskId`。
-- 送回去的回报不算“本轮已叫醒调度员”，不会吞掉调度员订阅的“做完”；但会吞掉那个会话自己订阅的“做完”（它已经收到回报了）。
-- **调度员查记录**：`msgbox talks`（`GET /api/talks?session=&limit=`，默认 50、上限 500）按时间旧→新列出这些沟通：`kind`（message / new-session / report / question）、`from`/`to`（角色、称呼、会话）、送达情况、正文（去掉身份说明）。`--session` 只看发送方或收件方是它的。控制台时间线里也能看到这些转发。
+### 发送方与回报送给谁（从哪来回哪去）
+
+- 发送方：会话里运行的 CLI 按 `ZCODE_SESSION_ID` / `CLAUDE_CODE_HOST_SESSION_ID` 自动带上发送方会话（`fromSession`），不能冒充别的会话；`--from` 只收 `grok` / `用户` 这类名字，认不出报 `invalid-input`；都没有按 `grok`。
+- `notify` / `ask` 写了 `--to`：照写的送（会话地址、grok、用户或身份名；只说宿主没有会话的如“施工方”报 `invalid-input`；不能送给自己）。
+- 没写 `--to`：看送进这个会话的最近一条转发（24 小时内）是谁发的。是会话 → 作为一条转发送进那个会话（`peerKind` = notify / ask，回执带 `to`、`routedTo`、`taskId`）；是 grok → 叫醒 Grok（`agent.notify` / `agent.ask`）；是用户、或没有来处（用户直接在会话里交代的、没带会话的）→ 送“给用户”（回执 `to:"user"`、`noticeId`）。
+
+### 给用户（收件箱）
+
+1. 存进 `user_notices`，状态 `pending`。
+2. 桥报 `user.input`（用户在哪个会话亲手输入，只带会话和时间，ZCode 另带 `inputOrigin` / `focused`）；Grok 带 `--user-active` 时记 `grok`。hub 取 24 小时内最近的一次：
+   - 就是消息的来源会话 → 用户已经在那儿看到了，直接记 `done`（`seen-in-source`）；
+   - 是别的会话 → 作为一条 `--kind user-notice` 的转发送进去，正文以“【给用户的回报 / 提问 …】来自 …”开头，请它下次回复用户时原话转告并 `msgbox ack <id>`；不计跳数。对方宿主声明了 `toast` 时顺带弹一条系统通知；
+   - 是 grok、或 24 小时内没有 → 叫醒 Grok（webhook 类型 `user.report` / `user.ask` / `chain.held`，带 `noticeId`、`chain`）。
+3. 已完成（`done`）：`msgbox ack`（`POST /api/ack`），或用户在转告进去的会话里接着亲手输入，或管理页手动标，或扣下的消息被放行 / 丢弃。
+4. 没确认：30 分钟后用户最近输入的地方换了就转进新的那个；同一条最多 3 次。
+- `msgbox inbox [--all]`（`GET /api/inbox?status=open|pending|notified|done|all`）列出消息和被扣下的消息。订阅者也可以是用户（`watch --for 用户`），提醒进收件箱。
+
+### 防死循环
+
+- 每条转发带 `chainId` 与 `hop`。会话 X 发出时：送进 X 的最近一条已送达消息（不含转告）晚于 X 上一次停稳（`session.idle` 且后台 0），就属于那条链、跳数 +1；否则新链第 1 跳（X 这一轮做完了，或是用户在 X 里打字触发的）。Grok 带 `--chain <id>` 接上原链（原链最高跳 +1），不带算新链。订阅提醒沿用被盯会话的链和跳数，给用户的转告不计。
+- 第 `remindHop`（6）跳起说明里加“请收口”一行；第 `holdHop`（10）跳、两会话 `pairWindowMs`（15 分钟）内来回 ≥ `pairMax`（8）条、一个会话 `senderWindowMs`（10 分钟）内发出 ≥ `senderMax`（20）条时扣下：任务状态 `held`，回执 `status:"held"` 带 `heldReason`（hop / pair / rate）；记 `chain.held` 事件并给用户一条消息。`msgbox release <taskId>` 放行（照常派发），`msgbox drop <taskId>` 丢弃（`failed` / `dropped`）。阈值在 `config.json` 的 `loop` 里改。
+- 宿主原生的会话间消息（ZCode 自带的 SendToSession）hub 拦不住：ZCode 桥报 `peer.message`（只带发送方会话），计入两会话来回次数，超过时每对会话每个窗口提醒用户一次，用户可 `msgbox interrupt`。
+
+### 停稳与查记录
+
+- `GET /api/session-state` 多 `settled`：最近状态事件是 idle 且后台 0、晚于最近一条送进去的消息、也没有排队的消息。`msgbox wait <会话> --settled` 等到它为真。
+- `msgbox talks`（`GET /api/talks?session=&limit=`，默认 50、上限 500）按时间旧→新列出各方之间的消息：`kind`（message / new-session / report / question / done / attention / user-notice）、`from` / `to`（地址、显示名、会话）、`chainId`、`hop`、`delivery`（pending / delivered / queued / held / rejected / failed / dropped / expired）、`heldReason`、正文（去掉说明）。
 
 ## 6. 叫醒规则：只按用户的要求
 
 叫醒 Grok 只有两条路，都要用户明确要求过（2026-11-18 起；此前“派过活就叫醒、等审批一律叫醒”的规则已取消）：
 
-1. **agent 主动调用**：`agent.ask` / `agent.notify`（ZCode 里是 `msgbox ask/notify`，Claude 里是 `msgbox_ask` / `msgbox_notify` 工具）一律叫醒。用户在会话里说“做完告诉 Grok”“要我拍板就问 Grok”，agent 才会调用。
+1. **agent 主动调用**：`agent.ask` / `agent.notify` 送给 Grok 时叫醒（送给谁见 §5½：写了 `--to grok`，或最近给这个会话派活的是 Grok）。给用户的消息在找不到用户最近输入的会话时也叫醒 Grok（`user.report` / `user.ask` / `chain.held`）。
 2. **订阅**：Grok 按用户的话执行 `msgbox watch <session> --on <done,attention> [--once]`，或派活时带 `create/send --notify-on <done,attention>`（等同于对该会话挂一个 `--once` 订阅）。
    - `done`：该会话一轮做完（`session.idle`）时叫醒。
    - `attention`：该会话在等审批或提问（`session.needs_attention`）时叫醒。Claude 桥会细分，摘要为 `session is waiting for approval` 或 `session is asking the user a question`；ZCode 分不清，摘要为 `session needs attention`。
@@ -221,13 +257,14 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 
 一个会话可以被多方订阅，订阅表的主键是（被盯的会话，订阅者）。会话停下或等处理时，hub 逐个订阅者判断：
 
-- 订阅者是**调度员**（`dispatcher`）：照旧走 webhook 叫醒，规则同上。
-- 订阅者是**产品经理/施工方的某个会话**（`claude:…` / `zcode:…`）：hub 把提醒作为一条消息送进那个会话，例如“施工方会话 zcode:s1 这一轮做完了（你订阅了它的做完提醒）。”，末尾 `<msgbox_reminder>` 写 `--kind done` 或 `--kind attention`。不叫醒调度员，记录在 `msgbox talks` 里（kind 为 `done` / `attention`）。
-- 订阅者是谁：`watch` 不写 `--for` 时，在产品经理/施工方会话里运行就是那个会话，否则（调度员）是调度员。`--for 调度员`、`--for <会话>`、`--for 我` 可以替别人挂或取消，例如用户让产品经理“帮调度员挂上这个会话的订阅”。`unwatch` 只取消指定订阅者的，`--all` 取消全部。
-- 派活带 `--notify-on`：发送方是产品经理/施工方会话（带 `fromSession`）时订给发送方，否则订给调度员。
-- once、暂停、兜底、去重都按订阅者各自算：一个订阅者的 once 结束不影响别人；去重只看这一轮 notify/ask 有没有送到**这个**订阅者（送调度员的看没送去别处的，送会话的看 `routedTo` 是不是它）。
-- 事件的 `wake` 记总结论（调度员叫醒了记 `woke`，只提醒了会话记 `peer`，都没有记第一个原因），有两个以上订阅者时 `wakeDetail` 记每个订阅者各自的结论。
-- 订阅者不能是调度员宿主的会话，也不能是被盯的会话自己。旧库升级时原有订阅都归调度员。
+- 订阅者是 **Grok**（`grok`，旧库的 `dispatcher` 升级时改名）：走 webhook 叫醒，规则同上。
+- 订阅者是**用户**（`user`）：提醒进用户收件箱，再由用户最近输入的会话转告。
+- 订阅者是**某个会话**（`claude:…` / `zcode:…`）：hub 把提醒作为一条消息送进那个会话，例如“ZCode 会话 zcode:s1 这一轮做完了（你订阅了它的做完提醒）。”，末尾 `<msgbox_reminder>` 写 `--kind done` 或 `--kind attention`。不叫醒Grok，记录在 `msgbox talks` 里（kind 为 `done` / `attention`）。
+- 订阅者是谁：`watch` 不写 `--for` 时，在会话里运行就是那个会话，否则是 Grok。`--for grok|用户|<会话>|<身份名>|我` 可以替别人挂或取消。`unwatch` 只取消指定订阅者的，`--all` 取消全部。
+- 派活带 `--notify-on`：发送方是会话（带 `fromSession`）时订给发送方，否则订给 Grok。
+- once、暂停、兜底、去重都按订阅者各自算：一个订阅者的 once 结束不影响别人；去重只看这一轮 notify/ask 有没有送到**这个**订阅者（送Grok的看没送去别处的，送会话的看 `routedTo` 是不是它）。
+- 事件的 `wake` 记总结论（Grok叫醒了记 `woke`，只提醒了会话记 `peer`，都没有记第一个原因），有两个以上订阅者时 `wakeDetail` 记每个订阅者各自的结论。
+- 订阅者不能是 `grok:…` 这种会话（Grok 没有会话），也不能是被盯的会话自己。
 
 **暂停不算做完**：桥在 `session.idle` 里报停下时仍在跑的后台任务数（`data.background`：ZCode 数 readRows 里 backgrounded 且 running 的子 agent/命令，Claude 取 Stop 钩子的 `background_tasks`，不含定时唤醒）。`background>0` 表示主 agent 停下等后台回流：**不叫醒、不消耗 `--once`**（日志 `webhook.paused`）。暂停超过 10 分钟，hub 向 ZCode 桥实时复查后台数（每 10 分钟最多一次，含没订阅的会话，只看 3 天内）；复查为 0 且不在运行，就补记一条 `data.kind:"recheck"` 的停下事件，按正常“做完”规则处理（结论 `stale-resolved`），纠正旧插件误算或回流漏报。暂停超过 60 分钟仍没有新的状态事件，hub 兜底叫醒一次，摘要为 `session paused for background tasks and has not resumed`；兜底结论记在事件上，hub 重启不会重复兜底。读不到后台数（旧桥）时按真停下处理。
 
@@ -249,7 +286,7 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 Claude 这边只有值班会话连着 hub。桌面 app 退出时所有会话都会停下，重开后不会自动恢复，值班会话停着，发给 Claude 会话的消息就一直排队（2026-11-23 晚就这样卡了一夜）。
 
 - **插件自动唤醒（Claude 插件 0.3.7）**：值班会话把自己的桌面会话 id 记在插件存储里。其他每个开着的 Claude 会话每分钟问一次 hub；`claude-bridge` 离线超过 2 分钟，就给值班会话发一条短消息，桌面 app 收到消息会把它重新拉起来。所有会话合计 10 分钟最多唤醒一次。前提是 app 开着、至少有一个 Claude 会话在跑。
-- **hub 兜底提醒**：某宿主有任务排队超过 5 分钟、又没有在线的派活桥（只报事件的 `claude-events` 不算），hub 记一条 `host.stuck` 事件（`data: {host, queued, oldestAt}`）并叫醒调度员；还没恢复每 2 小时再提醒一次，恢复后清零。`host.stuck` 只能由 hub 自己记录，桥上报的一律跳过。
+- **hub 兜底提醒**：某宿主有任务排队超过 5 分钟、又没有在线的派活桥（只报事件的 `claude-events` 不算），hub 记一条 `host.stuck` 事件（`data: {host, queued, oldestAt}`）并叫醒Grok；还没恢复每 2 小时再提醒一次，恢复后清零。`host.stuck` 只能由 hub 自己记录，桥上报的一律跳过。
 
 ## 7. 隔离测试
 
@@ -288,7 +325,7 @@ msgbox hosts / list / read / events
 
 ## 启动与常驻（Windows）
 
-hub 必须一直运行：它停着时，任务会排队等它，但宿主报来的“做完了”等事件会丢，Grok 也就收不到通知。同一时间只能有一个 hub（占用 47831 端口，第二个会启动失败）。
+下面的 `<仓库目录>` 换成你 clone 的位置（例如 `D:\1project\msgbox`）。用 msgbox 时 hub 要一直运行：它停着时，任务会排队等它，但宿主报来的“做完了”等事件会丢，Grok 也就收不到通知。同一时间只能有一个 hub（占用 47831 端口，第二个会启动失败）。
 
 **不要让 AI 助手在它自己的会话里启动 hub**：会话结束时后台进程会被一起停掉。请用下面任一种方式自己启动。
 
@@ -297,7 +334,7 @@ hub 必须一直运行：它停着时，任务会排队等它，但宿主报来�
 打开普通终端（Windows Terminal / PowerShell）：
 
 ```powershell
-node C:\1projects\message_box\msgbox\bin\msgbox.mjs serve
+node <仓库目录>\bin\msgbox.mjs serve
 ```
 
 输出 `{"ok":true,"command":"serve","port":47831,"state":"listening"}` 即启动成功。窗口要一直开着，关窗或 Ctrl+C 即停止。
@@ -306,11 +343,13 @@ node C:\1projects\message_box\msgbox\bin\msgbox.mjs serve
 
 ### 管理页（/ui）
 
-只读的网页，用来查看和判断问题：
+以查看为主的网页；“给你的”“已扣下”“身份”三处可以操作：
 
-- **各方（左侧栏）**：调度员（别名、webhook 是否配置、最近一次叫醒、最近推送是否失败），以及产品经理、施工方各自的插件在不在线、版本、最后心跳。点一方，会话和事件都只看与它有关的；再点一次取消。窄屏时侧栏叠到上面。
+- **各方（左侧栏）**：ZCode、Claude Code 的插件在不在线、版本、最后心跳、能做几种动作（悬停看全部），指到它们会话的名字；Grok（别名、webhook 是否配置、最近一次叫醒）；你（最近在哪个会话输入，给你的消息现在由谁转告）。点一方，会话和事件都只看与它有关的；再点一次取消。窄屏时侧栏叠到上面。
 - **会话**：每个会话现在是在跑、暂停等后台、已停下还是等你处理；订阅了什么；最近一次叫醒结论。点一行只看它的事件。
-- **时间线**：新的在上，混排两类记录。**事件**写明 hub 的结论：叫醒了调度员，或为什么没叫醒（暂停、没订阅、已去重、合并、推送失败……）。**转发**是经 hub 送进某个会话的消息（create/send）：谁 → 谁、正文（不含身份说明，长的可展开）、有没有送到（已送达 / 等回执 / 重试中 / 被拒及原因 / 出错 / 过期）。发送方记在任务表 `fromRole` 列；该列出现前的旧记录从正文里的身份说明推回。
+- **时间线**：新的在上，混排两类记录。**事件**写明 hub 的结论：叫醒了 Grok、交给了你，或为什么没叫醒（暂停、没订阅、已去重、合并、推送失败……）。**转发**是经 hub 送进某个会话的消息（create/send、回报、提问、转告）：谁 → 谁、第几跳、正文（不含 `<msgbox_reminder>`，长的可展开）、有没有送到（已送达 / 排队中 / 等回执 / 重试中 / 被扣下 / 已丢弃 / 被拒及原因 / 出错 / 过期）。
+- **给你的**：各方发给你的回报和提问，转告到了哪个会话、第几次；“标为已看到”等于 `msgbox ack`。下面的**已扣下**列出防死循环扣下的消息，可以放行或丢弃。
+- **身份**：给某一方起名字、加别名、写说明，或删除；和 `msgbox identity` 一样。
 - **怎么读**：右上角按钮打开一张悬浮小卡片，列出所有结论的含义，可以一直开着对照，Esc 或 × 关闭。
 
 页面本身不含数据、不需要令牌；数据经 `/api/overview` 带令牌读取。令牌从链接 `#token=` 读入当前标签页后立即从地址栏抹掉（`#` 后的内容不会发给服务器）。
@@ -319,31 +358,22 @@ node C:\1projects\message_box\msgbox\bin\msgbox.mjs serve
 
 ```powershell
 # 启动
-Start-Process node -ArgumentList 'C:\1projects\message_box\msgbox\bin\msgbox.mjs','serve' -WindowStyle Hidden
+Start-Process node -ArgumentList '<仓库目录>\bin\msgbox.mjs','serve' -WindowStyle Hidden
 
 # 停止
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'msgbox\.mjs.+serve' } | ForEach-Object { Stop-Process -Id $_.ProcessId }
 ```
 
-### 方式三：登录 Windows 时自动启动（推荐长期使用）
+### 不开机自启
 
-```powershell
-# 创建：登录时以当前用户、普通权限在后台启动
-schtasks /create /tn "msgbox-hub" /sc onlogon /rl limited /f /tr "powershell -NoProfile -WindowStyle Hidden -Command node C:\1projects\message_box\msgbox\bin\msgbox.mjs serve"
-
-# 不等重新登录，立即运行一次
-schtasks /run /tn "msgbox-hub"
-
-# 删除
-schtasks /delete /tn "msgbox-hub" /f
-```
+msgbox 不设开机自启（用户的要求）：需要时用方式一或方式二手动启动，例如做一个桌面快捷方式指向方式一的命令。以前按旧文档建过 `msgbox-hub` 计划任务的，可以用 `schtasks /delete /tn "msgbox-hub" /f` 删掉。
 
 ### 检查与重启
 
 ```powershell
-node C:\1projects\message_box\msgbox\bin\msgbox.mjs status   # hub 是否在跑、各桥是否在线
+node <仓库目录>\bin\msgbox.mjs status   # hub 是否在跑、各桥是否在线
 ```
 
-- 运行文件在 `%USERPROFILE%\.msgbox\`（`hub.json` 令牌、`msgbox.sqlite`、`logs\`）。
+- 运行文件在 `%USERPROFILE%\.msgbox\`（`hub.json` 令牌、`msgbox.sqlite`、`cli.txt`、可选的 `config.json`、`logs\`）。
 - 修改了 `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY` 后无需重启 hub：成功路径上配置最多缓存 60 秒，失败会立即作废缓存并在下次发送前重读（见 §6）。
 - hub 重启后，ZCode 桥会在 30 秒内自动重新连上，不用重启 ZCode。

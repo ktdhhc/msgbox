@@ -35,14 +35,14 @@ const USAGE =
   'models --host <h> [--query <q>] | ' +
   'list --host <h> [--query <q>] [--project <id>] [--limit <n>] | ' +
   'read <session> [--messages | --activity [--debug]] [--limit <n>] | brief <session> | ' +
-  'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] [--notify-on <done,attention>] [--from <角色>] [--no-identity] | ' +
-  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--notify-on <done,attention>] [--from <角色>] [--no-identity] | ' +
+  'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] [--notify-on <done,attention>] [--from <地址|身份>] [--no-identity] | ' +
+  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--notify-on <done,attention>] [--from <地址|身份>] [--chain <链>] [--no-identity] | ' +
   'mode <session> <build|guarded|yolo> | rename <session> --title <新名字> | ' +
   'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | ' +
   'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
-  'watch <session> [--on <done,attention>] [--once] [--for <调度员|会话|我>] | unwatch <session> [--for <调度员|会话|我> | --all] | ' +
+  'watch <session> [--on <done,attention>] [--once] [--for <地址|身份|用户|我>] | unwatch <session> [--for <地址|身份|用户|我> | --all] | ' +
   'watches [--session <session>] | events [--since <id>] | ' +
-  'ask "<问题>" [--session <session>] [--to 调度员] | ' +
+  'ask "<问题>" [--session <session>] [--to <地址|用户|身份>] | ' +
   'notify "<内容>" [--session <session>] [--to <地址|用户|身份>] | talks [--session <session>] [--limit <n>] | whoami | ui | ' +
   'inbox [--all] | ack <id> | release <taskId> | drop <taskId> | ' +
   'identity <名字> [--target <地址|宿主|身份>] [--alias <a,b>] [--desc <说明>] | identity <名字> --remove | identities | ' +
@@ -79,7 +79,7 @@ function defaultAgentSession() {
 
 /**
  * 调用方在哪个宿主里：ZCode 给命令设 ZCODE_SESSION_ID，Claude Code 设 CLAUDECODE=1；
- * 都没有视为调度员这边（hub 本机的调度执行器）。只用于推断角色，不上报环境内容。
+ * 都没有视为 Grok 这边（hub 本机的执行器）。只用于推断发送方，不上报环境内容。
  */
 function callerHost() {
   if (defaultAgentSession()) return 'zcode';
@@ -371,7 +371,7 @@ async function cmdEvents(conn, flags) {
 
 /**
  * 订阅者：--for 调度员（或别名）、--for <会话引用>、--for 我/me（调用方自己的会话）；
- * 不写时谁订就是谁：在产品经理/施工方会话里运行就是那个会话，否则是调度员。不认识返回 null。
+ * 不写时谁订就是谁：在某个会话里运行就是那个会话，否则是 Grok。不认识返回 null。
  */
 function subscriberFlag(flags) {
   const v = flags.for;
@@ -424,8 +424,8 @@ async function cmdWatches(conn, flags) {
 
 /**
  * ask / notify（票06 notify 复用 ask 的校验）：内容必填非空，session 可选（缺省取调用方会话）。
- * 送给谁由 hub 定：会话最近一条消息是产品经理/施工方直接发来的就送回对方，否则给调度员；
- * --to 调度员 强制给调度员。
+ * 送给谁由 hub 定（0.4.0“从哪来回哪去”）：回给最近给这个会话发消息的那一方，没有来处就给用户；
+ * --to 指定收件方（地址、身份名、用户；旧写法“调度员”指 Grok）。
  */
 async function cmdAskOrNotify(conn, flags, positional, route) {
   if (positional.length !== 1 || typeof positional[0] !== 'string' || positional[0].length === 0) {
@@ -447,7 +447,7 @@ async function cmdAskOrNotify(conn, flags, positional, route) {
   return r.exitCode;
 }
 
-/** 调度员查各方直接沟通的记录（产品经理 ↔ 施工方）。 */
+/** 查各方之间直接沟通的记录（会话 ↔ 会话、Grok、用户）。 */
 async function cmdTalks(conn, flags, positional) {
   if (positional.length > 0) return emitError(ERRORS.INVALID_INPUT);
   const params = new URLSearchParams();
