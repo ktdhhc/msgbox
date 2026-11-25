@@ -1,4 +1,4 @@
-// msgbox-bridge v0.3.11 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
+// msgbox-bridge v0.4.0 — 正式桥：主动连接本机 msgbox hub 并执行会话调度任务。
 //
 // 与 0.1.0 测试桥的区别（票据 03）：
 //  - 不再监听本机端口；读 hub.json（{port, token}）后主动 hello / 长轮询 pull。
@@ -38,6 +38,18 @@
 //  - 0.3.9：代码不变，回调技能补上“回报送到谁”（产品经理直接发来的送回产品经理）与 send。
 //  - 0.3.10：代码不变，回调技能讲清消息末尾 <msgbox_reminder> 的含义（hub 把身份说明缩成两行）。
 //  - 0.3.11：代码不变，回调技能加上订阅（watch --for，一个会话可被多方订阅）与 --kind done/attention 提醒。
+//  - 0.4.0（对照 ZCode 4.0 插件接口，msgbox 0.4.0 去角色）：
+//    · 握手不再报角色，改报能做的动作（actions，按 ctx 上实际有的方法）与会上报的事件（events）。
+//    · 新动作：interrupt（readSession 取 executionId → interruptSession；没在跑回 rejected/not-running）、
+//      open（openSession）、answer（resolveInteraction）、archive / pin（setSessionArchived / Pinned）、
+//      toast（notifications.show，需要 notifications 授权）。read 新增 view 'interactions'。
+//    · 审批 / 提问按交互逐条上报：对在跑或等处理的会话订阅 onDidChangeInteractions（最多 8 个，
+//      最久没动的先退订），每个新 interactionId 报一次 session.needs_attention（只带 kind 与 id，
+//      不带工具名与正文）；修复同一轮第二次审批不上报。订阅不了的会话（不在插件项目里）照旧按列表状态报。
+//    · 会话开始新一轮或停下时读最近的 userInput 行：用户亲手输入的报 user.input（只带 inputOrigin 与
+//      是否在前台，不带内容），别的会话用宿主自带工具发来的报 peer.message（只带发送方会话）；
+//      插件代发的（包括 msgbox 自己）不报。
+//    · read 摘要读不到时退回列表里的那一行；activity 多一个 pendingInteractions。
 //  - 日志只含动作、受控错误码与耗时；绝不记录 prompt/会话正文/令牌/
 //    宿主自由文本 reason/异常原文。
 //
@@ -53,17 +65,38 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.3.11';
-const ROLE = 'builder'; // 本宿主在 msgbox 里的角色：施工方
+const PLUGIN_VERSION = '0.4.0';
 const SESSION_NOT_FOUND = 'proto.sessionNotFound'; // 宿主冷会话拒收码（0.3.5 实测）
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
-const CAPABILITIES = ['sessions.read', 'sessions.write', 'sessions.fullAccess'];
+const CAPABILITIES = ['sessions.read', 'sessions.write', 'sessions.fullAccess', 'notifications'];
+// 动作 → 需要的 ctx 方法（ctx.sessions.<m> 或 'notifications.show'）；握手只报宿主真有的。
+const ACTION_METHODS = Object.freeze({
+  projects: 'listProjects',
+  models: 'models.list',
+  list: 'listSessions',
+  read: 'readSession',
+  create: 'createSession',
+  send: 'sendToSession',
+  mode: 'setPermissionMode',
+  rename: 'renameSession',
+  wait: 'waitSessions',
+  interrupt: 'interruptSession',
+  open: 'openSession',
+  answer: 'resolveInteraction',
+  archive: 'setSessionArchived',
+  pin: 'setSessionPinned',
+  toast: 'notifications.show',
+});
+// 同时订阅交互的会话上限（宿主每插件最多 8 个会话订阅；列表订阅另算）。
+const MAX_INTERACTION_SUBS = 8;
 
 // 事件类型：与 hub src/protocol.js 的 EVENTS 常量保持一致（hub 只接受表内类型）。
 const EVENT_TYPES = Object.freeze({
   SESSION_IDLE: 'session.idle',
   SESSION_NEEDS_ATTENTION: 'session.needs_attention',
+  USER_INPUT: 'user.input',
+  PEER_MESSAGE: 'peer.message',
 });
 
 // 受控错误码（桥自产部分；ctx 抛错时仅采用 kebab-case 的 error.code）。
@@ -95,6 +128,8 @@ const TIMINGS = Object.freeze({
   maxInFlight: 4, // 与宿主 per-plugin wait 并发上限一致
   idleRowsTimeoutMs: 8_000, // 停下时往回翻 readRows 数后台任务的总上限
   warmTimeoutMs: 10_000, // send 撞上冷会话时 readRows 唤醒的上限
+  interactionsTimeoutMs: 5_000, // read --interactions 临时订阅等第一份快照的上限
+  inputRowsTimeoutMs: 5_000, // 新一轮开始时读最近 userInput 行的上限
   stopGraceMs: 1_000, // deactivate 等待在途执行收尾的最长时间（waitSessions 跨 RPC 不可取消）
 });
 
@@ -326,6 +361,67 @@ export function summarizeRows(rows, { now = Date.now(), maxBashAgeMs = BG_BASH_M
   };
 }
 
+/**
+ * 0.4.0：从最近的行里挑出新的 userInput（rowId 大于 after；没有 after 时只看 since 之后建的）：
+ *  - 别的会话用宿主工具发来的（source.kind=session 或 originMeta.senderSessionId）→ peers（发送方会话 id）；
+ *  - 用户亲手输入的（origin=realUser，没有插件 / 扩展来源）→ user（只留最新一条的 inputOrigin）；
+ *  - 插件代发（extension / pluginUi，包括 msgbox 自己）、后台回流、目标续跑等都不算。
+ * 返回 { user, peers, maxRowId }；不回传正文。
+ */
+export function classifyInputRows(rows, { after = null, since = null } = {}) {
+  const list = (Array.isArray(rows) ? rows : [])
+    .filter((r) => r && typeof r === 'object' && r.kind === 'userInput' && Number.isFinite(Number(r.rowId)))
+    .sort((a, b) => Number(a.rowId) - Number(b.rowId));
+  let maxRowId = Number.isFinite(after) ? after : null;
+  let user = null;
+  const peers = [];
+  for (const r of list) {
+    const id = Number(r.rowId);
+    if (maxRowId === null || id > maxRowId) maxRowId = id;
+    if (Number.isFinite(after) && id <= after) continue;
+    if (!Number.isFinite(after) && Number.isFinite(since) && !(Number(r.createdAt) >= since)) continue;
+    const src = r.source && typeof r.source === 'object' ? r.source : null;
+    const sender = src?.kind === 'session' && typeof src.sessionId === 'string' ? src.sessionId
+      : typeof r.originMeta?.senderSessionId === 'string' ? r.originMeta.senderSessionId : null;
+    if (sender) {
+      peers.push(sender);
+      continue;
+    }
+    if (r.origin !== 'realUser') continue;
+    if (src && src.kind !== 'genUi') continue;
+    user = { rowId: id, ...(r.inputOrigin === 'desktop' || r.inputOrigin === 'mobile' ? { inputOrigin: r.inputOrigin } : {}) };
+  }
+  return { user, peers, maxRowId };
+}
+
+const INTERACTION_KIND = Object.freeze({ permission: 'approval', userInput: 'question' });
+
+/** 待处理交互的受控视图（read --interactions 用）：只留回答它要用的字段，文字截短。 */
+export function interactionView(i) {
+  const p = i?.payload && typeof i.payload === 'object' ? i.payload : {};
+  const out = {
+    interactionId: String(i?.interactionId ?? ''),
+    kind: INTERACTION_KIND[i?.kind] ?? String(i?.kind ?? ''),
+    createdAt: Number.isFinite(i?.createdAt) ? i.createdAt : null,
+  };
+  if (i?.kind === 'permission') {
+    if (typeof p.toolName === 'string') out.toolName = p.toolName.slice(0, 80);
+    if (typeof p.summary === 'string') out.summary = clip(p.summary, 300);
+  } else if (i?.kind === 'userInput') {
+    if (typeof p.prompt === 'string') out.prompt = clip(p.prompt, 300);
+    out.freeText = p.freeText === true;
+    if (Array.isArray(p.questions) && p.questions.length > 0) out.questions = p.questions.length;
+  }
+  if (Array.isArray(p.options)) {
+    out.options = p.options.slice(0, 10).map((o) => ({
+      optionId: String(o?.optionId ?? ''),
+      label: clip(o?.label, 80),
+      ...(typeof o?.kind === 'string' ? { kind: o.kind } : {}),
+    }));
+  }
+  return out;
+}
+
 /** `zcode:<id>` → `<id>`；无前缀（旧式裸 id）原样返回。 */
 function toSessionId(ref) {
   if (typeof ref === 'string' && ref.startsWith('zcode:')) return ref.slice('zcode:'.length);
@@ -472,6 +568,10 @@ export function createBridge(ctx, options = {}) {
     hostPid: Number.isInteger(options.hostPid) ? options.hostPid : process.ppid,
     hostStartedAt: null, // hub 回的宿主本次启动时刻；未知为 null
     baseline: new Map(), // sessionId → status（仅状态；不存正文、不持久化）
+    startedAt: Date.now(), // 桥这次启动的时刻：早于它的 userInput 行不补报
+    inputSeen: new Map(), // sessionId → 已看过的最大 userInput rowId
+    interactionSubs: new Map(), // sessionId → { sub, ids:Set, latest, live, listReported, usedAt }
+    noInteractions: new Set(), // 订阅不了交互的会话（不在插件项目里）：照旧按列表状态报
     started: false,
     stopped: false,
     connected: false,
@@ -614,11 +714,66 @@ export function createBridge(ctx, options = {}) {
     return callSession('listSessions', out);
   }
 
+  /** 宿主有没有这个方法（'notifications.show' 这类带点的查 ctx 上的对象）。 */
+  function hasMethod(name) {
+    if (name.includes('.')) {
+      const [obj, m] = name.split('.');
+      return typeof ctx?.[obj]?.[m] === 'function';
+    }
+    return typeof ctx?.sessions?.[name] === 'function';
+  }
+
+  /** 握手报的动作：宿主上真有对应方法的。 */
+  function declaredActions() {
+    return Object.entries(ACTION_METHODS).filter(([, m]) => hasMethod(m)).map(([a]) => a);
+  }
+
+  function declaredEvents() {
+    const ev = ['events.idle', 'events.attention'];
+    if (typeof ctx?.sessions?.onDidChangeInteractions === 'function') ev.push('events.interactions');
+    if (typeof ctx?.sessions?.readRows === 'function') ev.push('events.userInput', 'events.peer');
+    return ev;
+  }
+
+  /** 列表里这一个会话的行（readSession 读不到时退回用；也给 interrupt 取 executionId）。 */
+  async function listRowOf(sessionId) {
+    const res = await callSession('listSessions', { limit: 200 });
+    const rows = Array.isArray(res?.sessions) ? res.sessions : [];
+    return rows.find((r) => rowSessionId(r) === sessionId) ?? null;
+  }
+
+  async function readSummary(sessionId) {
+    try {
+      return await callSession('readSession', { sessionId, view: 'summary' });
+    } catch (err) {
+      // 4.0 实测：在跑的会话偶尔读不到摘要；退回列表里那一行（同一份摘要形状）。
+      let row = null;
+      try {
+        row = await listRowOf(sessionId);
+      } catch {
+        row = null;
+      }
+      if (row) return { view: 'summary', summary: row, fallback: 'list' };
+      throw err;
+    }
+  }
+
   async function runRead(input) {
     const out = {
       sessionId: toSessionId(reqString(input.session)),
       view: input.view,
     };
+    if (out.view === 'interactions') {
+      const ev = await interactionsOf(out.sessionId);
+      return {
+        view: 'interactions',
+        session: toHostSessionRef(out.sessionId),
+        mode: typeof ev?.mode === 'string' ? ev.mode : null,
+        interactions: (Array.isArray(ev?.interactions) ? ev.interactions : [])
+          .filter((i) => INTERACTION_KIND[i?.kind])
+          .map(interactionView),
+      };
+    }
     if (out.view === 'activity') {
       const res = await readRowsDeep((q) => callSession('readRows', q), out.sessionId, {
         deadline: Date.now() + 10_000,
@@ -629,6 +784,7 @@ export function createBridge(ctx, options = {}) {
         ...summarizeRows(res.rows, { since: core.hostStartedAt }),
         hasMore: res.hasMore,
         rowsScanned: res.rows.length,
+        pendingInteractions: pendingInteractionsOf(out.sessionId),
         ...(input.debug === true ? { rowShapes: rowShapes(res.rows) } : {}),
       };
     }
@@ -637,6 +793,7 @@ export function createBridge(ctx, options = {}) {
     }
     const limit = optLimit(input.limit);
     if (limit !== undefined) out.limit = limit;
+    if (out.view === 'summary' && limit === undefined) return readSummary(out.sessionId);
     return callSession('readSession', out);
   }
 
@@ -729,6 +886,76 @@ export function createBridge(ctx, options = {}) {
     return { ...out, requestId: typeof out.requestId === 'string' ? out.requestId : task.requestId, session: toHostSessionRef(toSessionId(input.session)) };
   }
 
+  // ---- 0.4.0 新动作 ----------------------------------------------------------
+  function mutationOf(task, res, sessionId) {
+    const out = res && typeof res === 'object' ? res : { status: 'unknown' };
+    return {
+      ...out,
+      requestId: typeof out.requestId === 'string' ? out.requestId : task.requestId,
+      session: toHostSessionRef(sessionId),
+    };
+  }
+
+  // interrupt：先读摘要拿 executionId（interruptSession 要它防止打断到下一轮）；没有就是没在跑。
+  async function runInterrupt(task, input) {
+    const sessionId = toSessionId(reqString(input.session));
+    const read = await readSummary(sessionId);
+    const executionId = read?.summary?.executionId;
+    if (typeof executionId !== 'string' || !executionId) {
+      return { status: 'rejected', reason: 'not-running', requestId: task.requestId, session: toHostSessionRef(sessionId) };
+    }
+    const res = await callSession('interruptSession', {
+      sessionId, expectedExecutionId: executionId, requestId: reqString(task.requestId),
+    });
+    return mutationOf(task, res, sessionId);
+  }
+
+  async function runOpen(input) {
+    const sessionId = toSessionId(reqString(input.session));
+    const res = await callSession('openSession', { sessionId });
+    const status = res?.status === 'opened' || res?.status === 'unavailable' ? res.status : 'unknown';
+    return { status, session: toHostSessionRef(sessionId) };
+  }
+
+  async function runAnswer(task, input) {
+    const sessionId = toSessionId(reqString(input.session));
+    const answer = {};
+    if (optString(input.optionId) !== undefined) answer.optionId = input.optionId;
+    if (typeof input.freeText === 'string') answer.freeText = input.freeText;
+    if (['accept', 'decline', 'cancel'].includes(input.action)) answer.action = input.action;
+    if (Object.keys(answer).length === 0) throw controlled(CODE.INVALID_INPUT);
+    const res = await callSession('resolveInteraction', {
+      sessionId, interactionId: reqString(input.interactionId), answer, requestId: reqString(task.requestId),
+    });
+    const status = res?.status === 'accepted' || res?.status === 'stale' ? res.status : 'unknown';
+    return { status, interactionId: input.interactionId, requestId: task.requestId, session: toHostSessionRef(sessionId) };
+  }
+
+  async function runFlag(task, input, method, field) {
+    const sessionId = toSessionId(reqString(input.session));
+    if (typeof input[field] !== 'boolean') throw controlled(CODE.INVALID_INPUT);
+    const res = await callSession(method, { sessionId, [field]: input[field], requestId: reqString(task.requestId) });
+    return mutationOf(task, res, sessionId);
+  }
+
+  // toast：宿主系统通知（标题由宿主加插件名前缀；窗口在前台、限额、关了通知时不弹，返回原因）。
+  async function runToast(input) {
+    if (typeof ctx?.notifications?.show !== 'function') throw controlled('unsupported');
+    const title = clip(reqString(input.title), 64);
+    const body = clip(reqString(input.body), 240);
+    let res;
+    try {
+      res = await ctx.notifications.show({ title, body });
+    } catch (err) {
+      throw asSessionError(err?.code);
+    }
+    const reasons = ['muted', 'rate-limited', 'disabled', 'focused', 'unsupported'];
+    return {
+      shown: res?.shown === true,
+      ...(typeof res?.reason === 'string' && reasons.includes(res.reason) ? { reason: res.reason } : {}),
+    };
+  }
+
   function waitOperationOf(op) {
     if (!op || typeof op !== 'object') throw controlled(CODE.INVALID_INPUT);
     const commandId = optString(op.commandId);
@@ -782,6 +1009,18 @@ export function createBridge(ctx, options = {}) {
         return runRename(task, input);
       case 'wait':
         return runWait(input);
+      case 'interrupt':
+        return runInterrupt(task, input);
+      case 'open':
+        return runOpen(input);
+      case 'answer':
+        return runAnswer(task, input);
+      case 'archive':
+        return runFlag(task, input, 'setSessionArchived', 'archived');
+      case 'pin':
+        return runFlag(task, input, 'setSessionPinned', 'pinned');
+      case 'toast':
+        return runToast(input);
       default:
         throw controlled(CODE.UNKNOWN_ACTION);
     }
@@ -845,7 +1084,8 @@ export function createBridge(ctx, options = {}) {
       cfg,
       '/bridge/hello',
       {
-        host: HOST_NAME, bridgeId: BRIDGE_ID, version: PLUGIN_VERSION, capabilities: CAPABILITIES, role: ROLE,
+        host: HOST_NAME, bridgeId: BRIDGE_ID, version: PLUGIN_VERSION, capabilities: CAPABILITIES,
+        actions: declaredActions(), events: declaredEvents(),
         ...(Number.isInteger(core.hostPid) && core.hostPid > 0 ? { hostPid: core.hostPid } : {}),
       },
       timings.helloTimeoutMs,
@@ -951,6 +1191,170 @@ export function createBridge(ctx, options = {}) {
     ).catch((err) => logWarn(`event-send-failed code=${err?.code ?? CODE.INTERNAL}`));
   }
 
+  // ---- 0.4.0 交互订阅：审批 / 提问逐条上报 ----------------------------------
+  function disposeInteractions(sessionId) {
+    const entry = core.interactionSubs.get(sessionId);
+    if (!entry) return;
+    core.interactionSubs.delete(sessionId);
+    try {
+      entry.sub?.dispose?.();
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  function onInteractions(sessionId, entry, ev) {
+    if (core.interactionSubs.get(sessionId) !== entry) return;
+    const list = (Array.isArray(ev?.interactions) ? ev.interactions : []).filter((i) => INTERACTION_KIND[i?.kind]);
+    const first = !entry.live;
+    entry.live = true;
+    entry.latest = ev;
+    entry.usedAt = Date.now();
+    const current = new Set();
+    for (const i of list) {
+      const id = typeof i.interactionId === 'string' ? i.interactionId : null;
+      if (!id) continue;
+      current.add(id);
+      if (entry.ids.has(id)) continue;
+      // 订阅刚建好、列表那边已经为这次等处理报过：第一份快照里的不再重报。
+      if (first && entry.listReported) continue;
+      logInfo(`event ${EVENT_TYPES.SESSION_NEEDS_ATTENTION} interaction`);
+      reportEvent(EVENT_TYPES.SESSION_NEEDS_ATTENTION, sessionId, {
+        kind: INTERACTION_KIND[i.kind], interactionId: id.slice(0, 200),
+      });
+    }
+    entry.ids = current;
+  }
+
+  /** 给在跑 / 等处理的会话挂交互订阅（最多 8 个，最久没动的先退订）；订阅不了的记下不再试。 */
+  function ensureInteractions(sessionId) {
+    if (typeof ctx.sessions?.onDidChangeInteractions !== 'function') return null;
+    if (core.noInteractions.has(sessionId)) return null;
+    const existing = core.interactionSubs.get(sessionId);
+    if (existing) {
+      existing.usedAt = Date.now();
+      return existing;
+    }
+    while (core.interactionSubs.size >= MAX_INTERACTION_SUBS) {
+      let oldest = null;
+      for (const [id, e] of core.interactionSubs) if (!oldest || e.usedAt < oldest[1].usedAt) oldest = [id, e];
+      disposeInteractions(oldest[0]);
+    }
+    const entry = { sub: null, ids: new Set(), latest: null, live: false, listReported: false, usedAt: Date.now() };
+    core.interactionSubs.set(sessionId, entry);
+    try {
+      entry.sub = ctx.sessions.onDidChangeInteractions(
+        { sessionId },
+        (ev) => {
+          try {
+            onInteractions(sessionId, entry, ev);
+          } catch {
+            logWarn('interactions-event-handling-failed');
+          }
+        },
+        (err) => {
+          // 不在插件项目里（forbidden / not-declared…）或会话没了：退订，之后照旧按列表状态报。
+          if (core.interactionSubs.get(sessionId) === entry) core.interactionSubs.delete(sessionId);
+          const code = typeof err?.code === 'string' && HOST_SESSION_ERROR_CODES.has(err.code) ? err.code : CODE.INTERNAL;
+          if (code !== 'timeout' && code !== 'unavailable' && code !== 'busy') core.noInteractions.add(sessionId);
+          logWarn(`interactions-subscription-ended code=${code}`);
+        },
+      );
+    } catch {
+      core.interactionSubs.delete(sessionId);
+      core.noInteractions.add(sessionId);
+      logWarn('interactions-subscribe-failed');
+      return null;
+    }
+    return entry;
+  }
+
+  /** 交互订阅还活着就由它报，列表的 needs_attention 不再重复报。 */
+  function interactionsLive(sessionId) {
+    return core.interactionSubs.get(sessionId)?.live === true;
+  }
+
+  function pendingInteractionsOf(sessionId) {
+    const entry = core.interactionSubs.get(sessionId);
+    if (!entry?.live) return null;
+    const list = Array.isArray(entry.latest?.interactions) ? entry.latest.interactions : [];
+    return list.filter((i) => INTERACTION_KIND[i?.kind]).length;
+  }
+
+  /** read --interactions：有活着的订阅用它的最新快照；没有就临时订阅等第一份。 */
+  async function interactionsOf(sessionId) {
+    if (typeof ctx.sessions?.onDidChangeInteractions !== 'function') throw controlled('unsupported');
+    const live = core.interactionSubs.get(sessionId);
+    if (live?.live) {
+      live.usedAt = Date.now();
+      return live.latest;
+    }
+    return new Promise((resolve, reject) => {
+      let sub = null;
+      let done = false;
+      const finish = (fn, arg) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try {
+          sub?.dispose?.();
+        } catch {
+          /* 忽略 */
+        }
+        fn(arg);
+      };
+      const timer = setTimeout(() => finish(reject, controlled('timeout')), timings.interactionsTimeoutMs);
+      try {
+        sub = ctx.sessions.onDidChangeInteractions(
+          { sessionId },
+          (ev) => finish(resolve, ev),
+          (err) => finish(reject, asSessionError(err?.code)),
+        );
+        if (done) sub?.dispose?.();
+      } catch (err) {
+        finish(reject, asSessionError(err?.code));
+      }
+    });
+  }
+
+  // ---- 0.4.0 用户输入与原生会话间消息 ----------------------------------------
+  const scanning = new Set();
+  async function scanInputs(sessionId) {
+    if (typeof ctx.sessions?.readRows !== 'function' || scanning.has(sessionId)) return;
+    scanning.add(sessionId);
+    let timer;
+    try {
+      const res = await Promise.race([
+        ctx.sessions.readRows({ sessionId, limit: 50 }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timings.inputRowsTimeoutMs); }),
+      ]);
+      const after = core.inputSeen.get(sessionId);
+      const r = classifyInputRows(res?.rows, { after: after ?? null, since: core.startedAt });
+      if (r.maxRowId !== null) core.inputSeen.set(sessionId, r.maxRowId);
+      for (const from of r.peers) {
+        reportEvent(EVENT_TYPES.PEER_MESSAGE, sessionId, { from: toHostSessionRef(from) });
+      }
+      if (r.user) {
+        let focused = false;
+        try {
+          const visible = typeof ctx.workbench?.visibleSessions === 'function' ? await ctx.workbench.visibleSessions() : [];
+          focused = Array.isArray(visible) && visible.some((v) => v?.sessionId === sessionId && v.focused === true);
+        } catch {
+          focused = false;
+        }
+        reportEvent(EVENT_TYPES.USER_INPUT, sessionId, {
+          ...(r.user.inputOrigin ? { inputOrigin: r.user.inputOrigin } : {}),
+          ...(focused ? { focused: true } : {}),
+        });
+      }
+    } catch {
+      logWarn('input-rows-unavailable');
+    } finally {
+      clearTimeout(timer);
+      scanning.delete(sessionId);
+    }
+  }
+
   function handleListEvent(ev) {
     if (!ev || typeof ev !== 'object') return;
     if (ev.kind === 'snapshot') {
@@ -958,7 +1362,10 @@ export function createBridge(ctx, options = {}) {
       const rows = Array.isArray(ev.sessions) ? ev.sessions : [];
       for (const row of rows) {
         const id = rowSessionId(row);
-        if (id) core.baseline.set(id, typeof row.status === 'string' ? row.status : 'unknown');
+        if (!id) continue;
+        const status = typeof row.status === 'string' ? row.status : 'unknown';
+        core.baseline.set(id, status);
+        if (status === 'running' || status === 'needs_attention') ensureInteractions(id);
       }
       return; // 首个 snapshot 仅建基线，不报事件
     }
@@ -970,7 +1377,17 @@ export function createBridge(ctx, options = {}) {
         const prev = core.baseline.get(id);
         const next = typeof row.status === 'string' ? row.status : 'unknown';
         core.baseline.set(id, next);
+        if (prev !== next && (next === 'running' || next === 'needs_attention')) {
+          const entry = ensureInteractions(id);
+          // 新一轮开始：看看是谁让它动起来的（用户亲手输入 / 别的会话发来）。
+          if (next === 'running') void scanInputs(id);
+          if (next === 'needs_attention' && entry && !entry.live) entry.listReported = true;
+        }
+        if (prev !== next && next === 'idle' && prev !== undefined) void scanInputs(id);
         const type = transitionEvent(prev, next);
+        if (type === EVENT_TYPES.SESSION_NEEDS_ATTENTION && interactionsLive(id)) {
+          continue; // 交互订阅逐条报，列表这边不重复
+        }
         if (type) {
           logInfo(`event ${type}`);
           if (type === EVENT_TYPES.SESSION_IDLE && typeof ctx.sessions?.readRows === 'function') {
@@ -988,7 +1405,12 @@ export function createBridge(ctx, options = {}) {
             : typeof ref === 'string' && ref
               ? toSessionId(ref)
               : null;
-        if (id) core.baseline.delete(id); // removed 清基线
+        if (id) {
+          core.baseline.delete(id); // removed 清基线
+          core.inputSeen.delete(id);
+          core.noInteractions.delete(id);
+          disposeInteractions(id);
+        }
       }
     }
   }
@@ -1040,6 +1462,7 @@ export function createBridge(ctx, options = {}) {
       }
       core.subscription = null;
     }
+    for (const id of [...core.interactionSubs.keys()]) disposeInteractions(id);
     if (core.heartbeat) {
       clearInterval(core.heartbeat);
       core.heartbeat = null;
@@ -1071,6 +1494,7 @@ export function createBridge(ctx, options = {}) {
         inFlight: core.inFlight,
         loopSettled: core.loopSettled,
         baselineSize: core.baseline.size,
+        interactionSubs: core.interactionSubs.size,
       };
     },
   };

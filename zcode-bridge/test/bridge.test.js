@@ -88,14 +88,14 @@ function rowOf(sessionId, status, extra = {}) {
 
 // ---- 03.1 清单 ----------------------------------------------------------------
 
-test('03.1+票04 清单与本地市场：0.3.11、fullAccess、rows:4，三处版本一致', () => {
+test('03.1+票04 清单与本地市场：0.4.0、fullAccess、notifications、rows:4，三处版本一致', () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8'),
   );
   assert.equal(manifest.name, 'msgbox-bridge');
-  assert.equal(manifest.version, '0.3.11');
+  assert.equal(manifest.version, '0.4.0');
   assert.equal(manifest.extension.main, 'extension.mjs');
-  assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
+  assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write', 'sessions.fullAccess', 'notifications']);
   // 依据：上游 EXTENSION_PROTOCOL_VERSIONS = { sessions:1, rows:4 }；isProtocolCompatible
   // 要求清单声明等于当前版本（或缺省），声明 rows:1 会在真机网关报 incompatible，
   // 使走 rows 协议的 sessions.setPermissionMode（msgbox mode）失败。故 rows 必须为 4。
@@ -110,12 +110,12 @@ test('03.1+票04 清单与本地市场：0.3.11、fullAccess、rows:4，三处�
   assert.equal(market.name, 'msgbox-local');
   const entry = market.plugins.find((p) => p.name === 'msgbox-bridge');
   assert.ok(entry, 'marketplace lists msgbox-bridge');
-  assert.equal(entry.version, '0.3.11');
+  assert.equal(entry.version, '0.4.0');
   assert.equal(entry.source, './plugins/msgbox-bridge');
 
   // 桥内报告版本与清单一致。
   const extSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'extension.mjs'), 'utf8');
-  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.3.11['"]/);
+  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.4.0['"]/);
 });
 
 // ---- 03.2 连接生命周期 ----------------------------------------------------------
@@ -127,10 +127,15 @@ test('03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→r
     const bridgeRow = env.hub.hub.getBridge('zcode-bridge');
     assert.equal(bridgeRow.online, true);
     assert.equal(bridgeRow.host, 'zcode');
-    assert.equal(bridgeRow.version, '0.3.11');
-    assert.equal(bridgeRow.role, 'builder');
-    // hosts 报告 = 清单声明的能力（非已授权状态）；fullAccess 声明后仍需重新授权。
-    assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write', 'sessions.fullAccess']);
+    assert.equal(bridgeRow.version, '0.4.0');
+    assert.equal(bridgeRow.role, null, '0.4.0 不再报角色');
+    // hosts 报告 = 清单声明的能力（非已授权状态）；fullAccess / notifications 声明后仍需重新授权。
+    assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write', 'sessions.fullAccess', 'notifications']);
+    assert.deepEqual(bridgeRow.actions, [
+      'projects', 'models', 'list', 'read', 'create', 'send', 'mode', 'rename', 'wait',
+      'interrupt', 'open', 'answer', 'archive', 'pin', 'toast',
+    ]);
+    assert.deepEqual(bridgeRow.events, ['events.idle', 'events.attention', 'events.interactions', 'events.userInput', 'events.peer']);
 
     const task = env.hub.hub.submitTask({
       host: 'zcode',
