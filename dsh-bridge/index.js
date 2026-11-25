@@ -398,7 +398,7 @@ export function createBridge(ctx, options = {}) {
   async function runRead(input) {
     const sessionId = toSessionId(input.session);
     const view = input.view ?? 'state';
-    if (view === 'shapes') {
+    if (view === 'shapes' || view === 'activity') {
       // 调试：最近观察到的宿主事件形状（只结构字段），看真机字段用。
       return { recent: core.recent.filter((r) => !input.session || r.session === sessionId).slice(-50) };
     }
