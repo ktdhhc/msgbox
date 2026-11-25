@@ -1,4 +1,4 @@
-// msgbox-dsh-bridge 0.2.0 — DeepSeek Harness (dsh) 桌面端里的 msgbox 桥，对接 msgbox 0.4.0 hub。
+// dsh-msgbox 0.2.0 — DeepSeek Harness (dsh) 桌面端里的 msgbox 桥，对接 msgbox 0.4.0 hub。
 //
 // 形态同 zcode-bridge：插件和 dsh 宿主跑在同一个 Node 进程里，读
 // %USERPROFILE%\.msgbox\hub.json 主动连本机 hub（hello / 长轮询 pull / result / event），
@@ -38,7 +38,7 @@ import {
 } from './hub.js';
 import { createTools, mountTools } from './tools.js';
 
-export const name = 'msgbox-dsh-bridge';
+export const name = 'dsh-msgbox';
 export const inject = ['sessionController'];
 
 export const VERSION = '0.2.0';
@@ -130,8 +130,8 @@ export function createBridge(ctx, options = {}) {
   const configPath = options.configPath ?? defaultConfigPath();
   const log = options.logger
     ?? fileLogger(options.logFile, { mirror: ctx.logger && typeof ctx.logger.info === 'function' ? ctx.logger : undefined });
-  const info = (m) => { try { log.info(`[msgbox-dsh] ${m}`); } catch { /* ignore */ } };
-  const warn = (m) => { try { log.warn(`[msgbox-dsh] ${m}`); } catch { /* ignore */ } };
+  const info = (m) => { try { log.info(`[dsh-msgbox] ${m}`); } catch { /* ignore */ } };
+  const warn = (m) => { try { log.warn(`[dsh-msgbox] ${m}`); } catch { /* ignore */ } };
 
   const core = {
     started: false,
@@ -764,12 +764,12 @@ export function apply(ctx) {
   ctx.effect(() => {
     bridge.start();
     return () => bridge.stop();
-  }, 'msgbox-dsh-bridge: hub loop');
+  }, 'dsh-msgbox: hub loop');
   // 给模型的工具和纪律放在子插件里：tools / systemPrompt 不在时只是没有工具，桥照样跑。
   try {
     const tools = createTools({ sessionOf: (agent) => bridge.sessionOf(agent) });
     ctx.plugin({
-      name: 'msgbox-dsh-bridge-tools',
+      name: 'dsh-msgbox-tools',
       inject: ['tools', 'systemPrompt'],
       apply(inner) {
         mountTools(inner, { tools, log: { info: bridge.info, warn: bridge.warn } });

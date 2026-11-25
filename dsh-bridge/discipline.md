@@ -1,6 +1,6 @@
 # msgbox：hub 使用与沟通纪律（DeepSeek Harness）
 
-这份正文由 msgbox-dsh-bridge 作为系统提示词的一节注入每个 dsh 会话。两行标记之间与
+这份正文由 dsh-msgbox 作为系统提示词的一节注入每个 dsh 会话。两行标记之间与
 `docs/prompts/hub-discipline.md` 逐字一致（`dsh-bridge/test` 会检查）；只有最后“怎么调用”一段是 dsh 自己的。
 
 <!-- msgbox-discipline:begin -->
