@@ -2,6 +2,12 @@
   "name": "dsh-msgbox",
   "version": "0.2.0",
   "description": "msgbox hub bridge for DeepSeek Harness (dsh) Desktop",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "msgbox"
+  ],
   "type": "module",
   "main": "index.js",
   "files": [
