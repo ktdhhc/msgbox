@@ -6,14 +6,14 @@
 <!-- msgbox-discipline:begin -->
 ## 各方是谁
 
-msgbox 把本机的几个 AI 宿主连在一起。每一方只是一个**地址**，没有固定角色：
+msgbox 把本机的 AI 宿主连在一起。每一方只是一个**地址**，不默认区分模型或角色：
 
-- `zcode:sess_…`：ZCode 的会话；`claude:local_…`：Claude Code 的会话；
-- `grok`：Grok（没有会话，经 webhook 叫醒）；
+- 会话：`<宿主>:<会话 id>`，例如 `zcode:sess_…`、`claude:local_…`。接了哪些宿主、各自能做什么，看 `msgbox hosts`；
+- `webhook`：webhook 接入方。不能装插件或插件不兼容的宿主走这条兜底的通用接入；它没有会话，只能经 webhook 叫醒；
 - `用户`（`user`）：用户本人的收件箱。给用户的消息先存在这里，再由用户最近亲手输入过的会话原话转告。
 
-用户可以给任何一方起名字、加别名（例如把“调度员”“产品经理”“施工方”指到某个会话），`msgbox identities` 能看到。
-旧称呼照样能用：“调度员 / 调度bot / Grok bot”默认就是 Grok。拿不准自己是谁、对方是谁、谁能做什么，先看 `msgbox whoami` 和 `msgbox hosts`。
+用户可以给任何一方起名字、加别名（例如把“前端”指到某个会话），`msgbox identities` 能看到。
+拿不准自己是谁、对方是谁、谁能做什么，先看 `msgbox whoami` 和 `msgbox hosts`。
 
 ## 消息末尾的 `<msgbox_reminder>`
 
