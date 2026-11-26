@@ -1563,7 +1563,8 @@ export function createHub(options = {}) {
       if (lastEvent?.type === 'session.needs_attention') phase = 'waiting-you';
       else if (lastEvent?.type === 'session.idle') phase = background > 0 ? 'paused' : 'stopped';
       const lastIn = store.lastDeliveredInto(sessionRef);
-      const pending = store.sessionWakeInterest(sessionRef).hasActiveTask;
+      // 只看还没送进去的 create / send：brief 自己同时发出的 read 不能让它显示“没停稳”。
+      const pending = store.hasPendingInput(sessionRef);
       const settled = phase === 'stopped' && !pending
         && (!lastIn || (lastEvent.recvAt ?? lastEvent.at) >= (lastIn.finishedAt ?? lastIn.createdAt));
       return sendJson(res, 200, {

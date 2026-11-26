@@ -1281,6 +1281,13 @@ export class Store {
    * idle 叫醒门槛：该会话有 queued/claimed 任务 ∨ 有 awaitingIdle ∨ 在关注
    * 列表，三者任一成立即应叫醒；全部不成立则不叫醒。
    */
+  /** 有没有还没送进这个会话的输入（排队或已领取的 create / send）；读会话之类的任务不算。 */
+  hasPendingInput(sessionRef) {
+    return Boolean(this.db
+      .prepare(`SELECT 1 FROM tasks WHERE sessionRef = ? AND status IN (?, ?) AND action IN ('create', 'send') LIMIT 1`)
+      .get(sessionRef, STATUS.QUEUED, STATUS.CLAIMED));
+  }
+
   sessionWakeInterest(sessionRef) {
     const active = this.db
       .prepare(

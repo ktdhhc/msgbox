@@ -235,6 +235,9 @@ test('停稳：送进去的消息之后出现 idle 且后台为 0 才算；还�
     assert.equal(s.settled, true);
     bridge.stop();
     await flush();
+    // 读会话的任务（brief 会同时发出两条 read）排着也算停稳。
+    await ctx.post('/api/call', { host: 'zcode', action: 'read', input: { session: 'zcode:s1' }, waitMs: 0 });
+    assert.equal((await state('zcode:s1')).settled, true, '排着的 read 不影响停稳');
     await ctx.post('/api/call', { host: 'zcode', action: 'send', input: { session: 'zcode:s1', prompt: 'x' }, waitMs: 0 });
     assert.equal((await state('zcode:s1')).settled, false, '还有排队的消息');
   } finally {
