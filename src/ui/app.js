@@ -162,7 +162,7 @@ async function loadTitles(hosts) {
       const r = await api('/api/call', { method: 'POST', body: JSON.stringify({ host, action: 'list', input: { limit: 200 }, waitMs: 8000 }) });
       for (const s of r.result?.sessions || []) {
         const ref = typeof s.session === 'string' ? s.session : s.session?.sessionId ? `${host}:${s.session.sessionId}` : null;
-        if (ref) titles.set(ref, { title: s.title, status: s.status, at: Date.now() });
+        if (ref) titles.set(ref, { title: s.title, status: s.status, at: Date.now(), updatedAt: Date.parse(s.updatedAt) || null });
       }
     } catch { /* 桥离线时只显示会话 id */ }
   }
@@ -376,7 +376,11 @@ function phaseOf(ref, data) {
     if (live.status === 'needs_attention') return ['等你处理', 'red', '宿主报告会话在等审批/提问'];
     if (live.status === 'idle') {
       if (hub?.phase === 'paused' && bg > 0) return [`暂停 · 后台 ${bg}`, 'amber', '主 agent 停下了，后台任务还没回来'];
-      return ['已停下', 'green', '宿主报告会话空闲'];
+      // 读不到后台任务数（不在插件项目里的会话读不了会话记录）：停下后会话还在变化，多半是后台任务在跑。
+      if (bg == null && live.updatedAt && hub?.at && live.updatedAt > hub.at + 10000 && live.at - live.updatedAt < 90000) {
+        return ['暂停 · 后台在跑', 'amber', `主 agent 停下了，但会话 ${Math.max(0, Math.round((live.at - live.updatedAt) / 1000))} 秒前还在变化，多半是后台任务在跑（这个会话读不到后台任务数）`];
+      }
+      return ['已停下', 'green', bg == null ? '宿主报告会话空闲（这个会话读不到后台任务数）' : '宿主报告会话空闲'];
     }
   }
   if (!hub || hub.phase === 'unknown') return ['未知', '', '还没收到它的停下事件'];
@@ -386,7 +390,7 @@ function phaseOf(ref, data) {
   }
   if (hub.phase === 'waiting-you') return ['等你处理', 'red', '最近一次是等审批/提问'];
   if (hub.phase === 'paused') return [`暂停 · 后台 ${bg}`, 'amber', '主 agent 停下了，后台任务还没回来'];
-  return ['已停下', 'green', '最近一次停下时没有后台任务'];
+  return ['已停下', 'green', bg == null ? '最近一次停下（读不到后台任务数）' : '最近一次停下时没有后台任务'];
 }
 
 function subText(list) {

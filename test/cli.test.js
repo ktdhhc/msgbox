@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { startHub, createClock } from './helpers/hub.js';
 import { startFakeBridge } from './helpers/fake-bridge.js';
 import { createBridge } from '../zcode-bridge/plugins/msgbox-bridge/extension.mjs';
+import { stillChanging } from '../src/cli.js';
 import { createFakeCtx } from '../zcode-bridge/test/helpers/fake-ctx.mjs';
 
 // hub 在 send/create 正文末尾附身份说明（roles.js）；断言调用方正文原样在前。
@@ -1490,6 +1491,42 @@ test('brief：合成摘要、hub 状态与会话动态；停下等后台为 paus
   } finally {
     await env.stop();
   }
+});
+
+test('brief：读不到后台数、停下后会话还在变化，推断为后台在跑（paused），否则 stopped', async () => {
+  let updatedAt = new Date().toISOString();
+  const env = await startCliEnv({
+    handlers: {
+      read: (task) => (task.input.view === 'summary'
+        ? { ok: true, result: { view: 'summary', summary: { title: 'H2', status: 'idle', updatedAt } } }
+        : { ok: false, result: { error: 'not-granted' } }),
+    },
+  });
+  try {
+    await env.ctx.post('/bridge/event', { bridgeId: 'bridge-fake', events: [{ type: 'session.idle', session: 'zcode:sess_h2', at: Date.now() - 600_000 }] });
+    let j = parseSingleJson(await runCli(['brief', 'zcode:sess_h2'], { dataDir: env.dataDir }));
+    assert.equal(j.ok, true, JSON.stringify(j));
+    assert.equal(j.background, null);
+    assert.equal(j.phase, 'paused');
+    assert.match(j.hint, /多半是后台任务在跑/);
+
+    updatedAt = new Date(Date.now() - 300_000).toISOString();
+    j = parseSingleJson(await runCli(['brief', 'zcode:sess_h2'], { dataDir: env.dataDir }));
+    assert.equal(j.phase, 'stopped');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('stillChanging：只在空闲、停下 10 秒后还在变、离现在不到 90 秒时为真', () => {
+  const now = 10_000_000;
+  assert.equal(stillChanging({ status: 'idle', updatedAt: now - 5_000, stoppedAt: now - 600_000, now }), true);
+  assert.equal(stillChanging({ status: 'idle', updatedAt: new Date(now - 5_000).toISOString(), stoppedAt: now - 600_000, now }), true);
+  assert.equal(stillChanging({ status: 'idle', updatedAt: now - 120_000, stoppedAt: now - 600_000, now }), false, '太久没变');
+  assert.equal(stillChanging({ status: 'idle', updatedAt: now - 5_000, stoppedAt: now - 8_000, now }), false, '停下时顺带的更新');
+  assert.equal(stillChanging({ status: 'running', updatedAt: now - 5_000, stoppedAt: now - 600_000, now }), false);
+  assert.equal(stillChanging({ status: 'idle', updatedAt: 'u1', stoppedAt: now - 600_000, now }), false);
+  assert.equal(stillChanging({ status: 'idle', updatedAt: now - 5_000, stoppedAt: undefined, now }), false);
 });
 
 test('brief：没有 activity 的宿主（Claude）用 hub 记下的后台数与最近事件文本', async () => {
