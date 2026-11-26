@@ -375,7 +375,7 @@ function phaseOf(ref, data) {
   const liveNewer = trusted && live.at && live.at >= (hub?.at ?? 0);
   const bg = hub?.background;
   // 0.4.4：对不上结束记录、又不是最近一轮启动的后台命令，可能已在会话忙时结束（ZCode 不留痕迹），不算在跑，只在提示里说。
-  const unsureNote = hub?.unsure > 0 ? `；另有 ${hub.unsure} 个较早的后台命令看不出是否已结束，没算进去` : '';
+  const unsureNote = hub?.unsure > 0 ? `；另有 ${hub.unsure} 个较早的后台命令没找到结束记录（多半已在会话忙时结束），没算进去` : '';
   if (liveNewer) {
     if (live.status === 'running') return ['在跑', 'blue', '宿主报告主 agent 正在运行'];
     if (live.status === 'needs_attention') return ['等你处理', 'red', '宿主报告会话在等审批/提问'];

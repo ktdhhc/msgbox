@@ -1486,6 +1486,13 @@ test('0.4.4 后台命令按任务 id 对上结束记录；更早一轮启动又�
   ];
   const s = summarizeRows(rows, { now });
   assert.equal(s.background, 2);
+  // 自动转后台、用户手动转后台的说法也认得出 id。
+  const { bgTaskIdOf } = await import('../plugins/msgbox-bridge/extension.mjs');
+  for (const [text, id] of [
+    ['Command exceeded the timeout and was moved to the background with ID: exec_g.', 'exec_g'],
+    ['Command was moved to the background (ID: exec_h).', 'exec_h'],
+    ['Command was manually backgrounded by user with ID: exec_i', 'exec_i'],
+  ]) assert.equal(bgTaskIdOf({ output: { text } }), id);
   assert.equal(s.backgroundUnsure, 1);
   // TaskOutput 还在跑时不算结束。
   const stillRunning = rows.map((r) => (r.rowId === 8 ? { ...r, output: { display: { kind: 'task_output', taskStatus: 'running' } } } : r));

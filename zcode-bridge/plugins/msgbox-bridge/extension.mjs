@@ -307,8 +307,10 @@ export async function readRowsDeep(readRows, sessionId, {
 const AGENT_LAUNCH_TOOLS = new Set(['Agent', 'Task']);
 
 // 后台命令的任务 id：ZCode 只写在启动行的输出文字里（“Command running in background with ID: exec_…”），
-// 结构字段里没有；结束回流的 turnHeader 带同一个 id（originMeta.workId）。
-const BG_ID_RE = /running in background with ID:\s*([A-Za-z0-9_-]{1,80})/;
+// 结构字段里没有；结束回流的 turnHeader 带同一个 id（originMeta.workId）。三种说法（bash-model-content.ts）：
+// 主动后台“running in background with ID: X”、自动转后台“moved to the background with ID: X / (ID: X)”、
+// 用户手动转后台“manually backgrounded by user with ID: X”。
+const BG_ID_RE = /(?:background with ID:|background \(ID:|backgrounded by user with ID:)\s*([A-Za-z0-9_-]{1,80})/;
 const STOP_TOOLS = new Set(['TaskStop', 'KillShell', 'KillBash']);
 const OUTPUT_TOOLS = new Set(['TaskOutput', 'BashOutput']);
 const taskIdOfInput = (r) => {
