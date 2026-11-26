@@ -50,7 +50,7 @@ const WAKE = {
   'debounced': ['合并', 'blue', '60 秒内同会话同类事件已推过一次，合并'],
   'queued': ['推送失败，排队重试', 'red', '推给 webhook 接入方 失败，正在退避重试'],
   'gave-up': ['推送放弃', 'red', '重试用尽或超过 24 小时，没送到 webhook 接入方'],
-  'unconfigured': ['未配置 webhook', 'red', 'hub 没有 webhook 接入方 的 webhook 地址/密钥，只记录不推送'],
+  'unconfigured': ['只记录', '', '没接入 webhook（它只是可选的一种接入方式），这条事件只记录、不推送'],
   'no-session': ['无会话', '', '事件没带会话，无法匹配订阅'],
   'type-not-wake': ['不叫醒类', '', '桥上下线这类事件从不叫醒'],
   'internal': ['内部错误', 'red', 'hub 决策时出错，看 hub 日志'],
@@ -166,7 +166,7 @@ async function loadTitles(hosts) {
     } catch { /* 桥离线时只显示会话 id */ }
   }
 }
-const HOST_LABEL = { zcode: 'ZCode', claude: 'Claude', webhook: 'Webhook', user: '用户' };
+const HOST_LABEL = { zcode: 'ZCode', claude: 'Claude', dsh: 'DSH', webhook: 'Webhook', user: '用户' };
 const HELD_REASON = { hop: '同一条对话链跳数到上限', pair: '两个会话短时间来回太多', rate: '一个会话短时间发得太多' };
 const hostOf = (ref) => (ref ? ref.split(':')[0] : null);
 function hostTag(host) {
@@ -286,9 +286,9 @@ function dispatcherState(data) {
   const woke = data.events.find((e) => e.wake === 'woke' || e.wake === 'woke-retry' || e.wake === 'stale-woke');
   const failing = data.events.find((e) => e.wake === 'queued' || e.wake === 'gave-up');
   const failedLater = failing && (!woke || failing.id > woke.id);
-  if (!data.webhookConfigured) return { ok: false, chip: chip('webhook 未配置', 'red', '只记录事件，不会叫醒 webhook 接入方'), woke };
-  if (failedLater) return { ok: false, chip: chip('最近推送失败', 'red', WAKE[failing.wake][2]), woke };
-  return { ok: true, chip: chip('可叫醒', 'green', 'webhook 已配置，最近没有推送失败'), woke };
+  if (!data.webhookConfigured) return { dot: 'idle', chip: chip('未接入', '', '可选的接入方式：给不能装插件的宿主用。没接入时事件照常记录'), woke, off: true };
+  if (failedLater) return { dot: 'off', chip: chip('最近推送失败', 'red', WAKE[failing.wake][2]), woke };
+  return { dot: 'on', chip: chip('已接入', 'green', 'webhook 已配置，最近没有推送失败'), woke };
 }
 
 function partyCounts(data, p) {
@@ -326,11 +326,10 @@ function renderParties(data) {
     const named = h.identities?.length ? el('div', { class: 'aliases' }, '名字：' + h.identities.join('、')) : null;
     if (h.via === 'webhook') {
       const st = dispatcherState(data);
-      box.append(partyButton(h.host, 'dispatcher',
-        el('div', { class: 'name' }, el('span', { class: 'dot ' + (st.ok ? 'on' : 'off') }), hostTag(h.host), h.name, st.chip),
-        el('div', { class: 'aliases' }, '别名：' + h.aliases.slice(0, 4).join('、')),
+      box.append(partyButton(h.host, '',
+        el('div', { class: 'name' }, el('span', { class: 'dot ' + st.dot }), hostTag(h.host), h.name, st.chip),
         named,
-        el('div', { class: 'sub' }, st.woke ? '最近叫醒 ' + ago(st.woke.at, data.now) + '（#' + st.woke.id + '）' : '最近没有叫醒过'),
+        el('div', { class: 'sub' }, st.off ? '给不能装插件的宿主用，需要时再配' : st.woke ? '最近叫醒 ' + ago(st.woke.at, data.now) + '（#' + st.woke.id + '）' : '最近没有叫醒过'),
         el('div', { class: 'sub' }, partyCounts(data, h.host))));
       continue;
     }
@@ -350,7 +349,7 @@ function renderParties(data) {
   const u = data.user || {};
   box.append(el('div', { class: 'party', style: 'cursor:default' },
     el('div', { class: 'name' }, el('span', { class: 'host user' }, '用户'), '你'),
-    el('div', { class: 'sub' }, u.lastInput ? '最近在 ' + addrName(u.lastInput) + ' 输入（' + ago(u.lastInputAt, data.now) + '）' : '24 小时内没在会话里输入过：给你的消息由 webhook 接入方 转告')));
+    el('div', { class: 'sub' }, u.lastInput ? '最近在 ' + addrName(u.lastInput) + ' 输入（' + ago(u.lastInputAt, data.now) + '）' : (data.webhookConfigured ? '24 小时内没在会话里输入过：给你的消息由 webhook 接入方转告' : '24 小时内没在会话里输入过：给你的消息先留在“给你的”里'))));
 }
 
 function partyLabel(data) {
@@ -411,7 +410,8 @@ function renderSessions(data) {
       class: `clickable ${selected === ref ? 'selected' : ''}`,
       onclick: () => { selected = ref; page.events = 0; $('sessionFilter').value = ref; showTab('events'); render(); },
     },
-    el('td', {}, sessionLabel(ref)),
+    el('td', {}, sessionLabel(ref), (data.identities || []).some((i) => i.target === ref) ? null
+      : el('button', { class: 'link', title: '给这个会话起个名字', onclick: (e) => { e.stopPropagation(); startIdentity({ target: ref }); } }, '起名')),
     el('td', {}, chip(pl, pc, pt)),
     el('td', {}, subText(watches.get(ref))),
     el('td', {}, wi ? el('div', {}, chip(wi[0], wi[1], wi[2]), el('div', { class: 'why' }, `#${lastWake.id} · ${ago(lastWake.at, data.now)}`)) : el('span', { class: 'why' }, '—')),
@@ -542,32 +542,252 @@ function renderInbox(data) {
   }
 }
 
-function renderIdentities(data) {
-  const ids = data.identities || [];
-  $('countIdentities').textContent = ids.length ? String(ids.length) : '';
-  const body = $('identityRows');
-  body.replaceChildren();
-  if (!ids.length) body.append(el('tr', {}, el('td', { colspan: 5, class: 'empty' }, '还没有自定义身份。')));
-  for (const i of ids) {
-    body.append(el('tr', {},
-      el('td', { class: 'title' }, i.name),
-      el('td', {}, (i.aliases || []).join('、') || '—'),
-      el('td', {}, i.target ? el('div', {}, hostTag(hostOf(i.target) || i.target), el('span', { class: 'ref' }, i.target)) : '—'),
-      el('td', { class: 'why' }, i.description || ''),
-      el('td', {},
-        el('button', { onclick: () => { $('idName').value = i.name; $('idTarget').value = i.target || ''; $('idAliases').value = (i.aliases || []).join(','); $('idDesc').value = i.description || ''; } }, '编辑'), ' ',
-        el('button', { onclick: () => act('/api/identity', { name: i.name, remove: true }) }, '删除'))));
+// ---- 身份 -------------------------------------------------------------------
+// 表单：名字 / 指向（下拉选会话或接入方，也能手动填）/ 别名 / 说明。编辑时改了名字就先存新名字、
+// 再删旧名字。删除点两下确认，不弹浏览器对话框。
+
+let editingName = null; // 正在编辑的身份原名
+let pendingDelete = null; // 等第二下确认的身份名
+let pendingTimer = null;
+let targetSig = '';
+const MANUAL = '__manual';
+const normName = (x) => String(x || '').trim().toLowerCase();
+
+/** 页面上见过的会话：事件、转发、订阅、标题缓存，再加身份已指向的会话。 */
+function knownSessions(data) {
+  const refs = new Set();
+  for (const e of data.events) if (e.sessionRef) refs.add(e.sessionRef);
+  for (const x of data.forwards || []) if (x.sessionRef) refs.add(x.sessionRef);
+  for (const w of data.watches || []) if (w.sessionRef) refs.add(w.sessionRef);
+  for (const ref of titles.keys()) refs.add(ref);
+  for (const i of data.identities || []) if (i.target && i.target.includes(':')) refs.add(i.target);
+  return [...refs].sort((a, b) => (titles.get(b)?.title ? 1 : 0) - (titles.get(a)?.title ? 1 : 0) || a.localeCompare(b));
+}
+
+function hostName(host, data) {
+  return (data.table || []).find((h) => h.host === host)?.name || HOST_LABEL[host] || host;
+}
+
+/** 指向的分组选项：[组名, [[值, 文字], …]]。 */
+function targetGroups(data) {
+  const sessions = knownSessions(data).map((ref) => {
+    const t = titles.get(ref);
+    const host = hostName(hostOf(ref), data);
+    return [ref, t?.title ? `${t.title}（${host}）` : `${ref}（${host}）`];
+  });
+  const parties = [];
+  for (const h of data.table || []) {
+    if (h.via === 'webhook') parties.push(['webhook', h.name + (data.webhookConfigured ? '' : '（未接入）')]);
+    else parties.push([h.host, `${h.name}（整个宿主，新开会话时用）`]);
+  }
+  if (!parties.some(([v]) => v === 'webhook')) parties.push(['webhook', 'Webhook 接入']);
+  parties.push(['user', '用户（你）']);
+  return [
+    ['', [['', '不指向（只是一个称呼）']]],
+    ['会话', sessions],
+    ['接入方', parties],
+    ['', [[MANUAL, '手动填地址或名字…']]],
+  ];
+}
+
+function targetHint(value, data) {
+  if (!value) return '只是一个称呼，不能用它发消息';
+  if (value === MANUAL) return '填会话地址（如 zcode:sess_…、claude:local_…）、宿主名，或另一个已有的名字';
+  if (value === 'webhook') return data.webhookConfigured ? '发给这个名字 = 交给 webhook 接入方' : '发给这个名字 = 交给 webhook 接入方（现在没接入，只记录）';
+  if (value === 'user') return '发给这个名字 = 放进“给你的”，由你最近输入的会话转告';
+  if (value.includes(':')) return '发给这个名字 = 送进这个会话';
+  return `指向整个 ${hostName(value, data)}：新开会话时可以用这个名字`;
+}
+
+/** 表格里“指向”一格：认得的显示成名字，下面一行小字是原始地址。 */
+function targetCell(target, data) {
+  if (!target) return el('span', { class: 'why' }, '不指向（只是称呼）');
+  if (target === 'webhook') return el('div', {}, hostTag('webhook'), 'Webhook 接入', data.webhookConfigured ? null : el('span', { class: 'why' }, '（未接入）'));
+  if (target === 'user') return el('div', {}, el('span', { class: 'host user' }, '用户'), '你');
+  if (!target.includes(':')) return el('div', {}, hostTag(target), hostName(target, data), el('span', { class: 'why' }, '（整个宿主）'));
+  const t = titles.get(target);
+  return el('div', {},
+    el('div', { class: 'title' }, hostTag(hostOf(target)), t?.title || el('span', { class: 'why' }, '（标题未知）')),
+    el('div', { class: 'ref' }, target));
+}
+
+function fillTargetPick(data) {
+  const pick = $('idTargetPick');
+  const groups = targetGroups(data);
+  const sig = JSON.stringify(groups);
+  if (sig === targetSig) return;
+  targetSig = sig;
+  const keep = pick.value;
+  pick.replaceChildren(...groups.map(([label, opts]) => {
+    const nodes = opts.map(([v, text]) => el('option', { value: v }, text));
+    if (!label) return nodes;
+    return opts.length ? el('optgroup', { label }, nodes) : [];
+  }).flat());
+  pick.value = keep;
+  if (pick.value !== keep) pick.value = '';
+}
+
+/** 让下拉框选中某个指向；不在列表里的放进手动框。 */
+function setTarget(value) {
+  const pick = $('idTargetPick');
+  pick.value = value || '';
+  if ((value || '') !== pick.value) {
+    pick.value = MANUAL;
+    $('idTarget').value = value;
+  } else {
+    $('idTarget').value = '';
+  }
+  syncTarget();
+}
+
+function syncTarget() {
+  const manual = $('idTargetPick').value === MANUAL;
+  $('idTarget').hidden = !manual;
+  $('idTargetHint').textContent = targetHint($('idTargetPick').value, last || { table: [] });
+}
+
+function showIdMessage(kind, text) {
+  $('idError').hidden = kind !== 'error';
+  $('idOk').hidden = kind !== 'ok';
+  if (kind === 'error') $('idError').textContent = text;
+  if (kind === 'ok') $('idOk').textContent = text;
+}
+
+function resetIdentityForm() {
+  editingName = null;
+  $('identityForm').reset();
+  for (const id of ['idName', 'idAliases', 'idTarget']) $(id).removeAttribute('aria-invalid');
+  setTarget('');
+  $('identityForm').classList.remove('editing');
+  $('idFormTitle').textContent = '新建身份';
+  $('idEditing').textContent = '';
+  $('idCancel').hidden = true;
+  $('idSave').textContent = '保存';
+}
+
+/** 打开身份页并预填表单：编辑已有身份，或从会话页“起名”过来只带指向。 */
+function startIdentity(i) {
+  resetIdentityForm();
+  if (last) fillTargetPick(last);
+  if (i.name) {
+    editingName = i.name;
+    $('idName').value = i.name;
+    $('idAliases').value = (i.aliases || []).join('，');
+    $('idDesc').value = i.description || '';
+    $('identityForm').classList.add('editing');
+    $('idFormTitle').textContent = `编辑「${i.name}」`;
+    $('idEditing').textContent = '改名字会把原来的名字换掉';
+    $('idCancel').hidden = false;
+    $('idSave').textContent = '保存修改';
+  }
+  setTarget(i.target || '');
+  showIdMessage(null);
+  showTab('identities');
+  $('identityForm').scrollIntoView({ block: 'nearest' });
+  $('idName').focus();
+}
+
+/** 本地先查一遍：名字、别名不能和别的身份撞。返回错误文字或 null。 */
+function checkIdentity(body) {
+  if (!body.name) return ['idName', '名字不能为空'];
+  if ([...body.name].length > 40) return ['idName', '名字最多 40 字'];
+  if (body.aliases.length > 10) return ['idAliases', '别名最多 10 个'];
+  if (body.aliases.some((a) => [...a].length > 40)) return ['idAliases', '每个别名最多 40 字'];
+  const others = (last?.identities || []).filter((x) => x.name !== editingName);
+  for (const word of [body.name, ...body.aliases]) {
+    const hit = others.find((x) => normName(x.name) === normName(word) || (x.aliases || []).some((a) => normName(a) === normName(word)));
+    if (hit) return [word === body.name ? 'idName' : 'idAliases', `“${word}”已经是「${hit.name}」的名字或别名`];
+  }
+  if ($('idTargetPick').value === MANUAL && !body.target) return ['idTarget', '手动填的指向是空的；不想指向就选“不指向”'];
+  return null;
+}
+
+async function saveIdentity() {
+  const pick = $('idTargetPick').value;
+  const target = pick === MANUAL ? $('idTarget').value.trim() : pick;
+  const body = {
+    name: $('idName').value.trim(),
+    aliases: [...new Set($('idAliases').value.split(/[,，、]/).map((x) => x.trim()).filter(Boolean))],
+  };
+  if (target) body.target = target;
+  if ($('idDesc').value.trim()) body.description = $('idDesc').value.trim();
+  for (const id of ['idName', 'idAliases', 'idTarget']) $(id).removeAttribute('aria-invalid');
+  const bad = checkIdentity(body);
+  if (bad) {
+    $(bad[0]).setAttribute('aria-invalid', 'true');
+    $(bad[0]).focus();
+    showIdMessage('error', bad[1]);
+    return;
+  }
+  const renamedFrom = editingName && editingName !== body.name ? editingName : null;
+  try {
+    await api('/api/identity', { method: 'POST', body: JSON.stringify(body) });
+    if (renamedFrom) await api('/api/identity', { method: 'POST', body: JSON.stringify({ name: renamedFrom, remove: true }) });
+    resetIdentityForm();
+    showIdMessage('ok', renamedFrom ? `已把「${renamedFrom}」改名为「${body.name}」` : `已保存「${body.name}」`);
+    await refresh();
+  } catch (err) {
+    if (err.message === 'invalid-input' && body.target) $(pick === MANUAL ? 'idTarget' : 'idTargetPick').setAttribute('aria-invalid', 'true');
+    showIdMessage('error', err.message === 'invalid-input'
+      ? '没存上：hub 认不出这个指向。要填会话地址（如 zcode:sess_…）、宿主名、webhook、用户，或另一个已有的名字'
+      : '没存上：' + err.message);
   }
 }
 
-$('identityForm').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const aliases = $('idAliases').value.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
-  const body = { name: $('idName').value.trim(), aliases };
-  if ($('idTarget').value.trim()) body.target = $('idTarget').value.trim();
-  if ($('idDesc').value.trim()) body.description = $('idDesc').value.trim();
-  act('/api/identity', body).then(() => { if ($('error').hidden) $('identityForm').reset(); });
+async function removeIdentity(name) {
+  if (pendingDelete !== name) {
+    pendingDelete = name;
+    clearTimeout(pendingTimer);
+    pendingTimer = setTimeout(() => { pendingDelete = null; if (last) renderIdentities(last); }, 4000);
+    renderIdentities(last);
+    return;
+  }
+  pendingDelete = null;
+  clearTimeout(pendingTimer);
+  try {
+    await api('/api/identity', { method: 'POST', body: JSON.stringify({ name, remove: true }) });
+    if (editingName === name) resetIdentityForm();
+    showIdMessage('ok', `已删除「${name}」`);
+    await refresh();
+  } catch (err) {
+    showIdMessage('error', '没删掉：' + err.message);
+  }
+}
+
+function renderIdentities(data) {
+  const ids = data.identities || [];
+  $('countIdentities').textContent = ids.length ? String(ids.length) : '';
+  fillTargetPick(data);
+  syncTarget();
+  const body = $('identityRows');
+  body.replaceChildren();
+  if (!ids.length) {
+    body.append(el('tr', {}, el('td', { colspan: 4, class: 'empty' },
+      '还没有自定义身份。在上面填个名字、选它指向哪个会话，或者去“会话”页点会话旁的“起名”。')));
+  }
+  for (const i of ids) {
+    const confirming = pendingDelete === i.name;
+    body.append(el('tr', { class: editingName === i.name ? 'selected' : '' },
+      el('td', {},
+        el('div', { class: 'title' }, i.name),
+        (i.aliases || []).length ? el('div', {}, ...(i.aliases || []).map((a) => el('span', { class: 'alias' }, a))) : null),
+      el('td', {}, targetCell(i.target, data)),
+      el('td', { class: 'why' }, i.description || ''),
+      el('td', { style: 'white-space:nowrap' },
+        el('button', { onclick: () => startIdentity(i) }, '编辑'), ' ',
+        el('button', { class: confirming ? 'danger' : '', onclick: () => removeIdentity(i.name) }, confirming ? '确认删除？' : '删除'))));
+  }
+}
+
+$('identityForm').addEventListener('submit', (e) => { e.preventDefault(); saveIdentity(); });
+$('idTargetPick').addEventListener('change', () => {
+  syncTarget();
+  if ($('idTargetPick').value === MANUAL) $('idTarget').focus();
 });
+$('idCancel').addEventListener('click', () => { resetIdentityForm(); showIdMessage(null); });
+for (const id of ['idName', 'idAliases', 'idTarget', 'idDesc']) {
+  $(id).addEventListener('input', () => { $(id).removeAttribute('aria-invalid'); if (!$('idOk').hidden) showIdMessage(null); });
+}
 
 function render() {
   if (!last) return;
@@ -584,7 +804,6 @@ async function refresh() {
     last = await api('/api/overview?limit=300');
     $('error').hidden = true;
     $('hubState').replaceChildren(el('span', { class: 'dot on' }), `hub 运行中 · 端口 ${last.port}`);
-    $('webhookState').replaceChildren(last.webhookConfigured ? 'webhook 已配置' : chip('webhook 未配置', 'red'));
     $('refreshed').textContent = `刷新于 ${clock(last.now)}`;
     render();
     loadTitles(last.hosts).then(render, () => {});

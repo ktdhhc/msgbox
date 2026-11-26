@@ -115,6 +115,29 @@
   #tokenForm { display: grid; gap: 8px; max-width: 560px; }
   form.toolbar input { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); min-width: 140px; }
   #tokenForm input { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+  /* 身份表单 */
+  .idform { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; background: var(--bg); }
+  .idform.editing { border-color: var(--blue); }
+  .idform-head { display: flex; gap: 10px; align-items: baseline; margin-bottom: 8px; }
+  .idform .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 14px; }
+  .field { display: grid; gap: 3px; align-content: start; }
+  .field > span { font-size: 12.5px; font-weight: 600; }
+  .field > span em { font-style: normal; font-weight: 400; color: var(--muted); margin-left: 4px; }
+  .field small { color: var(--muted); font-size: 12px; }
+  .field input, .field select { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); width: 100%; }
+  .field input[aria-invalid="true"], .field select[aria-invalid="true"] { border-color: var(--red); }
+  .idform-foot { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-top: 10px; }
+  button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  @media (prefers-color-scheme: dark) { button.primary { color: #10131a; } }
+  button.danger { color: var(--red); border-color: var(--red); }
+  .form-error { color: var(--red); font-size: 13px; }
+  .form-ok { color: var(--green); font-size: 13px; }
+  .alias { display: inline-block; font-size: 12px; padding: 0 6px; border-radius: 4px; background: var(--gray-bg); color: var(--muted); margin: 2px 4px 0 0; }
+  button.link { background: none; border: 0; padding: 0 4px; color: var(--blue); font-size: 12px; }
+  button.link:hover { text-decoration: underline; }
+  .dot.idle { background: var(--muted); }
+  .host.dsh { color: #2a6fb8; }
+  @media (prefers-color-scheme: dark) { .host.dsh { color: #8fc0f5; } }
 </style>
 </head>
 <body>
@@ -122,7 +145,6 @@
   <h1>msgbox 控制台</h1>
   <div class="meta">
     <span id="hubState"><span class="dot"></span>连接中…</span>
-    <span id="webhookState"></span>
     <span id="refreshed"></span>
   </div>
   <div class="spacer"></div>
@@ -195,16 +217,33 @@
 
   <section data-panel="identities" hidden>
     <h2>身份</h2>
-    <p class="hint">给某一方起名字、加别名，各会话就能用这个名字互相称呼和发消息。目标填地址（如 <code>zcode:sess_…</code>、<code>claude:local_…</code>、<code>webhook</code>、<code>user</code>）或另一个名字；不填目标就只是一个称呼。</p>
-    <form id="identityForm" class="toolbar">
-      <input id="idName" placeholder="名字，如 前端" required>
-      <input id="idTarget" placeholder="目标地址或名字">
-      <input id="idAliases" placeholder="别名，用逗号分隔">
-      <input id="idDesc" placeholder="说明（可选）">
-      <button type="submit">保存</button>
+    <p class="hint">给某个会话或接入方起个名字，各会话就能用这个名字称呼它、给它发消息（比如“发给前端”）。在“会话”页点某个会话旁的“起名”也能直接来这里。</p>
+    <form id="identityForm" class="idform" novalidate>
+      <div class="idform-head"><strong id="idFormTitle">新建身份</strong><span id="idEditing" class="why"></span></div>
+      <div class="fields">
+        <label class="field"><span>名字 <em>必填</em></span>
+          <input id="idName" placeholder="如 前端、审稿" maxlength="40" autocomplete="off">
+          <small>各会话用它称呼和发消息，最多 40 字</small></label>
+        <label class="field"><span>指向</span>
+          <select id="idTargetPick"></select>
+          <input id="idTarget" placeholder="手动填：zcode:sess_… / claude:local_… / 另一个名字" autocomplete="off" hidden>
+          <small id="idTargetHint">选一个会话或接入方；不指向就只是一个称呼</small></label>
+        <label class="field"><span>别名</span>
+          <input id="idAliases" placeholder="如 fe, 前端会话" autocomplete="off">
+          <small>其他叫法，逗号分隔，最多 10 个</small></label>
+        <label class="field"><span>说明</span>
+          <input id="idDesc" placeholder="这个身份负责什么（可选）" maxlength="500" autocomplete="off">
+          <small>会在各会话查身份时显示</small></label>
+      </div>
+      <div class="idform-foot">
+        <button type="submit" class="primary" id="idSave">保存</button>
+        <button type="button" id="idCancel" hidden>取消编辑</button>
+        <span id="idError" class="form-error" role="alert" hidden></span>
+        <span id="idOk" class="form-ok" hidden></span>
+      </div>
     </form>
     <div class="table-wrap"><table>
-      <thead><tr><th>名字</th><th>别名</th><th>指向</th><th>说明</th><th></th></tr></thead>
+      <thead><tr><th>名字</th><th>指向</th><th>说明</th><th></th></tr></thead>
       <tbody id="identityRows"></tbody>
     </table></div>
   </section>
