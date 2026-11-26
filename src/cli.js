@@ -590,20 +590,9 @@ const BRIEF_HINT = Object.freeze({
   running: '正在跑，还没停下',
   'waiting-you': '在等用户审批或回答（去应用里处理）',
   paused: '主 agent 停下等后台任务回流，不算做完',
-  'paused-guess': '主 agent 停下了，但会话最近还在变化，多半是后台任务在跑（读不到后台任务数），不算做完',
   stopped: '已停下：看 lastText 判断是做完、出错，还是在等决定',
   unknown: '看不出阶段：看 lastText',
 });
-
-/**
- * 读不到后台任务数时（不在插件项目里的 ZCode 会话读不了会话记录）的推断：宿主说空闲，
- * 但会话的 updatedAt 在停下 10 秒之后还在变、且离现在不到 90 秒，多半是后台任务在跑。
- */
-export function stillChanging({ status, updatedAt, stoppedAt, now = Date.now() }) {
-  const u = typeof updatedAt === 'string' ? Date.parse(updatedAt) : Number(updatedAt);
-  if (status !== 'idle' || !Number.isFinite(u) || !Number.isFinite(stoppedAt)) return false;
-  return u > stoppedAt + 10_000 && now - u < 90_000;
-}
 
 function clipText(text, max) {
   const t = String(text ?? '').trim();
@@ -669,12 +658,7 @@ async function cmdBrief(conn, positional) {
   else if (background > 0) phase = 'paused';
   else if (activity || state?.phase === 'stopped' || state?.phase === 'paused') phase = 'stopped';
   else phase = state?.phase ?? 'unknown';
-  let hintKey = phase;
-  if (phase === 'stopped' && background == null
-    && stillChanging({ status: summary.status, updatedAt: summary.updatedAt, stoppedAt: state?.lastEvent?.at })) {
-    phase = 'paused';
-    hintKey = 'paused-guess';
-  }
+  const hintKey = phase;
 
   const out = {
     ok: true,
@@ -834,7 +818,7 @@ async function cmdWaitSettled(conn, flags, positional) {
       emit(r.body);
       return r.exitCode;
     }
-    // hub 说停稳了，但读不到后台数时再问一次宿主：会话还在变化就接着等。
+    // hub 说停稳了，但读不到后台数时再问一次宿主的实时状态（readSession 摘要）：主 agent 又在跑或在等审批就接着等。
     if (r.body.settled && r.body.lastEvent?.background == null) {
       const host = positional[0].slice(0, positional[0].indexOf(':'));
       const s = await callHub(conn, {
@@ -843,7 +827,7 @@ async function cmdWaitSettled(conn, flags, positional) {
         timeoutMs: 10_000,
       });
       const summary = s.ok && s.body?.status === 'done' ? s.body.result?.summary : null;
-      if (summary && stillChanging({ status: summary.status, updatedAt: summary.updatedAt, stoppedAt: r.body.lastEvent?.at })) {
+      if (summary && (summary.status === 'running' || summary.status === 'needs_attention')) {
         r.body.settled = false;
       }
     }

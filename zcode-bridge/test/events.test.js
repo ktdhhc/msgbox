@@ -252,3 +252,25 @@ test('0.3.0 readRows 失败：idle 照报，不带 data', async () => {
     await env.teardown();
   }
 });
+
+test('0.4.3 list 结果用 onDidChangeList 的实时状态覆盖 listSessions 的保存状态', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    // listSessions 的状态来自上一轮结果，永远不会是 running。
+    env.fake.setBehavior('listSessions', () => ({
+      sessions: [rowOf('sess_live', 'idle'), rowOf('sess_wait', 'idle'), rowOf('sess_old', 'idle')],
+    }));
+    env.fake.emitListEvent({ kind: 'snapshot', rev: 1, sessions: [rowOf('sess_live', 'running'), rowOf('sess_wait', 'needs_attention')] });
+    const task = env.hub.hub.submitTask({ host: 'zcode', action: 'list', input: { limit: 5 } });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'list done');
+    const rows = env.hub.hub.getTask(task.taskId).result.sessions.map((r) => [r.session.sessionId, r.status, r.statusSource]);
+    assert.deepEqual(rows, [
+      ['sess_live', 'running', 'live'],
+      ['sess_wait', 'needs_attention', 'live'],
+      ['sess_old', 'idle', 'saved'],
+    ]);
+  } finally {
+    await env.teardown();
+  }
+});

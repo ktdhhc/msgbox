@@ -38,6 +38,8 @@
 //  - 0.3.9：代码不变，回调技能补上“回报送到谁”（产品经理直接发来的送回产品经理）与 send。
 //  - 0.3.10：代码不变，回调技能讲清消息末尾 <msgbox_reminder> 的含义（hub 把身份说明缩成两行）。
 //  - 0.3.11：代码不变，回调技能加上订阅（watch --for，一个会话可被多方订阅）与 --kind done/attention 提醒。
+//  - 0.4.3：list 结果的 status 改用 onDidChangeList 的实时状态（ZCode 的 listSessions 状态是上一轮的
+//    保存结果，永远不会是 running），每行加 statusSource：'live'（实时）或 'saved'（还没收到实时状态）。
 //  - 0.4.2（真机验收）：授权被撤又恢复后重订会话列表（订阅报错、会话接口 not-granted 后又成功、
 //    订阅后迟迟没有首个快照，三种情况都重订），否则授权回来后事件一直不报；answer --decline 对权限
 //    审批改选它自己的“拒绝”选项（ZCode 不认 action:'decline'）。
@@ -69,7 +71,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.4.2';
+const PLUGIN_VERSION = '0.4.3';
 const SESSION_NOT_FOUND = 'proto.sessionNotFound'; // 宿主冷会话拒收码（0.3.5 实测）
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
@@ -728,7 +730,25 @@ export function createBridge(ctx, options = {}) {
     if (input.project !== undefined && input.project !== null) {
       out.project = await resolveProject(input.project);
     }
-    return callSession('listSessions', out);
+    return withLiveStatus(await callSession('listSessions', out));
+  }
+
+  /**
+   * 0.4.3：listSessions 的 status 取自会话保存的“上次结果”（ZCode 4.0 app-control/index.ts），
+   * 永远不会是 running；实时状态只在 onDidChangeList 的行里。列表里有实时状态的会话用它覆盖，
+   * 并标 statusSource:'live'，没有的标 'saved'。
+   */
+  function withLiveStatus(res) {
+    if (!res || !Array.isArray(res.sessions)) return res;
+    return {
+      ...res,
+      sessions: res.sessions.map((row) => {
+        const id = rowSessionId(row);
+        const live = id ? core.baseline.get(id) : undefined;
+        if (typeof live === 'string' && live !== 'unknown') return { ...row, status: live, statusSource: 'live' };
+        return { ...row, statusSource: 'saved' };
+      }),
+    };
   }
 
   /** 宿主有没有这个方法（'notifications.show' 这类带点的查 ctx 上的对象）。 */
@@ -754,7 +774,7 @@ export function createBridge(ctx, options = {}) {
 
   /** 列表里这一个会话的行（readSession 读不到时退回用；也给 interrupt 取 executionId）。 */
   async function listRowOf(sessionId) {
-    const res = await callSession('listSessions', { limit: 200 });
+    const res = withLiveStatus(await callSession('listSessions', { limit: 200 }));
     const rows = Array.isArray(res?.sessions) ? res.sessions : [];
     return rows.find((r) => rowSessionId(r) === sessionId) ?? null;
   }

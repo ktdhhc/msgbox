@@ -149,7 +149,7 @@ const chip = (text, color, title) => el('span', { class: `chip ${color || ''}`, 
 
 // ---- 会话名（向两个桥要列表，1 分钟一次）--------------------------------------
 
-const titles = new Map(); // sessionRef -> { title, status }
+const titles = new Map(); // sessionRef -> { title, status, source: 'live'|'saved', at }
 let titlesAt = 0;
 // 标题和宿主报的实时状态（在跑 / 等处理 / 空闲）每 15 秒问一次在线的桥。
 async function loadTitles(hosts) {
@@ -162,7 +162,7 @@ async function loadTitles(hosts) {
       const r = await api('/api/call', { method: 'POST', body: JSON.stringify({ host, action: 'list', input: { limit: 200 }, waitMs: 8000 }) });
       for (const s of r.result?.sessions || []) {
         const ref = typeof s.session === 'string' ? s.session : s.session?.sessionId ? `${host}:${s.session.sessionId}` : null;
-        if (ref) titles.set(ref, { title: s.title, status: s.status, at: Date.now(), updatedAt: Date.parse(s.updatedAt) || null });
+        if (ref) titles.set(ref, { title: s.title, status: s.status, source: s.statusSource || 'saved', at: Date.now() });
       }
     } catch { /* 桥离线时只显示会话 id */ }
   }
@@ -366,21 +366,20 @@ function partyLabel(data) {
 
 // 会话现在的阶段：hub 按事件推出的（停下后又有输入/送达就算在跑）和宿主列表里的实时状态，谁新用谁。
 // 宿主重新开始跑时不报事件（比如你在 ZCode 里点了批准），所以实时状态比较新时以它为准。
+// 只信宿主的实时状态（ZCode 插件 0.4.3 起列表带 statusSource: 'live'，来自 onDidChangeList）；
+// 'saved' 是上一轮的结果（ZCode 的 listSessions 永远不会是“在跑”），它说空闲不作数。
 function phaseOf(ref, data) {
   const hub = data.phases?.[ref];
   const live = titles.get(ref);
-  const liveNewer = live?.status && live.at && live.at >= (hub?.at ?? 0);
+  const trusted = live?.status && (live.source === 'live' || live.status !== 'idle');
+  const liveNewer = trusted && live.at && live.at >= (hub?.at ?? 0);
   const bg = hub?.background;
   if (liveNewer) {
-    if (live.status === 'running') return ['在跑', 'blue', '宿主报告会话正在运行'];
+    if (live.status === 'running') return ['在跑', 'blue', '宿主报告主 agent 正在运行'];
     if (live.status === 'needs_attention') return ['等你处理', 'red', '宿主报告会话在等审批/提问'];
     if (live.status === 'idle') {
       if (hub?.phase === 'paused' && bg > 0) return [`暂停 · 后台 ${bg}`, 'amber', '主 agent 停下了，后台任务还没回来'];
-      // 读不到后台任务数（不在插件项目里的会话读不了会话记录）：停下后会话还在变化，多半是后台任务在跑。
-      if (bg == null && live.updatedAt && hub?.at && live.updatedAt > hub.at + 10000 && live.at - live.updatedAt < 90000) {
-        return ['暂停 · 后台在跑', 'amber', `主 agent 停下了，但会话 ${Math.max(0, Math.round((live.at - live.updatedAt) / 1000))} 秒前还在变化，多半是后台任务在跑（这个会话读不到后台任务数）`];
-      }
-      return ['已停下', 'green', bg == null ? '宿主报告会话空闲（这个会话读不到后台任务数）' : '宿主报告会话空闲'];
+      return ['已停下', 'green', bg == null ? '宿主报告主 agent 空闲；这个会话读不到后台任务数，后台可能还有任务' : '宿主报告主 agent 空闲'];
     }
   }
   if (!hub || hub.phase === 'unknown') return ['未知', '', '还没收到它的停下事件'];
