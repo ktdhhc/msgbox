@@ -136,8 +136,39 @@
   button.link { background: none; border: 0; padding: 0 4px; color: var(--blue); font-size: 12px; }
   button.link:hover { text-decoration: underline; }
   .dot.idle { background: var(--muted); }
+  .textlink { color: var(--blue); cursor: pointer; }
+  .textlink:hover { text-decoration: underline; }
   .host.dsh { color: #2a6fb8; }
   @media (prefers-color-scheme: dark) { .host.dsh { color: #8fc0f5; } }
+  /* 接入向导 */
+  .statebar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; margin-bottom: 12px; font-size: 13px; color: var(--muted); }
+  .notice { padding: 10px 12px; border-radius: 8px; background: var(--amber-bg); color: var(--amber); margin-bottom: 12px; font-size: 13px; }
+  ol.steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+  details.step { border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  details.step > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 10px; padding: 10px 14px; font-weight: 600; }
+  details.step > summary::-webkit-details-marker { display: none; }
+  details.step > summary::after { content: '▸'; margin-left: auto; color: var(--muted); font-weight: 400; }
+  details.step[open] > summary::after { content: '▾'; }
+  .step-no { width: 22px; height: 22px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 12.5px;
+    background: var(--blue-bg); color: var(--blue); flex: none; }
+  details.step.done .step-no { background: var(--green-bg); color: var(--green); }
+  .step-done { color: var(--green); font-size: 13px; }
+  .step-body { padding: 0 14px 12px 46px; font-size: 13.5px; }
+  .step-body p { margin: 6px 0; }
+  .step-body ul { margin: 6px 0; padding-left: 18px; }
+  .step-body li { margin: 3px 0; }
+  .step-body code, .codeline code { font-size: 12.5px; background: var(--gray-bg); padding: 1px 5px; border-radius: 4px; word-break: break-all; }
+  .btnrow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+  .codeline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
+  .codeline code { padding: 4px 8px; }
+  pre.code { background: var(--gray-bg); padding: 8px 10px; border-radius: 6px; font-size: 12.5px; overflow: auto; max-height: 220px; white-space: pre-wrap; word-break: break-word; }
+  pre.code.tall { max-height: 360px; }
+  details.more { margin: 8px 0; }
+  details.more > summary { color: var(--blue); cursor: pointer; font-size: 13px; }
+  #whForm .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px 14px; }
+  .pwd { display: flex; gap: 6px; }
+  .pwd input { flex: 1; min-width: 0; }
+  @media (max-width: 600px) { .step-body { padding-left: 14px; } }
 </style>
 </head>
 <body>
@@ -157,6 +188,7 @@
   <button data-tab="events">时间线<span class="count" id="countEvents"></span></button>
   <button data-tab="inbox">给你的<span class="count" id="countInbox"></span></button>
   <button data-tab="identities">身份<span class="count" id="countIdentities"></span></button>
+  <button data-tab="connect">接入<span class="count" id="countConnect"></span></button>
 </nav>
 <main>
   <section id="needToken" hidden>
@@ -246,6 +278,98 @@
       <thead><tr><th>名字</th><th>指向</th><th>说明</th><th></th></tr></thead>
       <tbody id="identityRows"></tbody>
     </table></div>
+  </section>
+
+  <section data-panel="connect" hidden>
+    <h2>Webhook 接入</h2>
+    <p class="hint">给不能装插件、或插件不兼容的宿主用的通用接入。按下面五步做完就能用，做完的步骤会打勾。不接也没关系，其他功能照常。</p>
+    <div id="connectState" class="statebar"></div>
+    <div id="connectUnavailable" class="notice" hidden>这个 hub 没有开启 webhook 管线（只有测试环境会这样），下面的保存和测试用不了。</div>
+    <ol class="steps">
+      <li><details class="step" id="step1" open>
+        <summary><span class="step-no">1</span><span class="step-title">这是什么</span><span class="step-done" hidden>✓</span></summary>
+        <div class="step-body">
+          <p>webhook 接入是 msgbox 的通用接入方式，给不能装自定义插件、或插件不兼容的宿主用，比如能在这台电脑上执行命令的聊天机器人。</p>
+          <ul>
+            <li>hub 有事时，把一条短通知 POST 到接入方的 webhook 地址；接入方醒来后，在这台电脑上运行 <code>msgbox</code> 命令办事。</li>
+            <li>它在 msgbox 里的地址是 <code>webhook</code>，和其他各方平等。它没有会话，只能被叫醒。</li>
+            <li>什么时候叫醒它：有人回报或提问给它、它订阅的会话做完或在等审批、给你的消息 24 小时内找不到你在用的会话。</li>
+            <li>推送正文只有类型、会话地址、一句摘要和建议命令，不含会话全文。</li>
+          </ul>
+        </div>
+      </details></li>
+      <li><details class="step" id="step2" open>
+        <summary><span class="step-no">2</span><span class="step-title">准备接入方</span><span class="step-done" hidden>✓</span></summary>
+        <div class="step-body">
+          <p>接入方要同时具备这两样能力：</p>
+          <ul>
+            <li>能接收 HTTPS POST，并校验请求头 <code>Authorization: Bearer &lt;密钥&gt;</code>。</li>
+            <li>能在这台电脑上执行命令（只需要放行 msgbox 这一条，见第 3 步）。</li>
+          </ul>
+          <p>在接入方那边建好接收入口后，你会拿到两样东西：<b>webhook 地址</b>（https 开头）和<b>密钥</b>，第 4 步要填。</p>
+          <details class="more"><summary>推送正文长什么样</summary>
+            <pre class="code" id="samplePayload">{
+  "type": "agent.notify",
+  "session": "zcode:sess_…",
+  "summary": "登录修好了，测试都过了",
+  "suggestedAction": "msgbox events --since 41",
+  "at": 1764100000000
+}</pre>
+            <p class="why"><code>type</code> 可能是：<code>user.report</code> / <code>user.ask</code>（给你的消息，另带 <code>noticeId</code>）、<code>chain.held</code>、<code>agent.notify</code>、<code>agent.ask</code>、<code>session.idle</code>、<code>session.needs_attention</code>、<code>host.stuck</code>、<code>webhook.test</code>。属于某条来回链的另带 <code>chain</code>。</p>
+            <button type="button" data-copy-el="samplePayload">复制样例</button>
+          </details>
+        </div>
+      </details></li>
+      <li><details class="step" id="step3" open>
+        <summary><span class="step-no">3</span><span class="step-title">给接入方装指令和技能</span><span class="step-done" hidden>✓</span></summary>
+        <div class="step-body">
+          <p>接入方要三段内容：它的长期指令、收到 webhook 时的例行步骤、名为“msgbox”的技能。一次全复制，直接贴给它就行。</p>
+          <div class="btnrow">
+            <button type="button" class="primary" id="copyBundle">复制给接入方（三段一起）</button>
+            <button type="button" id="copyInstr">只复制长期指令</button>
+            <button type="button" id="copyWake">只复制被叫醒时</button>
+            <button type="button" id="copySkill">只复制技能</button>
+            <button type="button" id="dlSkill">下载技能文件</button>
+            <span id="copyMsg" class="form-ok" role="status"></span>
+          </div>
+          <p>在接入方的设置里，只放行下面这一条命令，不要设成“始终允许全部命令”：</p>
+          <div class="codeline"><code id="cliLine">（读取中）</code><button type="button" data-copy-el="cliLine">复制</button></div>
+          <details class="more"><summary>看要复制的原文</summary><pre class="code tall" id="bundlePreview"></pre></details>
+        </div>
+      </details></li>
+      <li><details class="step" id="step4" open>
+        <summary><span class="step-no">4</span><span class="step-title">填地址和密钥</span><span class="step-done" hidden>✓</span></summary>
+        <div class="step-body">
+          <p id="whSaved" class="why"></p>
+          <form id="whForm" autocomplete="off" novalidate>
+            <div class="fields">
+              <label class="field"><span>webhook 地址</span>
+                <input id="whUrl" inputmode="url" placeholder="https://…" autocomplete="off" spellcheck="false">
+                <small id="whUrlHint">接入方给的接收地址，必须 https 开头</small></label>
+              <label class="field"><span>密钥</span>
+                <span class="pwd"><input id="whKey" type="password" placeholder="接入方给的密钥" autocomplete="new-password" spellcheck="false"><button type="button" id="whKeyShow" aria-pressed="false">显示</button></span>
+                <small id="whKeyHint">hub 推送时放在 Authorization: Bearer 后面</small></label>
+            </div>
+            <div class="idform-foot">
+              <button type="submit" class="primary" id="whSave">保存</button>
+              <button type="button" id="whClear" hidden>断开</button>
+              <button type="button" id="whClearLegacy" hidden>清掉旧变量</button>
+              <span id="whError" class="form-error" role="alert" hidden></span>
+              <span id="whOk" class="form-ok" role="status" hidden></span>
+            </div>
+            <p class="why">保存后写进你的用户环境变量（<code>MSGBOX_WEBHOOK_URL</code> / <code>MSGBOX_WEBHOOK_KEY</code>），立即生效，不用重启 hub。页面只能写、读不回来。</p>
+          </form>
+        </div>
+      </details></li>
+      <li><details class="step" id="step5" open>
+        <summary><span class="step-no">5</span><span class="step-title">发一条测试</span><span class="step-done" hidden>✓</span></summary>
+        <div class="step-body">
+          <div class="btnrow"><button type="button" class="primary" id="whTest">发测试推送</button><span id="whTestResult" role="status"></span></div>
+          <p class="why">成功后接入方会回你一句“收到 msgbox 测试”。再对它说“看看 msgbox 状态”，确认它能在这台电脑上执行命令。</p>
+          <p><button type="button" class="link" id="nameWebhook">给它起个名字 →</button></p>
+        </div>
+      </details></li>
+    </ol>
   </section>
 
   </div>

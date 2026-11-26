@@ -1,8 +1,8 @@
 # webhook 接入方：常驻指令、被叫醒时的例行步骤、搭建清单
 
 > webhook 接入是 msgbox 兜底的通用接入方式，给不能装自定义插件、或插件不兼容的宿主用。接入方需要两样能力：能接收 hub 推来的 webhook（HTTP POST，`Authorization: Bearer <密钥>`），以及能在用户电脑上执行 `msgbox` 命令。典型的是能在用户电脑上执行命令的聊天机器人。
-> 用法：「常驻指令」交给接入方作为它的长期指令；「被叫醒时」作为它收到 webhook 时执行的例行步骤；技能用 `docs/webhook/skill.md`。「搭建清单」是用户和接入方一起完成的一次性配置。
-> 版本：msgbox 0.4.1（webhook 接入方和其他各方平等，不默认担任任何角色）。
+> 用法：最省事的是打开 msgbox 管理页的「接入」页签，照着五步做：那里能一键复制下面的「常驻指令」「被叫醒时」和技能，填地址和密钥，发测试推送。本文件是这些内容的原文；「搭建清单」是不用管理页时的手动做法。
+> 版本：msgbox 0.4.2（webhook 接入方和其他各方平等，不默认担任任何角色）。
 
 ---
 
@@ -43,6 +43,7 @@ msgbox 不默认区分模型或角色，各方之间可以直接沟通，不一�
 5. `session.idle`（你订阅的会话做完一轮）：`msgbox brief <session>`，用两三句话告诉我它做完了什么。
 6. `session.needs_attention`（你订阅的会话在等审批或提问）：告诉我是哪个会话、在等什么（`msgbox read <session> --interactions` 能看到具体是什么审批）。**不能替我批准**，除非我在聊天里明确说了怎么答。
 7. `host.stuck`：某一方离线，消息排队送不出去，告诉我；不要重发。
+8. `webhook.test`：我在管理页点了“发测试推送”，回我一句“收到 msgbox 测试”，不执行任何命令。
 
 由你判断要不要告诉我：值得我知道的（有结论、要我决定、出了问题、我要求过通知的、给我的消息）就发，没内容的可以不发。
 
@@ -50,10 +51,17 @@ msgbox 不默认区分模型或角色，各方之间可以直接沟通，不一�
 
 ## 搭建清单（一次性）
 
+推荐在管理页做：运行 `msgbox ui` 打开管理页，点「接入」页签，按五步走完。下面是不用管理页时的手动做法。
+
 1. **允许的命令**：在接入方的设置里只放行 msgbox 的命令（`cli.txt` 里那一行的 `node "…\bin\msgbox.mjs"`，或加入 PATH 后的 `msgbox`），以及读 `cli.txt`、写临时文件所需的命令。不要设成“始终允许全部命令”。
-2. **webhook**：在接入方那边建好接收 webhook 的入口，拿到地址和密钥，设成本机用户环境变量 `MSGBOX_WEBHOOK_URL`、`MSGBOX_WEBHOOK_KEY`（旧名 `GROK_WEBHOOK_URL`、`GROK_WEBHOOK_KEY` 照样能用，已设过的不用改）；收到 webhook 时按上面「被叫醒时」一节做。
-3. **技能**：把 `docs/webhook/skill.md` 交给接入方作为“msgbox”技能（替换旧的“msgbox 调度”技能）。
+2. **webhook**：在接入方那边建好接收 webhook 的入口，拿到地址（必须 https）和密钥，设成本机用户环境变量 `MSGBOX_WEBHOOK_URL`、`MSGBOX_WEBHOOK_KEY`（旧名 `GROK_WEBHOOK_URL`、`GROK_WEBHOOK_KEY` 照样能用，已设过的不用改）。hub 一分钟内会读到新值，不用重启。收到 webhook 时按上面「被叫醒时」一节做。
+   ```powershell
+   [Environment]::SetEnvironmentVariable('MSGBOX_WEBHOOK_URL', '<地址>', 'User')
+   [Environment]::SetEnvironmentVariable('MSGBOX_WEBHOOK_KEY', '<密钥>', 'User')
+   ```
+3. **技能**：把 `docs/webhook/skill.md` 里的技能原文交给接入方作为“msgbox”技能（替换旧的“msgbox 调度”技能）。
 4. **自测**：
+   - 管理页「接入」页签点“发测试推送”，或运行 `tools/webhook-test.ps1`（不打印地址和密钥）→ 接入方回你“收到 msgbox 测试”。
    - 说“看看 msgbox 状态” → `msgbox status --user-active`，告诉你各宿主是否在线。
    - 在 ZCode 某个会话里让它“做完回报”，然后只和接入方聊天 → 回报进了“给你的”收件箱，接入方被叫醒原话转告你，并执行了 `msgbox ack`。
    - 说“看看给我的消息” → `msgbox inbox --user-active`。

@@ -1,6 +1,6 @@
 {
   "name": "msgbox",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "type": "module",
   "description": "Local hub and CLI for the Grok/Claude/ZCode bridge (ticket 02: client API, CLI, webhook wake).",

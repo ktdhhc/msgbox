@@ -120,6 +120,61 @@ export function resolveWebhookConfig({
   return resolvedUrl && resolvedKey ? { url: resolvedUrl, key: resolvedKey } : null;
 }
 
+/**
+ * 管理页「接入」用：逐项说明地址、密钥有没有设、来自新名字还是旧名字。不返回值本身，
+ * 地址只给出 scheme://host（解析不了就是 null）。
+ */
+export function describeWebhookConfig(opts = {}) {
+  const { env = process.env, readRegistry = createRegistryReader(), platform = process.platform, url = null, key = null } = opts;
+  const isWin = platform === 'win32';
+  const pickOne = (name) => {
+    if (isWin && typeof readRegistry === 'function') {
+      try {
+        const reg = readRegistry(name);
+        if (reg) return reg;
+      } catch { /* 忽略 */ }
+    }
+    return env && typeof env[name] === 'string' && env[name].length > 0 ? env[name] : null;
+  };
+  const one = (name, injected, legacy) => {
+    if (typeof injected === 'string' && injected.length > 0) return { value: injected, source: 'injected' };
+    const v = pickOne(name);
+    if (v) return { value: v, source: 'current' };
+    const old = pickOne(legacy);
+    return old ? { value: old, source: 'legacy' } : { value: null, source: null };
+  };
+  const u = one(WEBHOOK_ENV_NAMES.url, url, LEGACY_WEBHOOK_ENV_NAMES.url);
+  const k = one(WEBHOOK_ENV_NAMES.key, key, LEGACY_WEBHOOK_ENV_NAMES.key);
+  let urlOrigin = null;
+  if (u.value) {
+    try {
+      const parsed = new URL(u.value);
+      urlOrigin = `${parsed.protocol}//${parsed.host}`;
+    } catch { urlOrigin = null; }
+  }
+  return {
+    urlSet: Boolean(u.value),
+    keySet: Boolean(k.value),
+    urlOrigin,
+    urlHttps: Boolean(u.value) && /^https:\/\//i.test(u.value),
+    // 旧变量名（GROK_*）还在：正在用，或已被新名字盖住但没清掉。
+    legacyInUse: u.source === 'legacy' || k.source === 'legacy',
+    legacyPresent: Boolean(pickOne(LEGACY_WEBHOOK_ENV_NAMES.url) || pickOne(LEGACY_WEBHOOK_ENV_NAMES.key)),
+  };
+}
+
+/** 测试推送的失败分类：只看受控的错误码，不碰 message（可能含地址）。 */
+function classifySendError(err) {
+  if (err?.name === 'TimeoutError' || err?.name === 'AbortError') return 'timeout';
+  const code = err?.cause?.code || err?.code || '';
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return 'dns';
+  if (code === 'ECONNREFUSED') return 'refused';
+  if (/CERT|SSL|TLS|SELF_SIGNED|ALTNAME/i.test(String(code))) return 'tls';
+  return 'network';
+}
+
+export const TEST_SUMMARY = 'msgbox 接入测试：用户在管理页点了“发测试推送”。告诉用户“收到 msgbox 测试”即可，不用执行任何命令。';
+
 // 指定 4xx：不按指数退避重试 24 小时，有限重试后进入受控终态。
 const CLIENT_ERROR_STATUSES = new Set([400, 401, 403, 404]);
 function isClientErrorStatus(status) {
@@ -557,6 +612,44 @@ export function createWebhook({
     return { resolved, woke };
   }
 
+  /**
+   * 管理页「发测试推送」：重读配置后发一条 webhook.test。不防抖、不入重试队列、不记事件；
+   * 结果只有状态码、耗时和受控的失败分类。
+   */
+  let lastTest = null;
+  async function testSend() {
+    invalidateConfig();
+    const config = resolveConfig();
+    const t0 = Date.now();
+    let result;
+    if (!config) {
+      result = { ok: false, failure: 'unconfigured' };
+    } else {
+      try {
+        const res = await fetchImpl(config.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.key}` },
+          body: JSON.stringify({ type: 'webhook.test', session: null, summary: TEST_SUMMARY, suggestedAction: null, at: now() }),
+          signal: AbortSignal.timeout(sendTimeoutMs),
+        });
+        try { await res.arrayBuffer(); } catch { /* 忽略 */ }
+        const ok = res.status >= 200 && res.status < 300;
+        result = {
+          ok,
+          httpStatus: res.status,
+          failure: ok ? null : res.status === 401 || res.status === 403 ? 'unauthorized' : res.status === 404 ? 'not-found' : 'http',
+        };
+      } catch (err) {
+        result = { ok: false, failure: classifySendError(err) };
+      }
+      result.ms = Date.now() - t0;
+    }
+    if (!result.ok) invalidateConfig();
+    lastTest = { ...result, at: now() };
+    log('webhook.test', { status: result.ok ? 'ok' : result.failure, httpStatus: result.httpStatus });
+    return lastTest;
+  }
+
   return {
     onEvent,
     // 0.4.0：直接叫醒 webhook 接入方（给用户的消息兜底转告等），走同样的防抖、发送与失败重试。
@@ -565,6 +658,11 @@ export function createWebhook({
     checkPaused,
     resolveHostRestart,
     isConfigured: () => resolveConfig() !== null,
+    // 0.4.2 管理页「接入」
+    describe: () => describeWebhookConfig({ env, readRegistry: reader || createRegistryReader(), platform, url, key }),
+    reload: () => invalidateConfig(),
+    testSend,
+    lastTest: () => lastTest,
   };
 }
 

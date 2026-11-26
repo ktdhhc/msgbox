@@ -23,6 +23,10 @@ export const ERRORS = Object.freeze({
   UNSUPPORTED_BY_HOST: 'unsupported-by-host',
   NOTICE_NOT_FOUND: 'notice-not-found',
   NOT_HELD: 'not-held',
+  // 0.4.2 管理页「接入」：这台电脑不能由 hub 代写环境变量 / 写入失败 / 测试推送太频繁。
+  UNSUPPORTED: 'unsupported',
+  WRITE_FAILED: 'write-failed',
+  RATE_LIMITED: 'rate-limited',
 });
 
 // 错误码 → HTTP 状态码。桥端点返回 JSON 体 { ok:false, error:<code> }；
@@ -41,6 +45,9 @@ export const ERROR_STATUS = Object.freeze({
   [ERRORS.UNSUPPORTED_BY_HOST]: 400,
   [ERRORS.NOTICE_NOT_FOUND]: 404,
   [ERRORS.NOT_HELD]: 409,
+  [ERRORS.UNSUPPORTED]: 400,
+  [ERRORS.WRITE_FAILED]: 500,
+  [ERRORS.RATE_LIMITED]: 429,
 });
 
 // 票02 追加的错误码（同一受控表，仍为小写 kebab-case）。
@@ -70,6 +77,9 @@ export const ERROR_MESSAGES = Object.freeze({
   [ERRORS.UNSUPPORTED_BY_HOST]: 'the target host does not support this action (see msgbox hosts)',
   [ERRORS.NOTICE_NOT_FOUND]: 'no such message for the user',
   [ERRORS.NOT_HELD]: 'this message is not held',
+  [ERRORS.UNSUPPORTED]: 'not supported on this computer',
+  [ERRORS.WRITE_FAILED]: 'could not save the setting',
+  [ERRORS.RATE_LIMITED]: 'too many requests, try again in a minute',
   [CLIENT_ERRORS.HUB_UNREACHABLE]: 'hub is not reachable (is msgbox serve running?)',
   [CLIENT_ERRORS.WAIT_TIMEOUT]: 'wait timed out before a terminal status',
   [CLIENT_ERRORS.PROMPT_FILE_UNREADABLE]: 'prompt file could not be read',

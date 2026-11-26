@@ -18,7 +18,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Store } from './store.js';
-import { createWebhook } from './webhook.js';
+import { createWebhook, WEBHOOK_ENV_NAMES, LEGACY_WEBHOOK_ENV_NAMES } from './webhook.js';
+import { createUserEnvWriter } from './userenv.js';
 import { createNotices, NOTICE_EVENT } from './notices.js';
 import {
   DEFAULT_HOSTS, DEFAULT_ACTIONS, DEFAULT_EVENTS, WEBHOOK, USER, hostOf, hostEntry, isAddress, isSessionAddress,
@@ -257,6 +258,34 @@ function makeLogger({ sink, fileLog, dataDir, now }) {
 
 // 管理页静态文件：页面本身不含任何数据，免令牌；数据经 /api/* 由页面带令牌读取。
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ui');
+const WEBHOOK_DOCS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'docs', 'webhook');
+
+/**
+ * 管理页「接入」要复制给接入方的原文：常驻指令、被叫醒时的例行步骤（setup.md 两节）和技能
+ * （skill.md 的 ````markdown 块）。每次现读仓库里的文件，和文档永远一致；读不到给 null。
+ */
+function readWebhookTexts(dir = WEBHOOK_DOCS_DIR) {
+  const read = (f) => {
+    try { return fs.readFileSync(path.join(dir, f), 'utf8').replace(/\r\n/g, '\n'); } catch { return null; }
+  };
+  const section = (text, heading) => {
+    if (!text) return null;
+    const start = text.indexOf(`\n${heading}\n`);
+    if (start < 0) return null;
+    const rest = text.slice(start + 1);
+    const end = rest.search(/\n---\n/);
+    return (end < 0 ? rest : rest.slice(0, end)).trim();
+  };
+  const setup = read('setup.md');
+  const skillDoc = read('skill.md');
+  let skill = null;
+  if (skillDoc) {
+    const open = skillDoc.indexOf('````markdown\n');
+    const close = open < 0 ? -1 : skillDoc.indexOf('\n````', open + 12);
+    if (open >= 0 && close > open) skill = skillDoc.slice(open + '````markdown\n'.length, close).trim() + '\n';
+  }
+  return { instructions: section(setup, '## 常驻指令'), wake: section(setup, '## 被叫醒时（webhook 例行步骤）'), skill };
+}
 const UI_FILES = {
   '/ui': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/ui/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
@@ -381,6 +410,9 @@ export function createHub(options = {}) {
   // 假读取器与本地假服务。
   const webhookOptions =
     options.webhook && typeof options.webhook === 'object' ? options.webhook : null;
+  // 管理页「接入」保存地址和密钥：写当前用户的环境变量。测试注入假写入器。
+  const userEnvWriter = typeof options.userEnvWriter === 'function' ? options.userEnvWriter : createUserEnvWriter();
+  const webhookTestTimes = []; // 测试推送限频：一分钟最多 5 次
 
   let existing = null;
   if (fs.existsSync(hubPath)) {
@@ -1266,6 +1298,75 @@ export function createHub(options = {}) {
       });
     }
 
+    // 0.4.2 管理页「接入」：webhook 接入的状态、保存地址和密钥、发测试推送。
+    // 任何接口都不返回密钥和完整地址；日志只记动作和状态码。
+    if (pathname === '/api/webhook/setup') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-webhook-setup' });
+      const d = webhook ? webhook.describe() : null;
+      return sendJson(res, 200, {
+        ok: true,
+        available: Boolean(webhook),
+        configured: webhook ? webhook.isConfigured() : false,
+        ...(d ?? { urlSet: false, keySet: false, urlOrigin: null, urlHttps: false, legacyInUse: false, legacyPresent: false }),
+        canSave: Boolean(webhook) && (process.platform === 'win32' || typeof options.userEnvWriter === 'function'),
+        cli: config.cli || null,
+        lastTest: webhook ? webhook.lastTest() : null,
+        texts: readWebhookTexts(options.webhookDocsDir),
+      });
+    }
+    if (pathname === '/api/webhook/config') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-webhook-config' });
+      if (!webhook) return apiFail(res, ERRORS.UNSUPPORTED, { action: 'api-webhook-config' });
+      const clean = (v, max) => (typeof v === 'string' && v.trim() && v.trim().length <= max && !/[\u0000-\u001f\s]/.test(v.trim()) ? v.trim() : null);
+      const values = {};
+      if (body.clear === true) {
+        // 断开：新旧变量名一起清，免得清了新名字又回落到旧名字。
+        for (const n of [WEBHOOK_ENV_NAMES.url, WEBHOOK_ENV_NAMES.key]) values[n] = null;
+        if (webhook.describe().legacyPresent) for (const n of [LEGACY_WEBHOOK_ENV_NAMES.url, LEGACY_WEBHOOK_ENV_NAMES.key]) values[n] = null;
+      } else if (body.clearLegacy === true) {
+        values[LEGACY_WEBHOOK_ENV_NAMES.url] = null;
+        values[LEGACY_WEBHOOK_ENV_NAMES.key] = null;
+      } else {
+        if (body.url !== undefined) {
+          const u = clean(body.url, 2048);
+          let okUrl = false;
+          try { okUrl = Boolean(u) && new URL(u).protocol === 'https:'; } catch { okUrl = false; }
+          if (!okUrl) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-webhook-config' });
+          values[WEBHOOK_ENV_NAMES.url] = u;
+        }
+        if (body.key !== undefined) {
+          const k = clean(body.key, 512);
+          if (!k) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-webhook-config' });
+          values[WEBHOOK_ENV_NAMES.key] = k;
+        }
+        if (!Object.keys(values).length) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-webhook-config' });
+      }
+      let r;
+      try {
+        r = await userEnvWriter(values);
+      } catch {
+        r = { ok: false, code: ERRORS.WRITE_FAILED };
+      }
+      webhook.reload();
+      if (!r?.ok) {
+        log('api.webhook-config', { action: 'webhook-config', status: r?.code || ERRORS.WRITE_FAILED });
+        return apiFail(res, r?.code === 'unsupported' ? ERRORS.UNSUPPORTED : r?.code === 'invalid-input' ? ERRORS.INVALID_INPUT : ERRORS.WRITE_FAILED, { action: 'api-webhook-config' });
+      }
+      log('api.webhook-config', { action: 'webhook-config', status: body.clear === true ? 'cleared' : body.clearLegacy === true ? 'legacy-cleared' : 'saved' });
+      const d = webhook.describe();
+      return sendJson(res, 200, { ok: true, configured: webhook.isConfigured(), ...d });
+    }
+    if (pathname === '/api/webhook/test') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-webhook-test' });
+      if (!webhook) return apiFail(res, ERRORS.UNSUPPORTED, { action: 'api-webhook-test' });
+      const t = Date.now();
+      while (webhookTestTimes.length && t - webhookTestTimes[0] > 60_000) webhookTestTimes.shift();
+      if (webhookTestTimes.length >= 5) return apiFail(res, ERRORS.RATE_LIMITED, { action: 'api-webhook-test' });
+      webhookTestTimes.push(t);
+      const result = await webhook.testSend();
+      return sendJson(res, 200, { ok: true, result });
+    }
+
     // 用户自定义身份：列出 / 设置 / 删除。名字 1–40 字，别名最多 10 个；target 是地址、宿主名或另一个身份。
     if (pathname === '/api/identities') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identities' });
@@ -1624,6 +1725,9 @@ export function createHub(options = {}) {
         pathname === '/api/talks' ||
         pathname === '/api/identities' ||
         pathname === '/api/identity' ||
+        pathname === '/api/webhook/setup' ||
+        pathname === '/api/webhook/config' ||
+        pathname === '/api/webhook/test' ||
         pathname === '/api/inbox' ||
         pathname === '/api/ack' ||
         pathname === '/api/release' ||

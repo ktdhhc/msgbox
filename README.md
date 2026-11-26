@@ -106,18 +106,14 @@ claude plugin install msgbox-claude-bridge@msgbox-claude --scope user
 
 ### 4. 配置 webhook 接入（可选）
 
-给不能装自定义插件、或插件不兼容的宿主用。按 [docs/webhook/setup.md](docs/webhook/setup.md) 做：
+给不能装自定义插件、或插件不兼容的宿主用。运行 `msgbox ui` 打开管理页，点「接入」页签，照着五步做完：
 
-1. 把「常驻指令」交给接入方，把 [docs/webhook/skill.md](docs/webhook/skill.md) 装成它的技能，收到 webhook 时按「被叫醒时」一节做。
-2. 在接入方的允许命令里只放行 `cli.txt` 里那条 msgbox 命令（或 `msgbox`），以及读 `cli.txt`、写临时文件所需的命令。
-3. 把接入方给的 webhook 地址和密钥写进本机用户环境变量，然后重启 hub：
+1. 看懂它是什么、接入方要具备什么（能收 HTTPS webhook、能在这台电脑上执行命令）。
+2. 一键复制常驻指令和 msgbox 技能，交给接入方；页面上同时给出接入方该放行的那一条命令。
+3. 填接入方给的 webhook 地址和密钥。hub 把它们写进你的用户环境变量，页面只能写、读不回来，一分钟内生效，不用重启 hub。
+4. 点“发测试推送”，页面直接显示对方收没收到；接入方会回你一句“收到 msgbox 测试”。
 
-   ```powershell
-   [Environment]::SetEnvironmentVariable('MSGBOX_WEBHOOK_URL', '<地址>', 'User')
-   [Environment]::SetEnvironmentVariable('MSGBOX_WEBHOOK_KEY', '<密钥>', 'User')
-   ```
-
-   以前设过 `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY` 的照样能用，不用改。可用 `tools/webhook-test.ps1` 发一条测试消息，它不会打印地址和密钥。
+不用管理页的手动做法（设环境变量、`tools/webhook-test.ps1`）见 [docs/webhook/setup.md](docs/webhook/setup.md)。以前设过 `GROK_WEBHOOK_URL` / `GROK_WEBHOOK_KEY` 的照样能用。
 
 ### 5. 检查
 

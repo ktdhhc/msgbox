@@ -202,13 +202,14 @@ const page = { sessions: 0, events: 0 };
 
 try { tab = sessionStorage.getItem('msgbox.tab') || tab; } catch { /* 忽略 */ }
 try { party = sessionStorage.getItem('msgbox.party') || ''; } catch { /* 忽略 */ }
-if (!['sessions', 'events', 'inbox', 'identities'].includes(tab)) tab = 'sessions';
+if (!['sessions', 'events', 'inbox', 'identities', 'connect'].includes(tab)) tab = 'sessions';
 
 function showTab(name) {
   tab = name;
   try { sessionStorage.setItem('msgbox.tab', name); } catch { /* 忽略 */ }
   for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.tab === name);
   for (const p of document.querySelectorAll('[data-panel]')) p.hidden = p.dataset.panel !== name;
+  if (name === 'connect' && token) loadConnect();
 }
 
 function setParty(next) {
@@ -330,6 +331,10 @@ function renderParties(data) {
         el('div', { class: 'name' }, el('span', { class: 'dot ' + st.dot }), hostTag(h.host), h.name, st.chip),
         named,
         el('div', { class: 'sub' }, st.off ? '给不能装插件的宿主用，需要时再配' : st.woke ? '最近叫醒 ' + ago(st.woke.at, data.now) + '（#' + st.woke.id + '）' : '最近没有叫醒过'),
+        el('div', { class: 'sub' }, el('span', {
+          class: 'textlink', role: 'link', tabindex: '0',
+          onclick: (e) => { e.stopPropagation(); showTab('connect'); },
+        }, st.off ? '去接入 →' : '接入设置 →')),
         el('div', { class: 'sub' }, partyCounts(data, h.host))));
       continue;
     }
@@ -789,6 +794,262 @@ for (const id of ['idName', 'idAliases', 'idTarget', 'idDesc']) {
   $(id).addEventListener('input', () => { $(id).removeAttribute('aria-invalid'); if (!$('idOk').hidden) showIdMessage(null); });
 }
 
+// ---- 接入（webhook 向导）----------------------------------------------------------
+// 状态和要复制的原文从 /api/webhook/setup 读；地址和密钥只写不读，页面上只显示域名。
+// 表单输入框不随定时刷新重画，只更新状态文字。
+
+let setup = null;
+let connectOpened = false; // 第一次拿到状态后，已接好的就把 1、2 步收起来
+let clearPending = false;
+let clearTimer = null;
+const TEST_FAILURE = {
+  unconfigured: '还没填地址和密钥',
+  unauthorized: '对方拒绝了：密钥不对',
+  'not-found': '地址不对：对方说没有这个入口',
+  http: '对方返回了错误',
+  timeout: '超时：对方没有及时响应',
+  dns: '找不到这个域名，检查地址有没有写错',
+  refused: '连接被拒绝，对方的服务可能没开',
+  tls: '证书有问题（过期、自签或域名不符）',
+  network: '连不上对方',
+};
+const CONFIG_ERRORS = {
+  'invalid-input': '没存上：地址必须是 https 开头的完整网址，密钥不能有空格或换行',
+  unsupported: '没存上：这台电脑上 hub 不能代写环境变量，请按 docs/webhook/setup.md 手动设置',
+  'write-failed': '没存上：写环境变量失败了，再试一次；还不行就按 docs/webhook/setup.md 手动设置',
+};
+
+function copiedBefore() {
+  try { return localStorage.getItem('msgbox.webhookCopied') === '1'; } catch { return false; }
+}
+
+function bundleText(t) {
+  if (!t?.instructions || !t?.wake || !t?.skill) return null;
+  return [
+    '请把下面三段分别存好：第一段作为你的长期指令；第二段是你收到 msgbox webhook 时的例行步骤；第三段存成名为“msgbox”的技能（如果已有旧的“msgbox 调度”技能，用它替换）。',
+    '',
+    '===== 第一段：长期指令 =====',
+    '',
+    t.instructions,
+    '',
+    '===== 第二段：收到 webhook 时 =====',
+    '',
+    t.wake,
+    '',
+    '===== 第三段：msgbox 技能 =====',
+    '',
+    t.skill,
+  ].join('\n');
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = el('textarea', { style: 'position:fixed;left:-9999px;top:0' });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    ta.remove();
+    return ok;
+  }
+}
+
+function flash(id, text, isError = false) {
+  const node = $(id);
+  node.className = isError ? 'form-error' : 'form-ok';
+  node.textContent = text;
+  node.hidden = false;
+  clearTimeout(node._t);
+  node._t = setTimeout(() => { node.textContent = ''; }, 4000);
+}
+
+async function copyPart(kind) {
+  const t = setup?.texts;
+  const text = kind === 'bundle' ? bundleText(t) : t?.[kind];
+  if (!text) return flash('copyMsg', '找不到 docs/webhook 里的原文，仓库可能不完整', true);
+  if (!(await copyText(text))) return flash('copyMsg', '复制失败：浏览器不让写剪贴板，请展开“看要复制的原文”手动复制', true);
+  if (kind === 'bundle' || kind === 'skill') {
+    try { localStorage.setItem('msgbox.webhookCopied', '1'); } catch { /* 忽略 */ }
+  }
+  flash('copyMsg', kind === 'bundle' ? '已复制三段，贴给接入方吧' : '已复制');
+  renderConnect();
+}
+
+function testLine(r, now) {
+  if (!r) return el('span', { class: 'why' }, '还没测过');
+  const when = r.at ? '（' + ago(r.at, now) + '）' : '';
+  if (r.ok) return el('span', {}, chip('收到了', 'green'), ` HTTP ${r.httpStatus} · ${r.ms < 1000 ? r.ms + ' 毫秒' : (r.ms / 1000).toFixed(1) + ' 秒'} ${when}`);
+  const why = TEST_FAILURE[r.failure] || '失败';
+  return el('span', {}, chip('没收到', 'red'), ' ' + why + (r.httpStatus ? `（HTTP ${r.httpStatus}）` : '') + ' ' + when);
+}
+
+function setStepDone(n, done) {
+  const d = $('step' + n);
+  d.classList.toggle('done', done);
+  d.querySelector('.step-done').hidden = !done;
+}
+
+function renderConnect() {
+  if (!setup) return;
+  const s = setup;
+  const now = last?.now ?? Date.now();
+  const woke = (last?.events || []).find((e) => e.wake === 'woke' || e.wake === 'woke-retry' || e.wake === 'stale-woke');
+  const saved = s.urlSet && s.keySet;
+  const tested = Boolean(s.lastTest?.ok) || Boolean(woke);
+
+  $('connectUnavailable').hidden = s.available !== false;
+  $('connectState').replaceChildren(
+    el('span', {}, '地址 ', s.urlSet ? chip(s.urlOrigin ? s.urlOrigin + '/…' : '已设置', s.urlHttps ? 'green' : 'amber', s.urlHttps ? '' : '不是 https 地址') : chip('未设置')),
+    el('span', {}, '密钥 ', s.keySet ? chip('已设置', 'green') : chip('未设置')),
+    el('span', {}, '最近测试 ', testLine(s.lastTest, now)),
+    el('span', {}, '最近叫醒 ', woke ? `${ago(woke.at, now)}（#${woke.id}）` : '没有'),
+  );
+  $('countConnect').textContent = saved ? '✓' : '';
+
+  setStepDone(1, saved);
+  setStepDone(2, saved);
+  setStepDone(3, copiedBefore());
+  setStepDone(4, saved);
+  setStepDone(5, tested);
+  if (!connectOpened) {
+    connectOpened = true;
+    if (saved) { $('step1').open = false; $('step2').open = false; }
+    if (saved && copiedBefore()) $('step3').open = false;
+  }
+
+  // 第 3 步：原文和放行命令
+  const bundle = bundleText(s.texts);
+  $('bundlePreview').textContent = bundle || '找不到 docs/webhook 里的原文，仓库可能不完整。';
+  for (const id of ['copyBundle', 'copyInstr', 'copyWake', 'copySkill', 'dlSkill']) $(id).disabled = !bundle;
+  $('cliLine').textContent = s.cli || '（hub 没有写 cli.txt，运行 msgbox status 看看）';
+
+  // 第 4 步：已保存的状态和按钮
+  $('whSaved').textContent = saved
+    ? `已接好：地址 ${s.urlOrigin ? s.urlOrigin + '/…' : '已设置'}，密钥已设置。要换就重新填，只填要换的那一项。`
+    : s.urlSet ? '地址已设置，还差密钥。' : s.keySet ? '密钥已设置，还差地址。' : '';
+  $('whUrl').placeholder = s.urlSet ? '已设置，留空表示不改' : 'https://…';
+  $('whKey').placeholder = s.keySet ? '已设置，留空表示不改' : '接入方给的密钥';
+  $('whClear').hidden = !(s.urlSet || s.keySet);
+  $('whClear').textContent = clearPending ? '确认断开？' : '断开';
+  $('whClear').classList.toggle('danger', clearPending);
+  $('whClearLegacy').hidden = !s.legacyPresent;
+  $('whClearLegacy').title = s.legacyInUse ? '现在还在用旧变量名 GROK_WEBHOOK_*；先保存新的再清' : '旧变量 GROK_WEBHOOK_* 还在，已被新值覆盖';
+  for (const id of ['whUrl', 'whKey', 'whSave', 'whClear', 'whClearLegacy']) $(id).disabled = !s.canSave;
+  if (!s.canSave && s.available !== false) {
+    $('whSaved').textContent = '这台电脑上 hub 不能代写环境变量，请按 docs/webhook/setup.md 手动设置。' + ($('whSaved').textContent ? ' ' + $('whSaved').textContent : '');
+  }
+  $('whTest').disabled = s.available === false;
+  if (!$('whTestResult').dataset.busy) $('whTestResult').replaceChildren(s.lastTest ? testLine(s.lastTest, now) : '');
+}
+
+async function loadConnect() {
+  try {
+    setup = (await api('/api/webhook/setup'));
+    renderConnect();
+  } catch (err) {
+    $('connectState').replaceChildren(el('span', { class: 'form-error' }, '读不到接入状态（' + err.message + '）'));
+  }
+}
+
+function showWh(kind, text) {
+  $('whError').hidden = kind !== 'error';
+  $('whOk').hidden = kind !== 'ok';
+  if (kind === 'error') $('whError').textContent = text;
+  if (kind === 'ok') $('whOk').textContent = text;
+}
+
+async function saveWebhook(body, okText) {
+  try {
+    const r = await api('/api/webhook/config', { method: 'POST', body: JSON.stringify(body) });
+    $('whUrl').value = '';
+    $('whKey').value = '';
+    $('whKey').type = 'password';
+    $('whKeyShow').textContent = '显示';
+    showWh('ok', okText(r));
+    await loadConnect();
+    refresh();
+  } catch (err) {
+    showWh('error', CONFIG_ERRORS[err.message] || '没存上：' + err.message);
+  }
+}
+
+$('whForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const url = $('whUrl').value.trim();
+  const key = $('whKey').value.trim();
+  for (const id of ['whUrl', 'whKey']) $(id).removeAttribute('aria-invalid');
+  if (!url && !key) { $('whUrl').setAttribute('aria-invalid', 'true'); $('whUrl').focus(); return showWh('error', '先填地址和密钥'); }
+  if (url && !/^https:\/\/[^\s/]+/i.test(url)) { $('whUrl').setAttribute('aria-invalid', 'true'); $('whUrl').focus(); return showWh('error', '地址要以 https:// 开头'); }
+  if (key && /\s/.test(key)) { $('whKey').setAttribute('aria-invalid', 'true'); $('whKey').focus(); return showWh('error', '密钥里不能有空格或换行'); }
+  const body = {};
+  if (url) body.url = url;
+  if (key) body.key = key;
+  saveWebhook(body, (r) => (r.configured ? '已保存，已经生效。去第 5 步发条测试吧' : r.urlSet ? '已保存地址，还差密钥' : '已保存密钥，还差地址'));
+});
+$('whKeyShow').addEventListener('click', () => {
+  const show = $('whKey').type === 'password';
+  $('whKey').type = show ? 'text' : 'password';
+  $('whKeyShow').textContent = show ? '隐藏' : '显示';
+  $('whKeyShow').setAttribute('aria-pressed', String(show));
+});
+$('whClear').addEventListener('click', () => {
+  if (!clearPending) {
+    clearPending = true;
+    clearTimeout(clearTimer);
+    clearTimer = setTimeout(() => { clearPending = false; renderConnect(); }, 4000);
+    return renderConnect();
+  }
+  clearPending = false;
+  clearTimeout(clearTimer);
+  saveWebhook({ clear: true }, () => '已断开：地址和密钥都清掉了');
+});
+$('whClearLegacy').addEventListener('click', () => saveWebhook({ clearLegacy: true }, () => '旧变量已清掉'));
+$('whTest').addEventListener('click', async () => {
+  const out = $('whTestResult');
+  out.dataset.busy = '1';
+  $('whTest').disabled = true;
+  out.replaceChildren(el('span', { class: 'why' }, '发送中…'));
+  try {
+    const r = await api('/api/webhook/test', { method: 'POST', body: '{}' });
+    if (setup) setup.lastTest = r.result;
+    out.replaceChildren(testLine(r.result, Date.now()));
+  } catch (err) {
+    out.replaceChildren(el('span', { class: 'form-error' }, err.message === 'rate-limited' ? '一分钟最多测 5 次，稍等再试' : '没发出去：' + err.message));
+  } finally {
+    delete out.dataset.busy;
+    $('whTest').disabled = false;
+    loadConnect();
+  }
+});
+$('copyBundle').addEventListener('click', () => copyPart('bundle'));
+$('copyInstr').addEventListener('click', () => copyPart('instructions'));
+$('copyWake').addEventListener('click', () => copyPart('wake'));
+$('copySkill').addEventListener('click', () => copyPart('skill'));
+$('dlSkill').addEventListener('click', () => {
+  const text = setup?.texts?.skill;
+  if (!text) return;
+  const a = el('a', { href: URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' })), download: 'msgbox-skill.md' });
+  document.body.append(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  try { localStorage.setItem('msgbox.webhookCopied', '1'); } catch { /* 忽略 */ }
+  renderConnect();
+});
+for (const b of document.querySelectorAll('[data-copy-el]')) {
+  b.addEventListener('click', async () => {
+    const ok = await copyText($(b.dataset.copyEl).textContent);
+    const old = b.textContent;
+    b.textContent = ok ? '已复制' : '复制失败';
+    setTimeout(() => { b.textContent = old; }, 1500);
+  });
+}
+$('nameWebhook').addEventListener('click', () => startIdentity({ target: 'webhook' }));
+for (const id of ['whUrl', 'whKey']) $(id).addEventListener('input', () => { $(id).removeAttribute('aria-invalid'); if (!$('whOk').hidden) showWh(null); });
+
 function render() {
   if (!last) return;
   renderParties(last);
@@ -796,6 +1057,7 @@ function render() {
   renderEvents(last);
   renderInbox(last);
   renderIdentities(last);
+  if (tab === 'connect') renderConnect();
 }
 
 async function refresh() {
