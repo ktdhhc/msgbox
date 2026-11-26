@@ -38,6 +38,9 @@
 //  - 0.3.9：代码不变，回调技能补上“回报送到谁”（产品经理直接发来的送回产品经理）与 send。
 //  - 0.3.10：代码不变，回调技能讲清消息末尾 <msgbox_reminder> 的含义（hub 把身份说明缩成两行）。
 //  - 0.3.11：代码不变，回调技能加上订阅（watch --for，一个会话可被多方订阅）与 --kind done/attention 提醒。
+//  - 0.4.2（真机验收）：授权被撤又恢复后重订会话列表（订阅报错、会话接口 not-granted 后又成功、
+//    订阅后迟迟没有首个快照，三种情况都重订），否则授权回来后事件一直不报；answer --decline 对权限
+//    审批改选它自己的“拒绝”选项（ZCode 不认 action:'decline'）。
 //  - 0.4.1：代码不变；回调技能不再默认点名任何模型或角色，webhook 接入方的地址叫 webhook。
 //  - 0.4.0（对照 ZCode 4.0 插件接口，msgbox 0.4.0 去角色）：
 //    · 握手不再报角色，改报能做的动作（actions，按 ctx 上实际有的方法）与会上报的事件（events）。
@@ -66,7 +69,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.4.1';
+const PLUGIN_VERSION = '0.4.2';
 const SESSION_NOT_FOUND = 'proto.sessionNotFound'; // 宿主冷会话拒收码（0.3.5 实测）
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
@@ -132,6 +135,7 @@ const TIMINGS = Object.freeze({
   interactionsTimeoutMs: 5_000, // read --interactions 临时订阅等第一份快照的上限
   inputRowsTimeoutMs: 5_000, // 新一轮开始时读最近 userInput 行的上限
   stopGraceMs: 1_000, // deactivate 等待在途执行收尾的最长时间（waitSessions 跨 RPC 不可取消）
+  listQuietMs: 30_000, // 订阅后这么久连首个快照都没来：多半是没授权时订上的，重订（每次翻倍，最长 10 分钟）
 });
 
 const CONTROLLED_CODE_RE = /^[a-z][a-z0-9-]{0,63}$/;
@@ -580,6 +584,10 @@ export function createBridge(ctx, options = {}) {
     loopPromise: null,
     heartbeat: null,
     subscription: null,
+    grantLost: false, // 会话接口回过 not-granted：下一次调用成功时重订列表与交互
+    listSubscribedAt: 0, // 这次列表订阅的时刻
+    listSeen: false, // 这次订阅收到过事件（首个快照）
+    listQuietMs: 0, // 当前的“没动静就重订”阈值；0 = 按默认
     cfg: null, // 当前连接使用的 {port, token}
     inFlight: 0,
     aborts: new Set(), // 在途请求的 AbortController 登记项
@@ -631,11 +639,19 @@ export function createBridge(ctx, options = {}) {
 
   // ---- 会话动作调用包装：ctx 异常只保留已知枚举码 --------------------------
   async function callSession(method, input) {
+    let res;
     try {
-      return await ctx.sessions[method](input);
+      res = await ctx.sessions[method](input);
     } catch (err) {
+      // 授权被撤（例如插件升级后多申请了权限、用户还没重新同意）：记下来，授权回来后重订。
+      if (err?.code === 'not-granted' || err?.code === 'not-declared') core.grantLost = true;
       throw asSessionError(err?.code);
     }
+    if (core.grantLost) {
+      core.grantLost = false;
+      resubscribe('grant-restored');
+    }
+    return res;
   }
 
   // ---- 票03：ctx.models.list() 无入参、返回数组；异常同样只保留已知枚举码 ----
@@ -925,11 +941,34 @@ export function createBridge(ctx, options = {}) {
     if (typeof input.freeText === 'string') answer.freeText = input.freeText;
     if (['accept', 'decline', 'cancel'].includes(input.action)) answer.action = input.action;
     if (Object.keys(answer).length === 0) throw controlled(CODE.INVALID_INPUT);
+    // ZCode 的权限审批不认 action:'decline'（回 invalid-input），要选它自己的“拒绝”选项。
+    if (answer.action === 'decline' && answer.optionId === undefined) {
+      const deny = await denyOptionOf(sessionId, input.interactionId);
+      if (deny) {
+        delete answer.action;
+        answer.optionId = deny;
+      }
+    }
     const res = await callSession('resolveInteraction', {
       sessionId, interactionId: reqString(input.interactionId), answer, requestId: reqString(task.requestId),
     });
     const status = res?.status === 'accepted' || res?.status === 'stale' ? res.status : 'unknown';
     return { status, interactionId: input.interactionId, requestId: task.requestId, session: toHostSessionRef(sessionId) };
+  }
+
+  /** 某个待处理审批的“拒绝”选项 id（deny / reject…）；找不到或读不到返回 null。 */
+  async function denyOptionOf(sessionId, interactionId) {
+    let ev;
+    try {
+      ev = await interactionsOf(sessionId);
+    } catch {
+      return null;
+    }
+    const list = Array.isArray(ev?.interactions) ? ev.interactions : [];
+    const it = list.find((i) => String(i?.interactionId ?? '') === interactionId);
+    const options = Array.isArray(it?.payload?.options) ? it.payload.options : [];
+    const deny = options.find((o) => /^(deny|reject)/i.test(String(o?.kind ?? '')) || /^(deny|reject)/i.test(String(o?.optionId ?? '')));
+    return deny ? String(deny.optionId) : null;
   }
 
   async function runFlag(task, input, method, field) {
@@ -1417,20 +1456,50 @@ export function createBridge(ctx, options = {}) {
   }
 
   function attachSubscription() {
+    let sub = null;
     try {
-      core.subscription = ctx.sessions.onDidChangeList(
+      sub = ctx.sessions.onDidChangeList(
         (ev) => {
+          core.listSeen = true;
+          core.listQuietMs = 0;
           try {
             handleListEvent(ev);
           } catch {
             logWarn('list-event-handling-failed');
           }
         },
-        () => logWarn('list-subscription-ended'), // 错误对象不入日志（可能含宿主文本）
+        (err) => {
+          // 订阅断了（多半是授权还没给或被撤）：清掉，心跳定时器会重订。错误对象不入日志（可能含宿主文本）。
+          if (core.subscription === sub) core.subscription = null;
+          if (err?.code === 'not-granted' || err?.code === 'not-declared') core.grantLost = true;
+          logWarn('list-subscription-ended');
+        },
       );
-    } catch {
+      core.subscription = sub;
+      core.listSubscribedAt = Date.now();
+      core.listSeen = false;
+    } catch (err) {
+      core.subscription = null;
+      if (err?.code === 'not-granted' || err?.code === 'not-declared') core.grantLost = true;
       logWarn('list-subscribe-failed');
     }
+  }
+
+  /** 重订会话列表；交互订阅也清掉重来（之前因为没授权订不上的会话再给一次机会）。 */
+  function resubscribe(reason) {
+    if (core.stopped) return;
+    if (core.subscription) {
+      try {
+        core.subscription.dispose();
+      } catch {
+        /* 忽略 */
+      }
+      core.subscription = null;
+    }
+    for (const id of [...core.interactionSubs.keys()]) disposeInteractions(id);
+    core.noInteractions.clear();
+    logInfo(`list-resubscribe reason=${reason}`);
+    attachSubscription();
   }
 
   // ---- 生命周期 -------------------------------------------------------------
@@ -1439,6 +1508,14 @@ export function createBridge(ctx, options = {}) {
     core.started = true;
     attachSubscription();
     core.heartbeat = setInterval(() => {
+      if (!core.stopped && !core.subscription) attachSubscription(); // 订阅断了就重订
+      else if (!core.stopped && !core.listSeen) {
+        const quiet = core.listQuietMs || timings.listQuietMs;
+        if (Date.now() - core.listSubscribedAt >= quiet) {
+          core.listQuietMs = Math.min(quiet * 2, 600_000);
+          resubscribe('no-snapshot');
+        }
+      }
       if (core.stopped || !core.connected || !core.cfg) return;
       if (core.inFlight <= 0) return; // 空闲时 pull 本身即心跳
       helloOnce(core.cfg)

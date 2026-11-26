@@ -97,7 +97,8 @@ export function createFakeCtx(options = {}) {
   const behaviors = new Map();
   let listListener = null;
   let listOnError = null;
-  let listDisposed = false;
+  let listSub = null; // 当前这一次列表订阅 { disposed }
+  let listSubscribeCount = 0;
 
   const sessions = {};
   const omit = new Set(options.omit ?? []); // 模拟旧版宿主：没有这些方法
@@ -113,14 +114,20 @@ export function createFakeCtx(options = {}) {
   }
 
   sessions.onDidChangeList = (listener, onError) => {
+    listSubscribeCount += 1;
+    if (options.listSubscribeThrows?.(listSubscribeCount)) {
+      throw Object.assign(new Error('host free text'), { code: options.listSubscribeThrows(listSubscribeCount) });
+    }
+    const sub = { disposed: false };
+    listSub = sub;
     listListener = listener;
     listOnError = onError ?? null;
     return {
       get disposed() {
-        return listDisposed;
+        return sub.disposed;
       },
       dispose() {
-        listDisposed = true;
+        sub.disposed = true;
       },
     };
   };
@@ -197,7 +204,7 @@ export function createFakeCtx(options = {}) {
     },
 
     emitListEvent(ev) {
-      if (!listListener || listDisposed) throw new Error('list subscription is not active');
+      if (!listListener || !listSub || listSub.disposed) throw new Error('list subscription is not active');
       listListener(ev);
     },
     emitListError(err) {
@@ -205,7 +212,10 @@ export function createFakeCtx(options = {}) {
       listOnError(err);
     },
     get subscriptionDisposed() {
-      return listDisposed;
+      return listSub ? listSub.disposed : false;
+    },
+    get listSubscribeCount() {
+      return listSubscribeCount;
     },
 
     /** 交互订阅：发一份 {sessionId, logEpoch, revision, mode, interactions}。 */
