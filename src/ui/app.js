@@ -374,12 +374,14 @@ function phaseOf(ref, data) {
   const trusted = live?.status && (live.source === 'live' || live.status !== 'idle');
   const liveNewer = trusted && live.at && live.at >= (hub?.at ?? 0);
   const bg = hub?.background;
+  // 0.4.4：对不上结束记录、又不是最近一轮启动的后台命令，可能已在会话忙时结束（ZCode 不留痕迹），不算在跑，只在提示里说。
+  const unsureNote = hub?.unsure > 0 ? `；另有 ${hub.unsure} 个较早的后台命令看不出是否已结束，没算进去` : '';
   if (liveNewer) {
     if (live.status === 'running') return ['在跑', 'blue', '宿主报告主 agent 正在运行'];
     if (live.status === 'needs_attention') return ['等你处理', 'red', '宿主报告会话在等审批/提问'];
     if (live.status === 'idle') {
-      if (hub?.phase === 'paused' && bg > 0) return [`暂停 · 后台 ${bg}`, 'amber', '主 agent 停下了，后台任务还没回来'];
-      return ['已停下', 'green', bg == null ? '宿主报告主 agent 空闲；这个会话读不到后台任务数，后台可能还有任务' : '宿主报告主 agent 空闲'];
+      if (hub?.phase === 'paused' && bg > 0) return [`暂停 · 后台 ${bg}`, 'amber', '主 agent 停下了，后台任务还没回来' + unsureNote];
+      return ['已停下', 'green', bg == null ? '宿主报告主 agent 空闲；这个会话读不到后台任务数，后台可能还有任务' : '宿主报告主 agent 空闲' + unsureNote];
     }
   }
   if (!hub || hub.phase === 'unknown') return ['未知', '', '还没收到它的停下事件'];
@@ -388,8 +390,8 @@ function phaseOf(ref, data) {
     return ['在跑', 'blue', why];
   }
   if (hub.phase === 'waiting-you') return ['等你处理', 'red', '最近一次是等审批/提问'];
-  if (hub.phase === 'paused') return [`暂停 · 后台 ${bg}`, 'amber', '主 agent 停下了，后台任务还没回来'];
-  return ['已停下', 'green', bg == null ? '最近一次停下（读不到后台任务数）' : '最近一次停下时没有后台任务'];
+  if (hub.phase === 'paused') return [`暂停 · 后台 ${bg}`, 'amber', '主 agent 停下了，后台任务还没回来' + unsureNote];
+  return ['已停下', 'green', bg == null ? '最近一次停下（读不到后台任务数）' : '最近一次停下时没有确定在跑的后台任务' + unsureNote];
 }
 
 function subText(list) {

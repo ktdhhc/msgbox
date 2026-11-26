@@ -1,6 +1,6 @@
 {
   "name": "msgbox-bridge",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "Official msgbox bridge (0.4.3): connects to the local msgbox hub and executes tasks against ZCode sessions (projects, models, list, read incl. activity and interactions, create, send, mode, rename, wait, interrupt, open, answer, archive, pin, toast); reports session state, each approval/question, the user's own input and native session-to-session messages (no content). No local listening port.",
   "author": {
     "name": "local"

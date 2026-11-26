@@ -1631,7 +1631,9 @@ export function createHub(options = {}) {
       });
       if (resumed && lastEvent) phase = 'running';
       const at = resumed && lastEvent ? resumed.at : lastEvent ? (lastEvent.recvAt ?? lastEvent.at) : null;
-      return { phase, background, resumed: lastEvent ? resumed : null, at };
+      const u = Number(lastEvent?.data?.backgroundUnsure);
+      const unsure = Number.isInteger(u) && u > 0 ? u : 0;
+      return { phase, background, unsure, resumed: lastEvent ? resumed : null, at };
     }
 
     // 管理页一次取齐：宿主表、身份、桥、订阅、给你的、扣下的、最近事件与转发（新→旧）。
@@ -1656,7 +1658,7 @@ export function createHub(options = {}) {
       const phases = {};
       for (const ref of new Set([...events, ...forwards, ...watches].map((x) => x.sessionRef).filter(isSafeSessionRef))) {
         const p = phaseOf(ref);
-        phases[ref] = { phase: p.phase, background: p.background, at: p.at, via: p.resumed?.via ?? null };
+        phases[ref] = { phase: p.phase, background: p.background, unsure: p.unsure, at: p.at, via: p.resumed?.via ?? null };
       }
       return sendJson(res, 200, {
         ok: true,

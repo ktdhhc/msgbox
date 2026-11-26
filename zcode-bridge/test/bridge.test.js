@@ -88,12 +88,12 @@ function rowOf(sessionId, status, extra = {}) {
 
 // ---- 03.1 清单 ----------------------------------------------------------------
 
-test('03.1+票04 清单与本地市场：0.4.3、fullAccess、notifications、rows:4，三处版本一致', () => {
+test('03.1+票04 清单与本地市场：0.4.4、fullAccess、notifications、rows:4，三处版本一致', () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(PLUGIN_DIR, '.zcode-plugin', 'plugin.json'), 'utf8'),
   );
   assert.equal(manifest.name, 'msgbox-bridge');
-  assert.equal(manifest.version, '0.4.3');
+  assert.equal(manifest.version, '0.4.4');
   assert.equal(manifest.extension.main, 'extension.mjs');
   assert.deepEqual(manifest.extension.grants, ['sessions.read', 'sessions.write', 'sessions.fullAccess', 'notifications']);
   // 依据：上游 EXTENSION_PROTOCOL_VERSIONS = { sessions:1, rows:4 }；isProtocolCompatible
@@ -110,12 +110,12 @@ test('03.1+票04 清单与本地市场：0.4.3、fullAccess、notifications、ro
   assert.equal(market.name, 'msgbox-local');
   const entry = market.plugins.find((p) => p.name === 'msgbox-bridge');
   assert.ok(entry, 'marketplace lists msgbox-bridge');
-  assert.equal(entry.version, '0.4.3');
+  assert.equal(entry.version, '0.4.4');
   assert.equal(entry.source, './plugins/msgbox-bridge');
 
   // 桥内报告版本与清单一致。
   const extSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'extension.mjs'), 'utf8');
-  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.4.3['"]/);
+  assert.match(extSrc, /PLUGIN_VERSION\s*=\s*['"]0.4.4['"]/);
 });
 
 // ---- 03.2 连接生命周期 ----------------------------------------------------------
@@ -127,7 +127,7 @@ test('03.2 假ctx+真hub 走通 读hub.json→hello→pull→领取→执行→r
     const bridgeRow = env.hub.hub.getBridge('zcode-bridge');
     assert.equal(bridgeRow.online, true);
     assert.equal(bridgeRow.host, 'zcode');
-    assert.equal(bridgeRow.version, '0.4.3');
+    assert.equal(bridgeRow.version, '0.4.4');
     assert.equal(bridgeRow.role, null, '0.4.0 不再报角色');
     // hosts 报告 = 清单声明的能力（非已授权状态）；fullAccess / notifications 声明后仍需重新授权。
     assert.deepEqual(bridgeRow.capabilities, ['sessions.read', 'sessions.write', 'sessions.fullAccess', 'notifications']);
@@ -1216,8 +1216,8 @@ test('0.3.2 summarizeRows：后台/前台、最后一段文字、之后的工具
 test('0.3.1(旧形状) 后台命令一启动就结束：按 workId 等结果回流；回流后不再算后台', async () => {
   const { summarizeRows, rowShapes } = await import('../plugins/msgbox-bridge/extension.mjs');
   const launched = [
-    { rowId: 1, kind: 'toolCall', toolName: 'Bash', status: 'success', backgrounded: true, workId: 'w1', createdAt: 1 },
-    { rowId: 2, kind: 'assistantText', text: '已派后台，等回流', createdAt: 2 },
+    { rowId: 1, kind: 'toolCall', toolName: 'Bash', status: 'success', backgrounded: true, workId: 'w1', createdAt: Date.now() - 2000 },
+    { rowId: 2, kind: 'assistantText', text: '已派后台，等回流', createdAt: Date.now() - 1000 },
   ];
   assert.equal(summarizeRows(launched).background, 1);
   const back = [...launched, { rowId: 3, kind: 'userInput', origin: 'backgroundResult', originMeta: { backgroundSource: 'bash', workId: 'w1' }, text: 'x', createdAt: 3 }];
@@ -1247,7 +1247,9 @@ test('0.3.2 真实形状：Bash 靠入参 run_in_background；结果回来是新
   const ret = (rowId, turnId, workId) => ({ rowId, turnId, kind: 'turnHeader', origin: 'backgroundResult',
     originMeta: { backgroundSource: 'bash', workId } });
   const oneBack = [...t1, ret(7, 'T2', 'exec_a'), { rowId: 8, turnId: 'T2', kind: 'assistantText', text: '还剩一个', state: 'complete' }];
-  assert.equal(summarizeRows(oneBack).background, 1, 'two launched, one returned');
+  // 0.4.4：认不出 id 的旧形状按条数抵消；剩下那个是上一轮启动的，可能已在忙时结束，只记 unsure。
+  assert.equal(summarizeRows(oneBack).background, 0, 'two launched, one returned');
+  assert.equal(summarizeRows(oneBack).backgroundUnsure, 1);
   const bothBack = [...oneBack, ret(9, 'T3', 'exec_b'), { rowId: 10, turnId: 'T3', kind: 'assistantText', text: 'SELFTEST 完成' }];
   assert.equal(summarizeRows(bothBack).background, 0);
   // 入参对象形式也认。
@@ -1457,4 +1459,41 @@ test('0.3.8 rename→renameSession：sessionId 去前缀、title/requestId 透�
   } finally {
     await env.teardown();
   }
+});
+
+test('0.4.4 后台命令按任务 id 对上结束记录；更早一轮启动又对不上的记 unsure，不算在跑', async () => {
+  const { summarizeRows, rowShapes } = await import('../plugins/msgbox-bridge/extension.mjs');
+  const now = 10_000_000;
+  const bash = (rowId, turnId, id, ageMs = 60_000) => ({ rowId, turnId, kind: 'toolCall', toolName: 'Bash', status: 'success',
+    input: { run_in_background: true }, createdAt: now - ageMs,
+    output: { text: `Command running in background with ID: ${id}. Output is being written to …`, display: { kind: 'bash_output' } } });
+  const head = (rowId, turnId, extra = {}) => ({ rowId, turnId, kind: 'turnHeader', ...extra });
+  const rows = [
+    head(1, 'T1', { origin: 'userInput' }),
+    bash(2, 'T1', 'exec_old', 2 * 60 * 60 * 1000), // 超过 1 小时：先剔掉
+    bash(3, 'T1', 'exec_a'), // 后面有回流：已结束
+    bash(4, 'T1', 'exec_b'), // TaskStop 停掉：已结束
+    bash(5, 'T1', 'exec_c'), // TaskOutput 读到终态：已结束
+    bash(6, 'T1', 'exec_d'), // 对不上，且是更早一轮启动：unsure
+    { rowId: 7, turnId: 'T1', kind: 'toolCall', toolName: 'TaskStop', status: 'success', input: { task_id: 'exec_b' }, output: { display: { kind: 'task_stop', taskId: 'exec_b' } } },
+    { rowId: 8, turnId: 'T1', kind: 'toolCall', toolName: 'TaskOutput', status: 'success', input: { task_id: 'exec_c' }, output: { display: { kind: 'task_output', taskStatus: 'completed' } } },
+    head(9, 'T2', { origin: 'backgroundResult', originMeta: { backgroundSource: 'bash', workId: 'exec_a' } }),
+    bash(10, 'T2', 'exec_e'), // 最近一轮启动、没结束记录：在跑
+    // 自动转后台（没有 run_in_background，但输出里有任务 id）也算。
+    { rowId: 11, turnId: 'T2', kind: 'toolCall', toolName: 'Bash', status: 'success', createdAt: now - 1000,
+      output: { text: 'Command running in background with ID: exec_f.', display: { kind: 'bash_output' } } },
+    { rowId: 12, turnId: 'T2', kind: 'subagent', status: 'success', backgrounded: true, workId: 'agent_1' },
+  ];
+  const s = summarizeRows(rows, { now });
+  assert.equal(s.background, 2);
+  assert.equal(s.backgroundUnsure, 1);
+  // TaskOutput 还在跑时不算结束。
+  const stillRunning = rows.map((r) => (r.rowId === 8 ? { ...r, output: { display: { kind: 'task_output', taskStatus: 'running' } } } : r));
+  assert.equal(summarizeRows(stillRunning, { now }).backgroundUnsure, 2);
+  // rowShapes：按 rowId 排序后取最后几行，读 output.display，带任务 id，不含正文。
+  const shapes = rowShapes([...rows].reverse(), 3);
+  assert.deepEqual(shapes.map((x) => x.rowId), [10, 11, 12]);
+  assert.equal(shapes[0].outputKind, 'bash_output');
+  assert.equal(shapes[0].taskId, 'exec_e');
+  assert.ok(!JSON.stringify(shapes).includes('Output is being written'));
 });

@@ -38,6 +38,9 @@
 //  - 0.3.9：代码不变，回调技能补上“回报送到谁”（产品经理直接发来的送回产品经理）与 send。
 //  - 0.3.10：代码不变，回调技能讲清消息末尾 <msgbox_reminder> 的含义（hub 把身份说明缩成两行）。
 //  - 0.3.11：代码不变，回调技能加上订阅（watch --for，一个会话可被多方订阅）与 --kind done/attention 提醒。
+//  - 0.4.4：后台命令按任务 id 对上结束记录（回流轮、TaskStop、TaskOutput 终态），先剔超过 1 小时的；
+//    对不上又不是最近一轮启动的，可能已在会话忙时结束（ZCode 不留痕迹），记 backgroundUnsure、不算在跑。
+//    自动转后台的命令（输出里有任务 id）也计入。rowShapes 改为按 rowId 排序后取最后几行，读 output.display。
 //  - 0.4.3：list 结果的 status 改用 onDidChangeList 的实时状态（ZCode 的 listSessions 状态是上一轮的
 //    保存结果，永远不会是 running），每行加 statusSource：'live'（实时）或 'saved'（还没收到实时状态）。
 //  - 0.4.2（真机验收）：授权被撤又恢复后重订会话列表（订阅报错、会话接口 not-granted 后又成功、
@@ -71,7 +74,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.4.3';
+const PLUGIN_VERSION = '0.4.4';
 const SESSION_NOT_FOUND = 'proto.sessionNotFound'; // 宿主冷会话拒收码（0.3.5 实测）
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
@@ -224,6 +227,7 @@ const clip = (text, max) => {
 export function rowShapes(rows, max = 40) {
   return (Array.isArray(rows) ? rows : [])
     .filter((r) => r && typeof r === 'object')
+    .sort((a, b) => (Number(a.rowId) || 0) - (Number(b.rowId) || 0))
     .slice(-max)
     .map((r) => {
       const o = { rowId: r.rowId, kind: r.kind };
@@ -239,9 +243,14 @@ export function rowShapes(rows, max = 40) {
         if (inBg) o.runInBackground = true;
         o.hasInput = r.input !== undefined;
       }
-      if (r.output && typeof r.output === 'object' && typeof r.output.kind === 'string') {
-        o.outputKind = r.output.kind;
-        if (typeof r.output.taskStatus === 'string') o.taskStatus = r.output.taskStatus;
+      const d = displayOf(r);
+      if (d && typeof d.kind === 'string') {
+        o.outputKind = d.kind;
+        if (typeof d.taskStatus === 'string') o.taskStatus = d.taskStatus;
+      }
+      if (r.kind === 'toolCall') {
+        const id = bgTaskIdOf(r) ?? taskIdOfInput(r);
+        if (id) o.taskId = id;
       }
       return o;
     });
@@ -297,6 +306,35 @@ export async function readRowsDeep(readRows, sessionId, {
 // 后台子 agent 由 subagent 行表示（带 workId 与状态）；发起它的工具行不重复计。
 const AGENT_LAUNCH_TOOLS = new Set(['Agent', 'Task']);
 
+// 后台命令的任务 id：ZCode 只写在启动行的输出文字里（“Command running in background with ID: exec_…”），
+// 结构字段里没有；结束回流的 turnHeader 带同一个 id（originMeta.workId）。
+const BG_ID_RE = /running in background with ID:\s*([A-Za-z0-9_-]{1,80})/;
+const STOP_TOOLS = new Set(['TaskStop', 'KillShell', 'KillBash']);
+const OUTPUT_TOOLS = new Set(['TaskOutput', 'BashOutput']);
+const taskIdOfInput = (r) => {
+  const i = r.input && typeof r.input === 'object' ? r.input : null;
+  const v = i ? (i.task_id ?? i.taskId ?? i.shell_id ?? i.bash_id) : undefined;
+  if (typeof v === 'string' && v) return v;
+  const m = typeof r.inputText === 'string' ? r.inputText.match(/"(?:task_id|taskId|shell_id|bash_id)"\s*:\s*"([A-Za-z0-9_-]{1,80})"/) : null;
+  return m ? m[1] : null;
+};
+const displayOf = (r) => (r.output && typeof r.output === 'object' && r.output.display && typeof r.output.display === 'object' ? r.output.display : null);
+export function bgTaskIdOf(r) {
+  if (typeof r.workId === 'string' && r.workId) return r.workId;
+  const text = r.output && typeof r.output === 'object' ? r.output.text : undefined;
+  const m = typeof text === 'string' ? text.match(BG_ID_RE) : null;
+  return m ? m[1] : null;
+}
+
+/**
+ * 0.4.4 后台命令的计数（对照 ZCode 4.0 源码）：ZCode 内部的后台任务登记（backgroundWorks）不开放给插件，
+ * 后台命令的行一启动就是 success、之后不再变；结束时会话空闲就开新一轮（turnHeader 带 workId），
+ * 会话正忙就插进当前轮（行里没有任何痕迹）。所以：
+ *  - 按任务 id 一一对上结束记录：回流轮、TaskStop/KillShell、TaskOutput 读到的终态；
+ *  - 启动超过 1 小时的先剔掉；
+ *  - 对不上结束记录的，只有在最近一轮里启动的才算在跑（background）；更早启动的可能已经在忙时结束、
+ *    看不到通知，单独记为 backgroundUnsure，不算在跑。
+ */
 export function summarizeRows(rows, { now = Date.now(), maxBashAgeMs = BG_BASH_MAX_AGE_MS, since = null } = {}) {
   // since：宿主这次启动的时刻；早于它启动的后台任务已随上次宿主进程退出。
   const startedBeforeHost = (r) => {
@@ -307,33 +345,50 @@ export function summarizeRows(rows, { now = Date.now(), maxBashAgeMs = BG_BASH_M
     .filter((r) => r && typeof r === 'object')
     .slice()
     .sort((a, b) => (Number(a.rowId) || 0) - (Number(b.rowId) || 0));
-  // 后台结果回流（2026-11-19 实测）：结果回来时会话开新一轮，turnHeader 的
-  // origin 为 backgroundResult，originMeta 带 backgroundSource 与 workId。
   const returns = list.filter((r) => r.originMeta && typeof r.originMeta === 'object'
     && (r.origin === 'backgroundResult' || r.origin === 'mailbox'));
-  const returnedIds = new Set(returns.map((r) => r.originMeta.workId).filter((w) => typeof w === 'string'));
+  // 已结束的任务 id：回流轮、停掉任务的工具、读到终态的输出工具。
+  const ended = new Set(returns.map((r) => r.originMeta.workId).filter((w) => typeof w === 'string'));
+  for (const r of list) {
+    if (r.kind !== 'toolCall') continue;
+    const d = displayOf(r);
+    if (STOP_TOOLS.has(r.toolName)) {
+      const id = (typeof d?.taskId === 'string' && d.taskId) || taskIdOfInput(r);
+      if (id) ended.add(id);
+    } else if (OUTPUT_TOOLS.has(r.toolName)) {
+      const st = typeof d?.taskStatus === 'string' ? d.taskStatus : null;
+      const id = taskIdOfInput(r);
+      if (id && st && st !== 'running') ended.add(id);
+    }
+  }
+  // 最近一轮从哪一行开始：只有这之后启动、又没结束记录的后台命令才确定算在跑。
+  let lastTurnRowId = -Infinity;
+  for (const r of list) if (r.kind === 'turnHeader') lastTurnRowId = Number(r.rowId) || 0;
   const FINISHED_BAD = new Set(['error', 'cancelled', 'failed']);
-  // 后台命令的 Bash 行一启动就是 success，且不带 backgrounded/workId，只能看入参。
+  // 后台命令：入参 run_in_background、宿主标 backgrounded，或输出里写着转到后台的任务 id（含自动转后台）。
   const launchedInBackground = (r) => r.kind === 'toolCall' && !FINISHED_BAD.has(r.status)
-    && !AGENT_LAUNCH_TOOLS.has(r.toolName) && (
+    && !AGENT_LAUNCH_TOOLS.has(r.toolName) && !STOP_TOOLS.has(r.toolName) && !OUTPUT_TOOLS.has(r.toolName) && (
     r.backgrounded === true
     || (r.input && typeof r.input === 'object' && r.input.run_in_background === true)
-    || (typeof r.inputText === 'string' && /"run_in_background"\s*:\s*true/.test(r.inputText)));
-  // 没有 workId 的启动按「回来的 bash 结果里对不上已知 workId 的条数」逐个抵消。
-  const knownIds = new Set(list.map((r) => r.workId).filter((w) => typeof w === 'string'));
+    || (typeof r.inputText === 'string' && /"run_in_background"\s*:\s*true/.test(r.inputText))
+    || bgTaskIdOf(r) !== null);
+  // 认不出 id 的启动（旧形状）按「对不上已知 id 的 bash 回流条数」逐个抵消。
+  const knownIds = new Set(list.map((r) => (r.kind === 'toolCall' ? bgTaskIdOf(r) : r.workId)).filter((w) => typeof w === 'string'));
   let unmatchedBashReturns = returns.filter((r) => r.originMeta.backgroundSource === 'bash'
     && !(typeof r.originMeta.workId === 'string' && knownIds.has(r.originMeta.workId))).length;
-  const inFlight = (r) => {
-    if (r.status === 'running') return true;
-    if (r.kind === 'subagent') return false;
-    if (typeof r.workId === 'string') return !returnedIds.has(r.workId);
-    if (unmatchedBashReturns > 0) { unmatchedBashReturns -= 1; return false; }
+  // 返回 'yes' | 'unsure' | 'no'。
+  const bashState = (r) => {
+    if (r.status === 'running') return 'yes';
     const started = Number(r.startedAt ?? r.createdAt);
-    if (Number.isFinite(started) && now - started > maxBashAgeMs) return false;
-    return true;
+    if (Number.isFinite(started) && now - started > maxBashAgeMs) return 'no';
+    const id = bgTaskIdOf(r);
+    if (id) { if (ended.has(id)) return 'no'; }
+    else if (unmatchedBashReturns > 0) { unmatchedBashReturns -= 1; return 'no'; }
+    return (Number(r.rowId) || 0) > lastTurnRowId ? 'yes' : 'unsure';
   };
   const background = [];
   const running = [];
+  let unsure = 0;
   let lastText = null;
   let lastTextIdx = -1;
   let lastActivityAt = null;
@@ -347,7 +402,10 @@ export function summarizeRows(rows, { now = Date.now(), maxBashAgeMs = BG_BASH_M
     }
     if (r.kind === 'toolCall' || r.kind === 'subagent') {
       const bg = r.kind === 'subagent' ? r.backgrounded === true : launchedInBackground(r);
-      if (bg ? (!startedBeforeHost(r) && inFlight(r)) : r.status === 'running') {
+      let state = 'no';
+      if (bg && !startedBeforeHost(r)) state = r.kind === 'subagent' ? (r.status === 'running' ? 'yes' : 'no') : bashState(r);
+      if (state === 'unsure') unsure += 1;
+      if (bg ? state === 'yes' : r.status === 'running') {
         const item = { name: nameOf(r), startedAt: r.startedAt ?? r.createdAt ?? null };
         if (r.kind === 'subagent' && typeof r.summaryText === 'string' && r.summaryText) {
           item.summary = clip(r.summaryText, 120);
@@ -359,6 +417,7 @@ export function summarizeRows(rows, { now = Date.now(), maxBashAgeMs = BG_BASH_M
   const after = list.slice(lastTextIdx + 1).filter((r) => r.kind === 'toolCall' || r.kind === 'subagent');
   return {
     background: background.length,
+    backgroundUnsure: unsure,
     backgroundTasks: background.slice(0, 10),
     running: running.slice(0, 10),
     lastText,
@@ -1225,7 +1284,8 @@ export function createBridge(ctx, options = {}) {
         }),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timings.idleRowsTimeoutMs); }),
       ]);
-      return { kind: 'stop', background: summarizeRows(res?.rows, { since: core.hostStartedAt }).background };
+      const sum = summarizeRows(res?.rows, { since: core.hostStartedAt });
+      return { kind: 'stop', background: sum.background, ...(sum.backgroundUnsure > 0 ? { backgroundUnsure: sum.backgroundUnsure } : {}) };
     } catch {
       logWarn('idle-rows-unavailable');
       return undefined;
