@@ -1036,6 +1036,35 @@ export class Store {
   }
 
   /**
+   * 会话在最近一次停下（afterEventId / afterAt）之后有没有又动起来：用户在里面输入、它自己发了
+   * notify/ask、或有 create/send/answer 成功送进了它。返回最近的一条 { at, via } 或 null。
+   * 宿主只在停下时报事件，重新开始跑没有事件，靠这些迹象推断。
+   */
+  lastResumeAfter(sessionRef, { afterEventId = 0, afterAt = 0 } = {}) {
+    const ev = this.db
+      .prepare(
+        `SELECT type, COALESCE(recvAt, at) AS at FROM events
+          WHERE sessionRef = ? AND id > ? AND type IN ('user.input', 'agent.ask', 'agent.notify')
+          ORDER BY id DESC LIMIT 1`,
+      )
+      .get(sessionRef, afterEventId);
+    const task = this.db
+      .prepare(
+        `SELECT action, COALESCE(finishedAt, createdAt) AS at FROM tasks
+          WHERE action IN ('create', 'send', 'answer') AND ok = 1
+            AND (sessionRef = ? OR json_extract(result, '$.session') = ?)
+            AND COALESCE(finishedAt, createdAt) > ?
+          ORDER BY COALESCE(finishedAt, createdAt) DESC, rowid DESC LIMIT 1`,
+      )
+      .get(sessionRef, sessionRef, afterAt);
+    const a = ev ? { at: ev.at, via: ev.type === 'user.input' ? 'user-input' : 'agent' } : null;
+    const b = task ? { at: task.at, via: task.action === 'answer' ? 'answered' : 'delivered' } : null;
+    if (!a) return b;
+    if (!b) return a;
+    return a.at >= b.at ? a : b;
+  }
+
+  /**
    * 订阅了 done、最近一次状态事件是「暂停等后台」（idle 且 background>0）、
    * 且已停在那里超过 olderThanMs 的会话。用于暂停兜底叫醒。
    */

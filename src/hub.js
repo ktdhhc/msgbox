@@ -1618,6 +1618,22 @@ export function createHub(options = {}) {
       return sendJson(res, 200, { ok: true, talks });
     }
 
+    // 会话现在的阶段：最近一次停下事件推出 waiting-you / paused / stopped；之后又有用户输入、
+    // 它自己 notify/ask、或有消息送进去，就是 running（宿主重新开始跑时不报事件，只能这样推断）。
+    function phaseOf(sessionRef, lastEvent = store.sessionState(sessionRef).lastEvent) {
+      const background = lastEvent ? backgroundOf(lastEvent.data) : null;
+      let phase = 'unknown';
+      if (lastEvent?.type === 'session.needs_attention') phase = 'waiting-you';
+      else if (lastEvent?.type === 'session.idle') phase = background > 0 ? 'paused' : 'stopped';
+      const resumed = store.lastResumeAfter(sessionRef, {
+        afterEventId: lastEvent?.id ?? 0,
+        afterAt: lastEvent ? (lastEvent.recvAt ?? lastEvent.at) : 0,
+      });
+      if (resumed && lastEvent) phase = 'running';
+      const at = resumed && lastEvent ? resumed.at : lastEvent ? (lastEvent.recvAt ?? lastEvent.at) : null;
+      return { phase, background, resumed: lastEvent ? resumed : null, at };
+    }
+
     // 管理页一次取齐：宿主表、身份、桥、订阅、给你的、扣下的、最近事件与转发（新→旧）。
     if (pathname === '/api/overview') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-overview' });
@@ -1633,6 +1649,15 @@ export function createHub(options = {}) {
         host: b.host, bridgeId: b.bridgeId, version: b.version, online: b.online, lastSeen: b.lastSeen,
       }));
       const last = store.lastUserInput({ since: config.now() - (config.notices.activeWindowMs ?? DEFAULTS.USER_ACTIVE_WINDOW_MS) });
+      const events = store.recentEvents({ limit });
+      const forwards = store.recentForwards({ limit }).map(forwardView);
+      const watches = store.listWatchedSessions();
+      // 页面上出现的每个会话现在的阶段（见 phaseOf）。
+      const phases = {};
+      for (const ref of new Set([...events, ...forwards, ...watches].map((x) => x.sessionRef).filter(isSafeSessionRef))) {
+        const p = phaseOf(ref);
+        phases[ref] = { phase: p.phase, background: p.background, at: p.at, via: p.resumed?.via ?? null };
+      }
       return sendJson(res, 200, {
         ok: true,
         now: config.now(),
@@ -1644,9 +1669,10 @@ export function createHub(options = {}) {
         user: last ? { lastInputAt: last.at, lastInput: last.address } : { lastInputAt: null, lastInput: null },
         notices: store.listNotices({ limit: 100 }),
         held: store.heldTasks({ limit: 50 }).map(forwardView),
-        watches: store.listWatchedSessions(),
-        events: store.recentEvents({ limit }),
-        forwards: store.recentForwards({ limit }).map(forwardView),
+        watches,
+        events,
+        forwards,
+        phases,
       });
     }
 
@@ -1659,10 +1685,7 @@ export function createHub(options = {}) {
         return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-session-state' });
       }
       const { lastEvent, lastAgentEvent } = store.sessionState(sessionRef);
-      const background = lastEvent ? backgroundOf(lastEvent.data) : null;
-      let phase = 'unknown';
-      if (lastEvent?.type === 'session.needs_attention') phase = 'waiting-you';
-      else if (lastEvent?.type === 'session.idle') phase = background > 0 ? 'paused' : 'stopped';
+      const { phase, background, resumed } = phaseOf(sessionRef, lastEvent);
       const lastIn = store.lastDeliveredInto(sessionRef);
       // 只看还没送进去的 create / send：brief 自己同时发出的 read 不能让它显示“没停稳”。
       const pending = store.hasPendingInput(sessionRef);
@@ -1679,6 +1702,7 @@ export function createHub(options = {}) {
         lastAgentEvent: lastAgentEvent
           ? { id: lastAgentEvent.id, type: lastAgentEvent.type, at: lastAgentEvent.at }
           : null,
+        resumed: resumed ? { at: resumed.at, via: resumed.via } : null,
         subscription: store.getSubscription(sessionRef),
         subscriptions: store.listSubscriptions(sessionRef),
       });

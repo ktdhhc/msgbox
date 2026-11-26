@@ -246,6 +246,50 @@ test('停稳：送进去的消息之后出现 idle 且后台为 0 才算；还�
   }
 });
 
+test('阶段：停下后又有输入、回报或消息送进去就算在跑，再停下才回到已停下', async () => {
+  const ctx = await startHub({ ...SHORT_WAIT, clock: createClock(35_000_000) });
+  const bridge = okBridge(ctx);
+  const state = async (s) => (await ctx.post(`/api/session-state?session=${s}`, undefined, { method: 'GET' })).body;
+  const phases = async () => (await ctx.post('/api/overview', undefined, { method: 'GET' })).body.phases;
+  const tick = () => ctx.clock.advance(1000);
+  try {
+    // 用户在停下的会话里又输入了
+    await bridge.postEvent([{ type: 'session.idle', session: 'zcode:p1', at: ctx.clock.now(), data: { background: 0 } }]);
+    assert.equal((await phases())['zcode:p1'].phase, 'stopped');
+    tick();
+    await bridge.postEvent([{ type: 'user.input', session: 'zcode:p1', at: ctx.clock.now(), data: {} }]);
+    let p = (await phases())['zcode:p1'];
+    assert.equal(p.phase, 'running');
+    assert.equal(p.via, 'user-input');
+    const st = await state('zcode:p1');
+    assert.equal(st.phase, 'running');
+    assert.equal(st.settled, false, '在跑就不算停稳');
+    tick();
+    await bridge.postEvent([{ type: 'session.idle', session: 'zcode:p1', at: ctx.clock.now(), data: { background: 0 } }]);
+    assert.equal((await phases())['zcode:p1'].phase, 'stopped');
+
+    // 等审批之后它自己又发了回报
+    await bridge.postEvent([{ type: 'session.needs_attention', session: 'zcode:p2', at: ctx.clock.now(), data: {} }]);
+    assert.equal((await phases())['zcode:p2'].phase, 'waiting-you');
+    tick();
+    await ctx.post('/api/notify', { message: '继续干了', session: 'zcode:p2' });
+    p = (await phases())['zcode:p2'];
+    assert.equal(p.phase, 'running');
+    assert.equal(p.via, 'agent');
+
+    // 停下后有消息送进去
+    await bridge.postEvent([{ type: 'session.idle', session: 'zcode:p3', at: ctx.clock.now(), data: { background: 0 } }]);
+    tick();
+    await send(ctx, 'zcode:p3', null);
+    p = (await phases())['zcode:p3'];
+    assert.equal(p.phase, 'running');
+    assert.equal(p.via, 'delivered');
+  } finally {
+    bridge.stop();
+    await ctx.stop();
+  }
+});
+
 test('宿主原生的会话间消息：计入来回次数，超过时告诉用户一次；新事件只收受控字段', async () => {
   const ctx = await startHub({ clock: createClock(40_000_000), config: { loop: { pairMax: 2 } } });
   try {

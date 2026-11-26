@@ -151,8 +151,9 @@ const chip = (text, color, title) => el('span', { class: `chip ${color || ''}`, 
 
 const titles = new Map(); // sessionRef -> { title, status }
 let titlesAt = 0;
+// 标题和宿主报的实时状态（在跑 / 等处理 / 空闲）每 15 秒问一次在线的桥。
 async function loadTitles(hosts) {
-  if (Date.now() - titlesAt < 60000) return;
+  if (Date.now() - titlesAt < 15000) return;
   titlesAt = Date.now();
   // 只问在线的派活桥（离线桥的 list 会排队干等）。
   const online = new Set(hosts.filter((b) => b.online && b.bridgeId !== 'claude-events').map((b) => b.host));
@@ -161,7 +162,7 @@ async function loadTitles(hosts) {
       const r = await api('/api/call', { method: 'POST', body: JSON.stringify({ host, action: 'list', input: { limit: 200 }, waitMs: 8000 }) });
       for (const s of r.result?.sessions || []) {
         const ref = typeof s.session === 'string' ? s.session : s.session?.sessionId ? `${host}:${s.session.sessionId}` : null;
-        if (ref) titles.set(ref, { title: s.title, status: s.status });
+        if (ref) titles.set(ref, { title: s.title, status: s.status, at: Date.now() });
       }
     } catch { /* 桥离线时只显示会话 id */ }
   }
@@ -363,14 +364,28 @@ function partyLabel(data) {
   return '只看 ' + (h?.name || party) + ' 的';
 }
 
-function phaseOf(ref, events) {
-  const live = titles.get(ref)?.status;
-  const status = events.find((e) => e.sessionRef === ref && (e.type === 'session.idle' || e.type === 'session.needs_attention'));
-  if (live === 'running') return ['在跑', 'blue', '宿主报告会话正在运行'];
-  if (!status) return ['未知', '', '还没收到它的停下事件'];
-  if (status.type === 'session.needs_attention') return ['等你处理', 'red', '最近一次是等审批/提问'];
-  const bg = status.data?.background;
-  if (bg > 0) return [`暂停 · 后台 ${bg}`, 'amber', '主 agent 停下了，后台任务还没回来'];
+// 会话现在的阶段：hub 按事件推出的（停下后又有输入/送达就算在跑）和宿主列表里的实时状态，谁新用谁。
+// 宿主重新开始跑时不报事件（比如你在 ZCode 里点了批准），所以实时状态比较新时以它为准。
+function phaseOf(ref, data) {
+  const hub = data.phases?.[ref];
+  const live = titles.get(ref);
+  const liveNewer = live?.status && live.at && live.at >= (hub?.at ?? 0);
+  const bg = hub?.background;
+  if (liveNewer) {
+    if (live.status === 'running') return ['在跑', 'blue', '宿主报告会话正在运行'];
+    if (live.status === 'needs_attention') return ['等你处理', 'red', '宿主报告会话在等审批/提问'];
+    if (live.status === 'idle') {
+      if (hub?.phase === 'paused' && bg > 0) return [`暂停 · 后台 ${bg}`, 'amber', '主 agent 停下了，后台任务还没回来'];
+      return ['已停下', 'green', '宿主报告会话空闲'];
+    }
+  }
+  if (!hub || hub.phase === 'unknown') return ['未知', '', '还没收到它的停下事件'];
+  if (hub.phase === 'running') {
+    const why = { 'user-input': '停下后你又在里面输入了', agent: '停下后它又发了回报/提问', delivered: '停下后又有消息送进去了', answered: '停下后审批/提问已经答了' }[hub.via] || '停下后又动起来了';
+    return ['在跑', 'blue', why];
+  }
+  if (hub.phase === 'waiting-you') return ['等你处理', 'red', '最近一次是等审批/提问'];
+  if (hub.phase === 'paused') return [`暂停 · 后台 ${bg}`, 'amber', '主 agent 停下了，后台任务还没回来'];
   return ['已停下', 'green', '最近一次停下时没有后台任务'];
 }
 
@@ -409,7 +424,7 @@ function renderSessions(data) {
   for (const ref of paginate('sessions', shown)) {
     const lastEv = data.events.find((e) => e.sessionRef === ref);
     const lastWake = data.events.find((e) => e.sessionRef === ref && e.wake);
-    const [pl, pc, pt] = phaseOf(ref, data.events);
+    const [pl, pc, pt] = phaseOf(ref, data);
     const wi = lastWake ? wakeInfo(lastWake) : null;
     body.append(el('tr', {
       class: `clickable ${selected === ref ? 'selected' : ''}`,
