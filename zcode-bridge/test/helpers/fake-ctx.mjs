@@ -15,6 +15,12 @@ const SESSION_METHODS = [
   'setPermissionMode',
   'readRows',
   'renameSession',
+  // 0.4.0（ZCode 4.0 插件接口）
+  'interruptSession',
+  'openSession',
+  'resolveInteraction',
+  'setSessionArchived',
+  'setSessionPinned',
 ];
 
 const clone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
@@ -72,6 +78,11 @@ const DEFAULT_BEHAVIORS = {
   }),
   setPermissionMode: (input) => ({ status: input.mode === 'build' ? 'unchanged' : 'accepted' }),
   renameSession: (input) => ({ status: 'applied', requestId: input.requestId }),
+  interruptSession: (input) => ({ status: 'applied', requestId: input.requestId }),
+  openSession: () => ({ status: 'opened' }),
+  resolveInteraction: () => ({ status: 'accepted' }),
+  setSessionArchived: (input) => ({ status: 'applied', requestId: input.requestId }),
+  setSessionPinned: (input) => ({ status: 'applied', requestId: input.requestId }),
   readRows: () => ({ logEpoch: 'e1', revision: 1, rows: [], hasMore: false }),
 };
 
@@ -86,10 +97,13 @@ export function createFakeCtx(options = {}) {
   const behaviors = new Map();
   let listListener = null;
   let listOnError = null;
-  let listDisposed = false;
+  let listSub = null; // 当前这一次列表订阅 { disposed }
+  let listSubscribeCount = 0;
 
   const sessions = {};
+  const omit = new Set(options.omit ?? []); // 模拟旧版宿主：没有这些方法
   for (const method of SESSION_METHODS) {
+    if (omit.has(method)) continue;
     sessions[method] = async (input) => {
       const entry = { method, input: clone(input), at: Date.now() };
       calls.push(entry);
@@ -100,16 +114,59 @@ export function createFakeCtx(options = {}) {
   }
 
   sessions.onDidChangeList = (listener, onError) => {
+    listSubscribeCount += 1;
+    if (options.listSubscribeThrows?.(listSubscribeCount)) {
+      throw Object.assign(new Error('host free text'), { code: options.listSubscribeThrows(listSubscribeCount) });
+    }
+    const sub = { disposed: false };
+    listSub = sub;
     listListener = listener;
     listOnError = onError ?? null;
     return {
       get disposed() {
-        return listDisposed;
+        return sub.disposed;
       },
       dispose() {
-        listDisposed = true;
+        sub.disposed = true;
       },
     };
+  };
+
+  // 0.4.0：onDidChangeInteractions({sessionId}, listener, onError)：每个会话一个订阅；测试经
+  // emitInteractions / emitInteractionsError 发事件。interactionsBehavior(sessionId) 返回 'error:<code>'
+  // 时订阅后立即报错（模拟不在插件项目里的会话）。
+  const interactionSubs = new Map(); // sessionId → { listener, onError, disposed }
+  if (!omit.has('onDidChangeInteractions')) {
+    sessions.onDidChangeInteractions = (input, listener, onError) => {
+      calls.push({ method: 'onDidChangeInteractions', input: clone(input), at: Date.now() });
+      const entry = { listener, onError: onError ?? null, disposed: false };
+      interactionSubs.set(input.sessionId, entry);
+      const b = options.interactionsBehavior?.(input.sessionId);
+      if (typeof b === 'string' && b.startsWith('error:')) {
+        queueMicrotask(() => entry.onError?.({ code: b.slice(6), message: 'host free text' }));
+      } else if (b && typeof b === 'object') {
+        queueMicrotask(() => { if (!entry.disposed) entry.listener(clone(b)); });
+      }
+      return {
+        get disposed() {
+          return entry.disposed;
+        },
+        dispose() {
+          entry.disposed = true;
+        },
+      };
+    };
+  }
+
+  const notifications = omit.has('notifications.show') ? {} : {
+    show: async (input) => {
+      calls.push({ method: 'notifications.show', input: clone(input), at: Date.now() });
+      const behavior = behaviors.get('notifications.show');
+      return behavior ? behavior(clone(input)) : { shown: true };
+    },
+  };
+  const workbench = {
+    visibleSessions: async () => clone(options.visibleSessions ?? []),
   };
 
   // 票03：ctx.models.list() 无入参，返回数组；按 test 需要可注入回执/异常。
@@ -129,13 +186,15 @@ export function createFakeCtx(options = {}) {
   return {
     extension: {
       id: 'msgbox-bridge',
-      version: '0.3.11',
+      version: '0.4.0',
       path: options.path ?? '<fake-path>',
       dataPath: options.dataPath ?? '<fake-dataPath>',
     },
     log: { info: push('info'), warn: push('warn'), error: push('error') },
     sessions,
     models,
+    notifications,
+    workbench,
     calls,
     logs,
 
@@ -145,7 +204,7 @@ export function createFakeCtx(options = {}) {
     },
 
     emitListEvent(ev) {
-      if (!listListener || listDisposed) throw new Error('list subscription is not active');
+      if (!listListener || !listSub || listSub.disposed) throw new Error('list subscription is not active');
       listListener(ev);
     },
     emitListError(err) {
@@ -153,7 +212,24 @@ export function createFakeCtx(options = {}) {
       listOnError(err);
     },
     get subscriptionDisposed() {
-      return listDisposed;
+      return listSub ? listSub.disposed : false;
+    },
+    get listSubscribeCount() {
+      return listSubscribeCount;
+    },
+
+    /** 交互订阅：发一份 {sessionId, logEpoch, revision, mode, interactions}。 */
+    emitInteractions(sessionId, ev) {
+      const entry = interactionSubs.get(sessionId);
+      if (!entry || entry.disposed) throw new Error(`no active interactions subscription for ${sessionId}`);
+      entry.listener(clone({ sessionId, logEpoch: 'e1', revision: 1, mode: 'build', interactions: [], ...ev }));
+    },
+    emitInteractionsError(sessionId, err) {
+      interactionSubs.get(sessionId)?.onError?.(err);
+    },
+    interactionSubscription(sessionId) {
+      const e = interactionSubs.get(sessionId);
+      return e ? { disposed: e.disposed } : null;
     },
   };
 }

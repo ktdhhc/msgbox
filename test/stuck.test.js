@@ -45,7 +45,7 @@ test('Claude 没有在线的派活桥：任务排队超过 5 分钟才提醒调�
     assert.equal(ev.wake, 'woke');
     const body = fake.requests[0].body;
     assert.equal(body.type, 'host.stuck');
-    assert.match(body.summary, /Claude \(产品经理\) duty session is offline; 2 queued task\(s\)/);
+    assert.match(body.summary, /Claude Code duty session is offline; 2 queued task\(s\)/);
     assert.equal(body.suggestedAction, 'msgbox status');
 
     clock.advance(60 * MIN);

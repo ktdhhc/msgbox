@@ -225,7 +225,7 @@ test('0.3.0 idle 时读 readRows：报 data.background = 仍在跑的后台任�
         { rowId: 1, kind: 'assistantText', text: '派出两个子 agent', createdAt: '2026-11-19T06:00:00Z' },
         { rowId: 2, kind: 'subagent', subagentType: 'hy', status: 'running', backgrounded: true, summaryText: 's' },
         { rowId: 3, kind: 'toolCall', toolName: 'Bash', status: 'running', backgrounded: true },
-        { rowId: 4, kind: 'subagent', subagentType: 'grok', status: 'success', backgrounded: true },
+        { rowId: 4, kind: 'subagent', subagentType: 'general', status: 'success', backgrounded: true },
       ],
     }));
     env.fake.emitListEvent({ kind: 'snapshot', rev: 1, sessions: [rowOf('sess_8', 'running')] });
@@ -248,6 +248,28 @@ test('0.3.0 readRows 失败：idle 照报，不带 data', async () => {
     env.fake.emitListEvent({ kind: 'delta', rev: 2, upserted: [rowOf('sess_9', 'idle')], removed: [] });
     await waitFor(() => env.hub.hub.listEvents().length === 1, 'idle event');
     assert.equal(env.hub.hub.listEvents()[0].data ?? null, null);
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('0.4.3 list 结果用 onDidChangeList 的实时状态覆盖 listSessions 的保存状态', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    // listSessions 的状态来自上一轮结果，永远不会是 running。
+    env.fake.setBehavior('listSessions', () => ({
+      sessions: [rowOf('sess_live', 'idle'), rowOf('sess_wait', 'idle'), rowOf('sess_old', 'idle')],
+    }));
+    env.fake.emitListEvent({ kind: 'snapshot', rev: 1, sessions: [rowOf('sess_live', 'running'), rowOf('sess_wait', 'needs_attention')] });
+    const task = env.hub.hub.submitTask({ host: 'zcode', action: 'list', input: { limit: 5 } });
+    await waitFor(() => env.hub.hub.getTask(task.taskId).status === 'done', 'list done');
+    const rows = env.hub.hub.getTask(task.taskId).result.sessions.map((r) => [r.session.sessionId, r.status, r.statusSource]);
+    assert.deepEqual(rows, [
+      ['sess_live', 'running', 'live'],
+      ['sess_wait', 'needs_attention', 'live'],
+      ['sess_old', 'idle', 'saved'],
+    ]);
   } finally {
     await env.teardown();
   }

@@ -1,4 +1,4 @@
-// webhook.js — 事件叫醒 Grok：配置读取、唤醒门槛、防抖、发送与持久化重试。
+// webhook.js — 事件叫醒 webhook 接入方：配置读取、唤醒门槛、防抖、发送与持久化重试。
 //
 // 安全约束（票02 02.6/02.7 与共同约束）：
 //  - 配置仅运行时读取：Windows 逐项以 HKCU\Environment（reg query）为准，
@@ -34,13 +34,14 @@ import {
   HOST_RESTART_SUMMARY,
   hostStuckSummary,
   sanitizeNotifySummary,
+  FREE_TEXT_WAKE_TYPES,
   isWakeType,
   exponentialBackoffMs,
 } from './protocol.js';
 
 export const WEBHOOK_ENV_NAMES = Object.freeze({
-  url: 'GROK_WEBHOOK_URL',
-  key: 'GROK_WEBHOOK_KEY',
+  url: 'MSGBOX_WEBHOOK_URL',
+  key: 'MSGBOX_WEBHOOK_KEY',
 });
 
 /**
@@ -93,8 +94,7 @@ export function resolveWebhookConfig({
   key = null,
 } = {}) {
   const isWin = platform === 'win32';
-  const pick = (name, injected) => {
-    if (typeof injected === 'string' && injected.length > 0) return injected;
+  const pickOne = (name) => {
     if (isWin && typeof readRegistry === 'function') {
       let reg = null;
       try {
@@ -106,10 +106,64 @@ export function resolveWebhookConfig({
     }
     return env && typeof env[name] === 'string' && env[name].length > 0 ? env[name] : null;
   };
+  const pick = (name, injected) => {
+    if (typeof injected === 'string' && injected.length > 0) return injected;
+    return pickOne(name);
+  };
   const resolvedUrl = pick(WEBHOOK_ENV_NAMES.url, url);
   const resolvedKey = pick(WEBHOOK_ENV_NAMES.key, key);
   return resolvedUrl && resolvedKey ? { url: resolvedUrl, key: resolvedKey } : null;
 }
+
+/**
+ * 管理页「接入」用：逐项说明地址、密钥有没有设、来自新名字还是旧名字。不返回值本身，
+ * 地址只给出 scheme://host（解析不了就是 null）。
+ */
+export function describeWebhookConfig(opts = {}) {
+  const { env = process.env, readRegistry = createRegistryReader(), platform = process.platform, url = null, key = null } = opts;
+  const isWin = platform === 'win32';
+  const pickOne = (name) => {
+    if (isWin && typeof readRegistry === 'function') {
+      try {
+        const reg = readRegistry(name);
+        if (reg) return reg;
+      } catch { /* 忽略 */ }
+    }
+    return env && typeof env[name] === 'string' && env[name].length > 0 ? env[name] : null;
+  };
+  const one = (name, injected) => {
+    if (typeof injected === 'string' && injected.length > 0) return { value: injected, source: 'injected' };
+    const v = pickOne(name);
+    return v ? { value: v, source: 'current' } : { value: null, source: null };
+  };
+  const u = one(WEBHOOK_ENV_NAMES.url, url);
+  const k = one(WEBHOOK_ENV_NAMES.key, key);
+  let urlOrigin = null;
+  if (u.value) {
+    try {
+      const parsed = new URL(u.value);
+      urlOrigin = `${parsed.protocol}//${parsed.host}`;
+    } catch { urlOrigin = null; }
+  }
+  return {
+    urlSet: Boolean(u.value),
+    keySet: Boolean(k.value),
+    urlOrigin,
+    urlHttps: Boolean(u.value) && /^https:\/\//i.test(u.value),
+  };
+}
+
+/** 测试推送的失败分类：只看受控的错误码，不碰 message（可能含地址）。 */
+function classifySendError(err) {
+  if (err?.name === 'TimeoutError' || err?.name === 'AbortError') return 'timeout';
+  const code = err?.cause?.code || err?.code || '';
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return 'dns';
+  if (code === 'ECONNREFUSED') return 'refused';
+  if (/CERT|SSL|TLS|SELF_SIGNED|ALTNAME/i.test(String(code))) return 'tls';
+  return 'network';
+}
+
+export const TEST_SUMMARY = 'msgbox 接入测试：用户在管理页点了“发测试推送”。告诉用户“收到 msgbox 测试”即可，不用执行任何命令。';
 
 // 指定 4xx：不按指数退避重试 24 小时，有限重试后进入受控终态。
 const CLIENT_ERROR_STATUSES = new Set([400, 401, 403, 404]);
@@ -120,12 +174,13 @@ function isClientErrorStatus(status) {
 function suggestedActionFor(type, sessionRef, eventId) {
   if (type === EVENTS.AGENT_ASK || type === EVENTS.AGENT_NOTIFY) {
     // B3（复审）/票06：events 查询为排他游标（只返回 id > since），
-    // 建议游标取 eventId-1，让 Grok 执行建议命令时能取回该事件本身。
+    // 建议游标取 eventId-1，让 webhook 接入方 执行建议命令时能取回该事件本身。
     return Number.isInteger(eventId) && eventId > 0
       ? `msgbox events --since ${eventId - 1}`
       : 'msgbox events';
   }
   if (type === EVENTS.HOST_STUCK) return 'msgbox status';
+  if (type === EVENTS.USER_REPORT || type === EVENTS.USER_ASK || type === EVENTS.CHAIN_HELD) return 'msgbox inbox';
   return sessionRef ? `msgbox read ${sessionRef}` : 'msgbox hosts';
 }
 
@@ -289,7 +344,7 @@ export function createWebhook({
       log('webhook.absorbed', { eventType: type });
       return 'absorbed';
     }
-    if (sub.subscriber === 'dispatcher') {
+    if (sub.subscriber === 'webhook' || sub.subscriber === 'dispatcher') {
       const r = await wakeDispatcher(ev);
       return r.woke ? 'woke' : r.reason;
     }
@@ -308,7 +363,7 @@ export function createWebhook({
 
   /** 叫醒调度员（webhook）：防抖、组正文、发送，失败入队重试。 */
   async function wakeDispatcher({
-    type, sessionRef = null, eventId = null, at = null, summary = null, kind = null, stale = false,
+    type, sessionRef = null, eventId = null, at = null, summary = null, kind = null, stale = false, extra = null,
   } = {}) {
     try {
       const config = resolveConfig();
@@ -317,7 +372,7 @@ export function createWebhook({
         return { woke: false, reason: 'unconfigured' };
       }
 
-      const key = `${sessionRef ?? ''}|${type}${stale ? '|stale' : ''}`;
+      const key = `${sessionRef ?? ''}|${type}${stale ? '|stale' : ''}${extra?.noticeId != null ? `|n${extra.noticeId}` : ''}`;
       const current = now();
       const last = lastAttemptAt.get(key);
       if (last !== undefined && current - last < debounceMs) {
@@ -328,7 +383,7 @@ export function createWebhook({
 
       // 票06：仅 agent.notify 允许调用方自由文本摘要（去 Cc + 码点截 200）；
       // 未提供/无效时回退受控默认短语。其他事件一律用 WAKE_SUMMARY[type]。
-      const cleanSummary = type === EVENTS.AGENT_NOTIFY ? sanitizeNotifySummary(summary) : null;
+      const cleanSummary = FREE_TEXT_WAKE_TYPES.has(type) ? sanitizeNotifySummary(summary) : null;
       const attentionSummary = type === EVENTS.SESSION_NEEDS_ATTENTION && ATTENTION_SUMMARY[kind]
         ? ATTENTION_SUMMARY[kind]
         : null;
@@ -341,6 +396,8 @@ export function createWebhook({
           || cleanSummary || attentionSummary || WAKE_SUMMARY[type],
         suggestedAction: suggestedActionFor(type, sessionRef, eventId),
         at: at ?? current,
+        // 0.4.0：给用户的消息带 noticeId（转告后 msgbox ack <id>）；消息所在的对话链带 chain（接着发时 --chain）。
+        ...(extra && typeof extra === 'object' ? extra : {}),
       };
 
       const result = await attemptSend(payload, config);
@@ -545,12 +602,57 @@ export function createWebhook({
     return { resolved, woke };
   }
 
+  /**
+   * 管理页「发测试推送」：重读配置后发一条 webhook.test。不防抖、不入重试队列、不记事件；
+   * 结果只有状态码、耗时和受控的失败分类。
+   */
+  let lastTest = null;
+  async function testSend() {
+    invalidateConfig();
+    const config = resolveConfig();
+    const t0 = Date.now();
+    let result;
+    if (!config) {
+      result = { ok: false, failure: 'unconfigured' };
+    } else {
+      try {
+        const res = await fetchImpl(config.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.key}` },
+          body: JSON.stringify({ type: 'webhook.test', session: null, summary: TEST_SUMMARY, suggestedAction: null, at: now() }),
+          signal: AbortSignal.timeout(sendTimeoutMs),
+        });
+        try { await res.arrayBuffer(); } catch { /* 忽略 */ }
+        const ok = res.status >= 200 && res.status < 300;
+        result = {
+          ok,
+          httpStatus: res.status,
+          failure: ok ? null : res.status === 401 || res.status === 403 ? 'unauthorized' : res.status === 404 ? 'not-found' : 'http',
+        };
+      } catch (err) {
+        result = { ok: false, failure: classifySendError(err) };
+      }
+      result.ms = Date.now() - t0;
+    }
+    if (!result.ok) invalidateConfig();
+    lastTest = { ...result, at: now() };
+    log('webhook.test', { status: result.ok ? 'ok' : result.failure, httpStatus: result.httpStatus });
+    return lastTest;
+  }
+
   return {
     onEvent,
+    // 0.4.0：直接叫醒 webhook 接入方（给用户的消息兜底转告等），走同样的防抖、发送与失败重试。
+    wake: (ev) => wakeDispatcher(ev),
     pump,
     checkPaused,
     resolveHostRestart,
     isConfigured: () => resolveConfig() !== null,
+    // 0.4.2 管理页「接入」
+    describe: () => describeWebhookConfig({ env, readRegistry: reader || createRegistryReader(), platform, url, key }),
+    reload: () => invalidateConfig(),
+    testSend,
+    lastTest: () => lastTest,
   };
 }
 

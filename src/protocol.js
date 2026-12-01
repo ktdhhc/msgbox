@@ -19,6 +19,14 @@ export const ERRORS = Object.freeze({
   BRIDGE_NOT_FOUND: 'bridge-not-found',
   TASK_EXPIRED: 'task-expired',
   INTERNAL: 'internal',
+  // 0.4.0：对方宿主没声明这个动作，hub 当场拒绝，不再排队后失败。
+  UNSUPPORTED_BY_HOST: 'unsupported-by-host',
+  NOTICE_NOT_FOUND: 'notice-not-found',
+  NOT_HELD: 'not-held',
+  // 0.4.2 管理页「接入」：这台电脑不能由 hub 代写环境变量 / 写入失败 / 测试推送太频繁。
+  UNSUPPORTED: 'unsupported',
+  WRITE_FAILED: 'write-failed',
+  RATE_LIMITED: 'rate-limited',
 });
 
 // 错误码 → HTTP 状态码。桥端点返回 JSON 体 { ok:false, error:<code> }；
@@ -34,6 +42,12 @@ export const ERROR_STATUS = Object.freeze({
   [ERRORS.BRIDGE_NOT_FOUND]: 404,
   [ERRORS.TASK_EXPIRED]: 410,
   [ERRORS.INTERNAL]: 500,
+  [ERRORS.UNSUPPORTED_BY_HOST]: 400,
+  [ERRORS.NOTICE_NOT_FOUND]: 404,
+  [ERRORS.NOT_HELD]: 409,
+  [ERRORS.UNSUPPORTED]: 400,
+  [ERRORS.WRITE_FAILED]: 500,
+  [ERRORS.RATE_LIMITED]: 429,
 });
 
 // 票02 追加的错误码（同一受控表，仍为小写 kebab-case）。
@@ -60,6 +74,12 @@ export const ERROR_MESSAGES = Object.freeze({
   [ERRORS.BRIDGE_NOT_FOUND]: 'no bridge registered for this host',
   [ERRORS.TASK_EXPIRED]: 'task expired',
   [ERRORS.INTERNAL]: 'internal error',
+  [ERRORS.UNSUPPORTED_BY_HOST]: 'the target host does not support this action (see msgbox hosts)',
+  [ERRORS.NOTICE_NOT_FOUND]: 'no such message for the user',
+  [ERRORS.NOT_HELD]: 'this message is not held',
+  [ERRORS.UNSUPPORTED]: 'not supported on this computer',
+  [ERRORS.WRITE_FAILED]: 'could not save the setting',
+  [ERRORS.RATE_LIMITED]: 'too many requests, try again in a minute',
   [CLIENT_ERRORS.HUB_UNREACHABLE]: 'hub is not reachable (is msgbox serve running?)',
   [CLIENT_ERRORS.WAIT_TIMEOUT]: 'wait timed out before a terminal status',
   [CLIENT_ERRORS.PROMPT_FILE_UNREADABLE]: 'prompt file could not be read',
@@ -94,6 +114,8 @@ export const STATUS = Object.freeze({
   DONE: 'done',
   FAILED: 'failed',
   EXPIRED: 'expired',
+  // 0.4.0 防死循环：扣下不送，等用户 release / drop。不是终态，也不会被派发或过期。
+  HELD: 'held',
 });
 
 export const TERMINAL_STATUSES = Object.freeze([
@@ -118,7 +140,19 @@ export const ACTIONS = Object.freeze({
   CREATE: 'create',
   SEND: 'send',
   WAIT: 'wait',
+  // 0.4.0（ZCode 4.0 官方接口）
+  INTERRUPT: 'interrupt',
+  OPEN: 'open',
+  ANSWER: 'answer',
+  ARCHIVE: 'archive',
+  PIN: 'pin',
+  TOAST: 'toast',
 });
+
+/** 会话级动作（带 input.session）。 */
+export const SESSION_ACTIONS = Object.freeze(new Set([
+  'send', 'read', 'mode', 'rename', 'interrupt', 'open', 'answer', 'archive', 'pin',
+]));
 const ACTION_SET = new Set(Object.values(ACTIONS));
 
 export function isValidAction(action) {
@@ -153,9 +187,19 @@ export const EVENTS = Object.freeze({
   BRIDGE_OFFLINE: 'bridge.offline',
   // hub 自己产生（桥不能上报）：某个宿主没有在线的派活桥，任务排队送不出去。
   HOST_STUCK: 'host.stuck',
+  // 0.4.0：用户亲手在某个会话里输入了（只记会话和时间，不记内容）；桥上报。
+  USER_INPUT: 'user.input',
+  // 0.4.0：宿主原生的会话间消息（ZCode SendToSession），hub 拦不住，只记下来算进来回次数；桥上报。
+  PEER_MESSAGE: 'peer.message',
+  // 0.4.0：hub 自己记：给用户的回报 / 提问，消息被扣下。
+  USER_REPORT: 'user.report',
+  USER_ASK: 'user.ask',
+  CHAIN_HELD: 'chain.held',
 });
 // 只能由 hub 自己记录的事件类型；桥上报这些类型一律跳过。
-export const HUB_ONLY_EVENTS = Object.freeze(new Set([EVENTS.HOST_STUCK]));
+export const HUB_ONLY_EVENTS = Object.freeze(new Set([
+  EVENTS.HOST_STUCK, EVENTS.USER_REPORT, EVENTS.USER_ASK, EVENTS.CHAIN_HELD,
+]));
 const EVENT_TYPE_SET = new Set(Object.values(EVENTS));
 
 /** 事件 type 只允许上表常量；未知类型一律跳过，绝不原样记录。 */
@@ -172,6 +216,9 @@ export const WAKE_TYPES = Object.freeze({
   AGENT_ASK: EVENTS.AGENT_ASK,
   AGENT_NOTIFY: EVENTS.AGENT_NOTIFY,
   HOST_STUCK: EVENTS.HOST_STUCK,
+  USER_REPORT: EVENTS.USER_REPORT,
+  USER_ASK: EVENTS.USER_ASK,
+  CHAIN_HELD: EVENTS.CHAIN_HELD,
 });
 const WAKE_TYPE_SET = new Set(Object.values(WAKE_TYPES));
 
@@ -186,11 +233,18 @@ export const WAKE_SUMMARY = Object.freeze({
   [EVENTS.AGENT_ASK]: 'host agent asks a question',
   [EVENTS.AGENT_NOTIFY]: 'host agent reports a notification',
   [EVENTS.HOST_STUCK]: 'host is offline; queued tasks are not being delivered',
+  [EVENTS.USER_REPORT]: 'a report for the user',
+  [EVENTS.USER_ASK]: 'a question for the user',
+  [EVENTS.CHAIN_HELD]: 'a message was held to stop a loop; the user should release or drop it',
 });
+// 摘要可以带调用方文本的叫醒类型（去控制字符、截 200 码点）。
+export const FREE_TEXT_WAKE_TYPES = Object.freeze(new Set([
+  EVENTS.AGENT_NOTIFY, EVENTS.USER_REPORT, EVENTS.USER_ASK, EVENTS.CHAIN_HELD,
+]));
 
 /** host.stuck 的叫醒摘要：宿主名和条数都是受控值。 */
 export function hostStuckSummary(host, queued) {
-  const name = { claude: 'Claude (产品经理) duty session', zcode: 'ZCode (施工方) bridge' }[host] ?? `host ${host}`;
+  const name = { claude: 'Claude Code duty session', zcode: 'ZCode bridge' }[host] ?? `host ${host}`;
   return `${name} is offline; ${queued} queued task(s) are waiting and not being delivered`;
 }
 
@@ -286,7 +340,7 @@ export const HOST_COLD_START_REASONS = Object.freeze({ zcode: Object.freeze(['*'
 // 明确不会自己恢复的原因：即使命中通配也不重试。
 export const NON_RETRYABLE_REASONS = Object.freeze([
   'denied', 'forbidden', 'unsupported', 'not-found', 'not-granted', 'not-declared',
-  'invalid-input', 'unauthorized',
+  'invalid-input', 'unauthorized', 'not-running', 'unsupported-by-host',
 ]);
 
 /** 解析某宿主适用的原因表：数组＝对所有宿主；对象＝按宿主取，缺省为空（不重试）。 */
@@ -385,6 +439,17 @@ export const DEFAULTS = Object.freeze({
   // 宿主没有在线的派活桥、最老的排队任务等了这么久，就提醒调度员；仍没恢复时每隔 HOST_STUCK_REPEAT_MS 再提醒一次。
   HOST_STUCK_AFTER_MS: 5 * 60 * 1000,
   HOST_STUCK_REPEAT_MS: 2 * 60 * 60 * 1000,
+  // 0.4.0 防死循环阈值（方案初稿，用户 2026-11-25 同意）；hub 选项 loop 或数据目录 config.json 可改。
+  LOOP_REMIND_HOP: 6,
+  LOOP_HOLD_HOP: 10,
+  LOOP_PAIR_WINDOW_MS: 15 * 60 * 1000,
+  LOOP_PAIR_MAX: 8,
+  LOOP_SENDER_WINDOW_MS: 10 * 60 * 1000,
+  LOOP_SENDER_MAX: 20,
+  // 0.4.0 给用户：没确认多久换地方再提醒、最多提醒几次、多久没亲手输入就叫醒 webhook 接入方 兜底。
+  NOTICE_REMIND_MS: 30 * 60 * 1000,
+  NOTICE_MAX_ATTEMPTS: 3,
+  USER_ACTIVE_WINDOW_MS: 24 * 60 * 60 * 1000,
 });
 
 // ---- 校验助手 -------------------------------------------------------------
@@ -476,7 +541,7 @@ export function validateCallInput(action, input) {
     case ACTIONS.READ: {
       if (!isSafeSessionRef(input.session)) return ERRORS.INVALID_INPUT;
       if (!isOptionalString(input.view)) return ERRORS.INVALID_INPUT;
-      if (input.view != null && input.view !== 'summary' && input.view !== 'messages' && input.view !== 'activity') {
+      if (input.view != null && !['summary', 'messages', 'activity', 'interactions'].includes(input.view)) {
         return ERRORS.INVALID_INPUT;
       }
       if (!isOptionalLimit(input.limit)) return ERRORS.INVALID_INPUT;
@@ -507,6 +572,33 @@ export function validateCallInput(action, input) {
     case ACTIONS.RENAME: {
       if (!isSafeSessionRef(input.session)) return ERRORS.INVALID_INPUT;
       if (!isValidTitle(input.title)) return ERRORS.INVALID_INPUT;
+      return null;
+    }
+    case ACTIONS.INTERRUPT:
+    case ACTIONS.OPEN: {
+      if (!isSafeSessionRef(input.session)) return ERRORS.INVALID_INPUT;
+      return null;
+    }
+    case ACTIONS.ANSWER: {
+      // 回答审批 / 提问：interactionId 必填；optionId / freeText / action 至少一个。只限插件项目，用户明确同意才用。
+      if (!isSafeSessionRef(input.session)) return ERRORS.INVALID_INPUT;
+      if (!isNonEmptyString(input.interactionId, 200)) return ERRORS.INVALID_INPUT;
+      if (!isOptionalString(input.optionId, 200) || !isOptionalString(input.freeText)) return ERRORS.INVALID_INPUT;
+      if (input.action != null && !['accept', 'decline', 'cancel'].includes(input.action)) return ERRORS.INVALID_INPUT;
+      if (input.optionId == null && input.freeText == null && input.action == null) return ERRORS.INVALID_INPUT;
+      return null;
+    }
+    case ACTIONS.ARCHIVE: {
+      if (!isSafeSessionRef(input.session) || typeof input.archived !== 'boolean') return ERRORS.INVALID_INPUT;
+      return null;
+    }
+    case ACTIONS.PIN: {
+      if (!isSafeSessionRef(input.session) || typeof input.pinned !== 'boolean') return ERRORS.INVALID_INPUT;
+      return null;
+    }
+    case ACTIONS.TOAST: {
+      // 宿主系统通知（ZCode notifications.show）：标题 ≤64、正文 ≤240。
+      if (!isNonEmptyString(input.title, 64) || !isNonEmptyString(input.body, 240)) return ERRORS.INVALID_INPUT;
       return null;
     }
     case ACTIONS.WAIT: {
@@ -565,7 +657,7 @@ export function isValidHostOperationRef(op) {
  *  - list/projects/create/models：null（host 级动作，任意桥可领）。
  */
 export function sessionRefForAction(action, input) {
-  if (action === ACTIONS.SEND || action === ACTIONS.READ || action === ACTIONS.MODE || action === ACTIONS.RENAME) {
+  if (SESSION_ACTIONS.has(action)) {
     return isSafeSessionRef(input?.session) ? input.session : null;
   }
   if (action === ACTIONS.WAIT && Array.isArray(input?.operations)) {

@@ -16,10 +16,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Store } from './store.js';
-import { createWebhook } from './webhook.js';
-import { DEFAULT_ROLES, roleById, roleForHost, splitIdentityFooter, withIdentityFooter } from './roles.js';
+import { createWebhook, WEBHOOK_ENV_NAMES } from './webhook.js';
+import { createUserEnvWriter } from './userenv.js';
+import { createNotices, NOTICE_EVENT } from './notices.js';
+import {
+  DEFAULT_HOSTS, DEFAULT_ACTIONS, DEFAULT_EVENTS, WEBHOOK, USER, hostOf, hostEntry, isAddress, isSessionAddress,
+  legacyRoleAddress, resolveName, displayName, splitFooter, withFooter,
+} from './hosts.js';
 import {
   DEFAULTS,
   ERRORS,
@@ -46,6 +51,7 @@ import {
   attentionKindOf,
   backgroundOf,
   HOST_COLD_START_REASONS,
+  SESSION_ACTIONS,
 } from './protocol.js';
 
 const LOG_FIELDS = new Set([
@@ -63,6 +69,7 @@ const LOG_FIELDS = new Set([
   'attempt',
 ]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const isControlledName = (v) => typeof v === 'string' && /^[a-z][a-zA-Z0-9.-]{0,40}$/.test(v);
 
 /**
  * B1（复审裁定）：/api/call 顶层 `operation` 只放宿主返回的可等待操作引用
@@ -118,6 +125,33 @@ function withNextWait(body, ctx) {
   const wait = nextWaitOf(ctx);
   if (!wait) return body;
   return { ...body, next: { wait } };
+}
+
+/** 本机 CLI 的写法：node "<仓库>/bin/msgbox.mjs"（hub 和 CLI 在同一个仓库里）。 */
+function defaultCli() {
+  const bin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'msgbox.mjs');
+  return `node "${bin}"`;
+}
+
+function defaultLoop() {
+  return {
+    remindHop: DEFAULTS.LOOP_REMIND_HOP,
+    holdHop: DEFAULTS.LOOP_HOLD_HOP,
+    pairWindowMs: DEFAULTS.LOOP_PAIR_WINDOW_MS,
+    pairMax: DEFAULTS.LOOP_PAIR_MAX,
+    senderWindowMs: DEFAULTS.LOOP_SENDER_WINDOW_MS,
+    senderMax: DEFAULTS.LOOP_SENDER_MAX,
+  };
+}
+
+/** 数据目录里可选的 config.json（{ loop:{…}, notices:{…} }）；没有或读不了按空。 */
+function fileConfig(dataDir) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
 }
 
 function defaultDataDir() {
@@ -224,6 +258,34 @@ function makeLogger({ sink, fileLog, dataDir, now }) {
 
 // 管理页静态文件：页面本身不含任何数据，免令牌；数据经 /api/* 由页面带令牌读取。
 const UI_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ui');
+const WEBHOOK_DOCS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'docs', 'webhook');
+
+/**
+ * 管理页「接入」要复制给接入方的原文：常驻指令、被叫醒时的例行步骤（setup.md 两节）和技能
+ * （skill.md 的 ````markdown 块）。每次现读仓库里的文件，和文档永远一致；读不到给 null。
+ */
+function readWebhookTexts(dir = WEBHOOK_DOCS_DIR) {
+  const read = (f) => {
+    try { return fs.readFileSync(path.join(dir, f), 'utf8').replace(/\r\n/g, '\n'); } catch { return null; }
+  };
+  const section = (text, heading) => {
+    if (!text) return null;
+    const start = text.indexOf(`\n${heading}\n`);
+    if (start < 0) return null;
+    const rest = text.slice(start + 1);
+    const end = rest.search(/\n---\n/);
+    return (end < 0 ? rest : rest.slice(0, end)).trim();
+  };
+  const setup = read('setup.md');
+  const skillDoc = read('skill.md');
+  let skill = null;
+  if (skillDoc) {
+    const open = skillDoc.indexOf('````markdown\n');
+    const close = open < 0 ? -1 : skillDoc.indexOf('\n````', open + 12);
+    if (open >= 0 && close > open) skill = skillDoc.slice(open + '````markdown\n'.length, close).trim() + '\n';
+  }
+  return { instructions: section(setup, '## 常驻指令'), wake: section(setup, '## 被叫醒时（webhook 例行步骤）'), skill };
+}
 const UI_FILES = {
   '/ui': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/ui/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
@@ -326,9 +388,14 @@ export function createHub(options = {}) {
     maxBodyBytes: options.maxBodyBytes ?? DEFAULTS.MAX_BODY_BYTES,
     // 默认按宿主：只有 zcode 做冷启动重试（Claude 的拒绝是确定性的）。
     coldStartReasons: options.coldStartReasons ?? HOST_COLD_START_REASONS,
-    // 各方身份（见 roles.js）；identityFooter=false 时转发正文不附身份说明。
-    roles: options.roles ?? DEFAULT_ROLES,
+    // 宿主表（见 hosts.js）；identityFooter=false 时转发正文不附说明。
+    hosts: options.hosts ?? DEFAULT_HOSTS,
     identityFooter: options.identityFooter ?? true,
+    // 说明里附本机 CLI 的写法（msgbox := node "<路径>"），技能里不用写死路径；false 不附。
+    cli: options.cli === undefined ? defaultCli() : options.cli,
+    // 防死循环阈值（DEFAULTS.LOOP_*）；hub 选项 loop 或数据目录 config.json 的 loop 可改。
+    loop: { ...defaultLoop(), ...(fileConfig(options.dataDir || defaultDataDir()).loop ?? {}), ...(options.loop ?? {}) },
+    notices: { ...(fileConfig(options.dataDir || defaultDataDir()).notices ?? {}), ...(options.notices ?? {}) },
     // /api/call 等待（票02 02.1）：默认 30 秒、上限 60 秒，测试可注入缩短。
     callWaitDefaultMs: options.callWaitDefaultMs ?? DEFAULTS.CALL_WAIT_DEFAULT_MS,
     callWaitMaxMs: options.callWaitMaxMs ?? DEFAULTS.CALL_WAIT_MAX_MS,
@@ -343,6 +410,9 @@ export function createHub(options = {}) {
   // 假读取器与本地假服务。
   const webhookOptions =
     options.webhook && typeof options.webhook === 'object' ? options.webhook : null;
+  // 管理页「接入」保存地址和密钥：写当前用户的环境变量。测试注入假写入器。
+  const userEnvWriter = typeof options.userEnvWriter === 'function' ? options.userEnvWriter : createUserEnvWriter();
+  const webhookTestTimes = []; // 测试推送限频：一分钟最多 5 次
 
   let existing = null;
   if (fs.existsSync(hubPath)) {
@@ -389,20 +459,39 @@ export function createHub(options = {}) {
       })
     : null;
 
+  const identities = () => store.listIdentities();
+  const nameOf = (address) => (address ? displayName(address, { identities: identities(), hosts: config.hosts }) : null);
+
+  /** 旧记录的发送方地址：fromAddr → fromSession → 旧角色（dispatcher 即 webhook）→ 正文说明里推回。 */
+  function senderAddrOf(t, inferred = null) {
+    if (t.fromAddr) return t.fromAddr;
+    if (t.fromSession) return t.fromSession;
+    const legacy = t.fromRole ? legacyRoleAddress(t.fromRole) : null;
+    if (legacy === WEBHOOK) return WEBHOOK;
+    if (inferred === WEBHOOK || inferred === USER || isSessionAddress(inferred)) return inferred;
+    return legacy ?? (inferred ? (inferred === 'webhook' ? WEBHOOK : inferred) : null);
+  }
+
   /**
-   * 管理页的一条转发：谁 → 哪个会话、正文（去掉身份说明）、送达情况。
-   * delivery：pending 等回执 / delivered 已送达 / rejected 被宿主拒收 / failed 出错 / expired 过期。
+   * 管理页 / talks 的一条转发：谁 → 哪个会话、正文（去掉说明）、送达情况。
+   * delivery：pending 等回执 / delivered 已送达 / queued 对方忙、已进宿主排队 / held 扣下 /
+   * rejected 被宿主拒收 / failed 出错 / dropped 已丢弃 / expired 过期。
    */
   function forwardView(t) {
-    const { body: text, fromRole: inferred } = splitIdentityFooter(t.input?.prompt, config.roles);
+    const { body: text, from: inferred } = splitFooter(t.input?.prompt);
     const r = t.result && typeof t.result === 'object' ? t.result : {};
     const rejected = r.status === 'rejected' || r.admission === 'rejected' || r.creation === 'rejected';
     let delivery;
-    if (t.status === STATUS.QUEUED || t.status === STATUS.CLAIMED) delivery = t.retries > 0 ? 'retrying' : 'pending';
+    if (t.status === STATUS.HELD) delivery = 'held';
+    else if (t.status === STATUS.QUEUED || t.status === STATUS.CLAIMED) delivery = t.retries > 0 ? 'retrying' : 'pending';
     else if (t.status === STATUS.EXPIRED) delivery = 'expired';
-    else if (t.status === STATUS.FAILED) delivery = t.errorCode === 'retry-exhausted' || rejected ? 'rejected' : 'failed';
-    else delivery = rejected ? 'rejected' : 'delivered';
+    else if (t.status === STATUS.FAILED) {
+      delivery = t.errorCode === 'dropped' ? 'dropped'
+        : t.errorCode === 'retry-exhausted' || rejected ? 'rejected' : 'failed';
+    } else if (rejected) delivery = 'rejected';
+    else delivery = r.delivery === 'queued' ? 'queued' : 'delivered';
     const target = t.sessionRef ?? (typeof r.session === 'string' ? r.session : null);
+    const from = senderAddrOf(t, inferred);
     const MAX = 4000;
     return {
       taskId: t.taskId,
@@ -411,8 +500,14 @@ export function createHub(options = {}) {
       action: t.action,
       host: t.host,
       sessionRef: target,
-      fromRole: t.fromRole ?? inferred,
-      toRole: roleForHost(t.host, config.roles)?.role ?? null,
+      from,
+      fromName: nameOf(from),
+      to: target ?? `${t.host}:新会话`,
+      toName: target ? nameOf(target) : hostEntry(t.host, config.hosts)?.name ?? t.host,
+      kind: t.peerKind ?? null,
+      chainId: t.chainId ?? null,
+      hop: t.hop ?? null,
+      heldReason: t.heldReason ?? null,
       delivery,
       retries: t.retries,
       errorCode: t.errorCode,
@@ -423,48 +518,163 @@ export function createHub(options = {}) {
     };
   }
 
-  /** 发送方会话：格式合法、不是调度员、会话所在宿主的角色就是发送方角色，才认。 */
-  function peerSessionOf(ref, fromRole) {
-    if (!fromRole || fromRole === 'dispatcher' || !isSafeSessionRef(ref)) return null;
-    const host = ref.slice(0, ref.indexOf(':'));
-    return roleForHost(host, config.roles)?.role === fromRole ? ref : null;
+  /**
+   * 把一个称呼解析成地址（会话 / webhook / user），先看用户自定义身份。只说宿主、没有具体会话的
+   * （如“zcode”）不是地址，返回 null。
+   */
+  function addressOf(value) {
+    if (value === undefined || value === null) return null;
+    const r = isAddress(value) ? { address: value }
+      : resolveName(String(value), { identities: identities(), hosts: config.hosts });
+    const addr = r?.address ?? null;
+    // 经 webhook 接入的宿主（webhook）没有会话：webhook:x 这种不是地址。
+    if (isSessionAddress(addr) && hostEntry(hostOf(addr), config.hosts)?.via === 'webhook') return null;
+    return addr;
   }
 
-  /**
-   * notify/ask 送给谁：送进这个会话的最近一条转发是产品经理/施工方直接发来的，就送回那个会话
-   * （不抄送调度员）；否则、或调用方指定 to=dispatcher 时返回 null，照旧叫醒调度员。
-   */
-  function peerTargetOf(sessionRef, to) {
-    if (!sessionRef || to === 'dispatcher') return null;
-    const last = store.lastForwardInto(sessionRef, { now: config.now() });
-    if (!last?.fromSession || !last.fromRole || last.fromRole === 'dispatcher') return null;
-    if (last.fromSession === sessionRef) return null;
-    return { session: last.fromSession, role: last.fromRole };
-  }
-
-  /**
-   * 订阅者：'dispatcher'，或产品经理/施工方的某个会话（宿主角色不是调度员）。
-   * 返回规范化的订阅者，不合法返回 null。
-   */
+  /** 订阅者：缺省 webhook；也可以是 user 或某个会话。不合法返回 null。 */
   function subscriberOf(value) {
-    if (value === undefined || value === null || value === 'dispatcher') return 'dispatcher';
-    if (!isSafeSessionRef(value)) return null;
-    const role = roleForHost(value.slice(0, value.indexOf(':')), config.roles)?.role ?? null;
-    return role && role !== 'dispatcher' ? value : null;
+    if (value === undefined || value === null) return WEBHOOK;
+    return addressOf(value);
   }
 
-  /** 订阅者是会话时：把「做完 / 等处理」提醒作为一条消息送进那个会话（webhook 回调）。 */
+  // ---- 防死循环：对话链 ---------------------------------------------------------
+  /**
+   * 发送方 X 现在发出的这条消息属于哪条链、第几跳：
+   *  - X 是会话：送进 X 的最近一条消息在 X 上一次停稳之后送达 → 那条链的下一跳；否则新链第 1 跳
+   *    （X 这一轮已做完，或是用户自己在 X 里打字触发的）。
+   *  - webhook 接入方 带 chain 接上原链；不带算新链（说明是用户新交代的）。
+   */
+  function chainFor(fromAddr, explicitChain = null) {
+    if (isSessionAddress(fromAddr)) {
+      const last = store.lastDeliveredInto(fromAddr, { since: store.lastSettledAt(fromAddr) });
+      if (last) return { chainId: last.chainId ?? last.taskId, hop: (last.hop ?? 1) + 1 };
+    }
+    if (typeof explicitChain === 'string' && explicitChain) {
+      const max = store.chainMaxHop(explicitChain);
+      if (max != null) return { chainId: explicitChain, hop: max + 1 };
+    }
+    return { chainId: randomUUID(), hop: 1 };
+  }
+
+  /** 订阅提醒不算跳：沿用被盯会话所在的链和跳数。 */
+  function reminderChainOf(watched) {
+    const last = store.lastDeliveredInto(watched);
+    return last ? { chainId: last.chainId ?? last.taskId, hop: last.hop ?? 1 } : { chainId: randomUUID(), hop: 1 };
+  }
+
+  /** 要不要扣下：第 holdHop 跳、两会话来回过多、一个会话发得过多。返回原因或 null。 */
+  function holdReasonOf({ fromAddr, target, hop }) {
+    const L = config.loop;
+    if (Number.isInteger(hop) && hop >= L.holdHop) return 'hop';
+    if (!isSessionAddress(fromAddr)) return null;
+    const t = config.now();
+    if (isSessionAddress(target) && store.countPairSince(fromAddr, target, t - L.pairWindowMs) >= L.pairMax) return 'pair';
+    if (store.countSentSince(fromAddr, t - L.senderWindowMs) >= L.senderMax) return 'rate';
+    return null;
+  }
+
+  const HELD_TEXT = Object.freeze({
+    hop: (h) => `同一条对话链已到第 ${h} 跳`,
+    pair: () => `两个会话 ${Math.round(config.loop.pairWindowMs / 60000)} 分钟内来回超过 ${config.loop.pairMax} 条`,
+    rate: () => `同一会话 ${Math.round(config.loop.senderWindowMs / 60000)} 分钟内向外发超过 ${config.loop.senderMax} 条`,
+  });
+
+  /**
+   * 统一的转发入口（create / send，以及 hub 代送的回报、提问、订阅提醒、给用户的转告）：
+   * 定链与跳数、附说明、需要时扣下并告诉用户。返回 { task, held }。
+   */
+  function forward({
+    host, action = 'send', input, target = null, fromAddr, fromSession = null, kind = null,
+    notifyOn = null, explicitChain = null, chain = null, noticeId = null, identity = true,
+  }) {
+    const exempt = kind === 'user-notice';
+    const c = exempt ? { chainId: null, hop: null } : chain ?? chainFor(fromAddr, explicitChain);
+    const reminder = kind === 'done' || kind === 'attention';
+    const heldReason = exempt || reminder ? null : holdReasonOf({ fromAddr, target, hop: c.hop });
+    let prompt = input.prompt;
+    if (config.identityFooter && identity !== false && typeof prompt === 'string') {
+      prompt = withFooter(prompt, {
+        from: fromAddr,
+        to: target ?? `${host}:新会话`,
+        kind,
+        hop: c.hop,
+        wrapUp: Number.isInteger(c.hop) && c.hop >= config.loop.remindHop,
+        noticeId,
+        cli: config.cli || null,
+        identities: identities(),
+      });
+    }
+    const legacy = isSessionAddress(fromAddr) ? hostEntry(hostOf(fromAddr), config.hosts)?.legacyRole ?? null
+      : fromAddr === WEBHOOK ? 'dispatcher' : null;
+    const task = store.submitTask({
+      host,
+      action,
+      input: { ...input, prompt },
+      sessionRef: target,
+      notifyOn,
+      fromRole: legacy,
+      fromSession,
+      peerKind: kind,
+      fromAddr,
+      chainId: c.chainId,
+      hop: c.hop,
+      heldReason,
+      now: config.now(),
+    });
+    if (heldReason) {
+      log('api.held', { action: 'held', host, taskId: task.taskId, code: heldReason });
+      const text = `${nameOf(fromAddr) ?? fromAddr}（${fromAddr}）发给 ${target ? `${nameOf(target)}（${target}）` : `${host} 新会话`} 的消息被扣下：${HELD_TEXT[heldReason](c.hop)}。`
+        + `要放行执行 msgbox release ${task.taskId}，要丢弃执行 msgbox drop ${task.taskId}。`;
+      const eventId = store.appendEvent({
+        type: EVENTS.CHAIN_HELD, sessionRef: isSessionAddress(fromAddr) ? fromAddr : null, at: config.now(),
+        data: { taskId: task.taskId, reason: heldReason, hop: c.hop, chainId: c.chainId, to: target },
+      });
+      notices.add({
+        kind: 'held', from: fromAddr, session: isSessionAddress(fromAddr) ? fromAddr : null, text, eventId,
+        taskId: task.taskId, chainId: c.chainId,
+      });
+    }
+    return { task, held: Boolean(heldReason) };
+  }
+
+  /** 把回报 / 提问 / 订阅提醒作为一条转发送进对方会话；记录在任务表里，msgbox talks 可查。 */
+  function routeToPeer({ kind, sessionRef, message, target, eventId, markWake = true }) {
+    const host = hostOf(target);
+    const reminder = kind === 'done' || kind === 'attention';
+    const r = forward({
+      host,
+      input: { session: target, prompt: message },
+      target,
+      fromAddr: sessionRef,
+      fromSession: sessionRef,
+      kind,
+      chain: reminder ? reminderChainOf(sessionRef) : null,
+    });
+    if (markWake) store.setEventWake(eventId, r.held ? 'held' : 'peer');
+    log('api.peer-routed', { action: kind, host, taskId: r.task.taskId });
+    return r;
+  }
+
+  /** 订阅者是会话或用户时：把「做完 / 等处理」提醒送进那个会话，或放进用户收件箱（webhook 回调）。 */
   function deliverSubscription({ subscriber, type, sessionRef, eventId, kind, stale }) {
     try {
       const idle = type === EVENTS.SESSION_IDLE;
-      const who = roleForHost(sessionRef.slice(0, sessionRef.indexOf(':')), config.roles)?.name ?? '对方';
+      const who = nameOf(sessionRef) ?? '对方会话';
       let what;
       if (stale) what = '停下等后台任务很久了，一直没继续';
-      else if (idle) what = kind === 'restart' ? '所在宿主重启了，后台任务已结束，按做完处理' : '这一轮做完了';
+      else if (idle) what = kind === 'restart' ? '所在宿主重启了，后台任务已结束，按做完处理' : '这一轮做完了（已停稳，没有后台任务）';
       else what = kind === 'approval' ? '在等审批' : kind === 'question' ? '在问用户问题' : '在等人处理';
-      const message = `${who}会话 ${sessionRef} ${what}（你订阅了它的${idle ? '做完' : '等审批/提问'}提醒）。`;
+      if (subscriber === USER) {
+        notices.add({
+          kind: idle ? 'done' : 'attention', from: sessionRef, session: sessionRef, eventId,
+          text: `${who} ${sessionRef} ${what}（你订阅了它的${idle ? '做完' : '等审批/提问'}提醒）。`,
+        });
+        return true;
+      }
+      const message = `${who} ${sessionRef} ${what}（你订阅了它的${idle ? '做完' : '等审批/提问'}提醒）。`;
       routeToPeer({
-        kind: idle ? 'done' : 'attention', sessionRef, message, target: { session: subscriber }, eventId, markWake: false,
+        kind: idle ? 'done' : 'attention', sessionRef, message, target: subscriber, eventId, markWake: false,
       });
       return true;
     } catch {
@@ -472,31 +682,123 @@ export function createHub(options = {}) {
     }
   }
 
-  /** 把回报/提问作为一条转发送进对方会话；记录在任务表里，调度员用 msgbox talks 查。 */
-  function routeToPeer({ kind, sessionRef, message, target, eventId, markWake = true }) {
-    const host = target.session.slice(0, target.session.indexOf(':'));
-    const fromRole = roleForHost(sessionRef.slice(0, sessionRef.indexOf(':')), config.roles)?.role ?? null;
-    const prompt = config.identityFooter
-      ? withIdentityFooter(message, { host, fromRole, fromSession: sessionRef, peerKind: kind }, config.roles)
-      : message;
-    const task = store.submitTask({
-      host,
-      action: 'send',
-      input: { session: target.session, prompt },
-      sessionRef: target.session,
-      fromRole,
-      fromSession: sessionRef,
-      peerKind: kind,
-      now: config.now(),
-    });
-    if (markWake) store.setEventWake(eventId, 'peer');
-    log('api.peer-routed', { action: kind, host, taskId: task.taskId });
-    return task;
+  // ---- 能力声明 ---------------------------------------------------------------
+  /** 只报事件的桥（Claude 每个会话的 claude-events）不算派活桥。 */
+  function isEventsOnly(b) {
+    return !Array.isArray(b.actions) && Array.isArray(b.capabilities) && b.capabilities.length > 0
+      && b.capabilities.every((c) => c === 'events');
   }
 
-  /** 桥的角色：握手声明优先，否则按 host 默认映射。 */
-  function roleOfBridge(b) {
-    return b.role ?? roleForHost(b.host, config.roles)?.role ?? null;
+  /** 宿主能做的动作：声明过的取并集；旧桥没报按宿主默认；不认识的宿主返回 null（不拦）。 */
+  function hostActions(host) {
+    const bridges = store.listBridges().filter((b) => b.host === host && !isEventsOnly(b));
+    const declared = bridges.filter((b) => Array.isArray(b.actions));
+    if (declared.length > 0) return [...new Set(declared.flatMap((b) => b.actions))];
+    return DEFAULT_ACTIONS[host] ? [...DEFAULT_ACTIONS[host]] : null;
+  }
+
+  function hostEvents(host) {
+    const bridges = store.listBridges().filter((b) => b.host === host);
+    const declared = bridges.filter((b) => Array.isArray(b.events));
+    if (declared.length > 0) return [...new Set(declared.flatMap((b) => b.events))];
+    return DEFAULT_EVENTS[host] ? [...DEFAULT_EVENTS[host]] : [];
+  }
+
+  /** 宿主表：名字、别名、接入方式、在线、能做什么；msgbox hosts / whoami / 管理页用。 */
+  function hostTable() {
+    const bridges = store.listBridges({ now: config.now() });
+    const ids = identities();
+    const known = new Set([...config.hosts.map((h) => h.host), ...bridges.map((b) => b.host)]);
+    return [...known].map((host) => {
+      const h = hostEntry(host, config.hosts);
+      const mine = bridges.filter((b) => b.host === host);
+      const webhookHost = h?.via === 'webhook';
+      return {
+        host,
+        name: h?.name ?? host,
+        aliases: h ? [...h.aliases] : [],
+        via: h?.via ?? 'bridge',
+        online: webhookHost ? Boolean(webhook?.isConfigured()) : mine.some((b) => b.online && !isEventsOnly(b)),
+        actions: webhookHost ? [] : hostActions(host),
+        events: hostEvents(host),
+        identities: ids.filter((i) => i.target === host || hostOf(i.target) === host).map((i) => i.name),
+        bridges: mine.map((b) => ({ bridgeId: b.bridgeId, version: b.version, online: b.online, lastSeen: b.lastSeen })),
+      };
+    });
+  }
+
+  const notices = createNotices({
+    store,
+    log,
+    now: config.now,
+    remindMs: config.notices.remindMs,
+    maxAttempts: config.notices.maxAttempts,
+    activeWindowMs: config.notices.activeWindowMs,
+    identities,
+    forward: ({ target, notice, prompt }) => {
+      const host = hostOf(target);
+      const r = forward({
+        host,
+        input: { session: target, prompt },
+        target,
+        fromAddr: notice.from && isAddress(notice.from) ? notice.from : USER,
+        fromSession: isSessionAddress(notice.from) ? notice.from : null,
+        kind: 'user-notice',
+        noticeId: notice.id,
+      });
+      // ZCode 4.0 系统通知：对方宿主声明了 toast 就顺带弹一条（窗口在前台时宿主不弹）。
+      if ((hostActions(host) ?? []).includes('toast')) {
+        store.submitTask({
+          host, action: 'toast', now: config.now(),
+          input: { title: 'msgbox：给你的消息', body: [...String(notice.text)].slice(0, 230).join('') || '有一条给你的消息' },
+        });
+      }
+      return r.task;
+    },
+    wakeWebhook: async (n) => {
+      if (!webhook) return false;
+      const r = await webhook.wake({
+        type: NOTICE_EVENT[n.kind] ?? EVENTS.USER_REPORT, sessionRef: n.session, eventId: n.eventId,
+        at: config.now(), summary: n.text, extra: { noticeId: n.id, ...(n.chainId ? { chain: n.chainId } : {}) },
+      });
+      return Boolean(r?.woke);
+    },
+  });
+
+  /** 没写收件人的回报送哪：最近一条送进这个会话的转发的发送方；没有来处给用户。 */
+  function replyTargetOf(sessionRef) {
+    if (!sessionRef) return USER;
+    const last = store.lastForwardInto(sessionRef, { now: config.now() });
+    if (!last) return USER;
+    const from = senderAddrOf(last, splitFooter(last.input?.prompt).from);
+    if (from === WEBHOOK || from === USER) return from;
+    if (isSessionAddress(from) && from !== sessionRef) return from;
+    return from ? USER : WEBHOOK;
+  }
+
+  /**
+   * 宿主原生的会话间消息（ZCode SendToSession）hub 拦不住：两会话来回超过阈值时只能告诉用户
+   * （每对会话每个窗口最多一次），由用户决定要不要去打断（msgbox interrupt）。
+   */
+  const nativeLoopAlerted = new Map();
+  function checkNativeLoop(to, from, eventId) {
+    const L = config.loop;
+    const t = config.now();
+    const key = [to, from].sort().join('|');
+    const last = nativeLoopAlerted.get(key);
+    if (last !== undefined && t - last < L.pairWindowMs) return;
+    if (store.countPairSince(to, from, t - L.pairWindowMs) <= L.pairMax) return;
+    nativeLoopAlerted.set(key, t);
+    toUser({
+      kind: 'held', from, session: from, eventId,
+      text: `${nameOf(from)}（${from}）和 ${nameOf(to)}（${to}）用宿主自带的会话工具 ${Math.round(L.pairWindowMs / 60000)} 分钟内来回超过 ${L.pairMax} 条，msgbox 拦不住这类消息。`
+        + `需要时用 msgbox interrupt ${to} 或 msgbox interrupt ${from} 打断。`,
+    });
+  }
+
+  /** 记一条“给用户”的消息：事件 user.report / user.ask，再交给 notices 去送。 */
+  function toUser({ kind, from, session = null, text, eventId = null, chainId = null }) {
+    return notices.add({ kind, from, session, text, eventId, chainId });
   }
 
   /** 向桥下一个 read 任务并等结果（真实时钟，最多 timeoutMs）；失败/超时返回 null。 */
@@ -553,6 +855,19 @@ export function createHub(options = {}) {
     }
   }
 
+  /**
+   * cli.txt：一行本机 CLI 的写法（与转发说明里 msgbox := … 相同），不含令牌。没有收到过 msgbox 消息的
+   * 会话（用户直接在里面交代的）照技能读这个文件就知道怎么调用，技能里不用写死路径。
+   */
+  function persistCliHint() {
+    if (!config.cli) return;
+    try {
+      fs.writeFileSync(path.join(dataDir, 'cli.txt'), `${config.cli}\n`, 'utf8');
+    } catch {
+      log('cli-hint-write-failed');
+    }
+  }
+
   function fail(res, code, extra = {}) {
     log(code, { httpStatus: statusForError(code), ...extra });
     sendJson(res, statusForError(code), { ...errorBody(code), ...extra });
@@ -580,8 +895,10 @@ export function createHub(options = {}) {
         version: typeof body.version === 'string' ? body.version : null,
         capabilities: Array.isArray(body.capabilities) ? body.capabilities : null,
         sessions: Array.isArray(body.sessions) ? body.sessions : null,
-        // 只收表内角色；没带或不认识的按 host 默认映射（见 roleOfBridge）。
-        role: roleById(body.role, config.roles) ? body.role : null,
+        // 0.4.0：不再认角色（旧桥带 role 也忽略）；动作级能力 actions、事件能力 events 只收受控短名。
+        role: null,
+        actions: Array.isArray(body.actions) ? body.actions.filter(isControlledName).slice(0, 64) : null,
+        events: Array.isArray(body.events) ? body.events.filter(isControlledName).slice(0, 64) : null,
         now: config.now(),
       });
       store.markBridgesOffline({ now: config.now(), timeoutMs: config.onlineTimeoutMs });
@@ -617,7 +934,9 @@ export function createHub(options = {}) {
         version: bridge.version,
         capabilities: bridge.capabilities,
         sessions: Array.isArray(body.sessions) ? body.sessions : bridge.sessions,
-        role: bridge.role, // 心跳不改握手声明的角色
+        role: bridge.role, // 心跳不改握手声明
+        actions: bridge.actions,
+        events: bridge.events,
         now: config.now(),
       });
       store.markBridgesOffline({ now: config.now(), timeoutMs: config.onlineTimeoutMs });
@@ -710,7 +1029,8 @@ export function createHub(options = {}) {
       const hasMode = task.input && typeof task.input === 'object' && task.input.mode != null;
       let errorCode = null;
       if (!ok) {
-        if ((task.action === ACTIONS.MODE || task.action === ACTIONS.RENAME) && isControlledCode(reportedCode)) {
+        if (PRESERVE_CODE_ACTIONS.has(task.action) && isControlledCode(reportedCode)) {
+          // 0.4.0：读与新动作的失败也保留受控码（如运行中读会话的 busy / timeout），不再一律 bridge-error。
           errorCode = reportedCode;
         } else if (
           task.action === ACTIONS.CREATE && hasMode
@@ -755,6 +1075,8 @@ export function createHub(options = {}) {
         capabilities: bridge.capabilities,
         sessions: bridge.sessions,
         role: bridge.role,
+        actions: bridge.actions,
+        events: bridge.events,
         now: config.now(),
       });
       let count = 0;
@@ -766,12 +1088,22 @@ export function createHub(options = {}) {
         // session 仅作引用用途，校验为受控格式；非法则丢弃引用，不记原值。
         const sessionRef = isSafeSessionRef(ev.session) ? ev.session : null;
         const at = Number.isFinite(ev.at) ? ev.at : config.now();
-        const eventId = store.appendEvent({
-          type: ev.type,
-          sessionRef,
-          at,
-          data: ev.data && typeof ev.data === 'object' ? ev.data : null,
-        });
+        let data = ev.data && typeof ev.data === 'object' ? ev.data : null;
+        // 0.4.0 新事件只收受控字段：user.input 不带内容；peer.message 只带发送方会话。
+        if (ev.type === EVENTS.USER_INPUT) {
+          if (!sessionRef) continue;
+          data = {
+            ...(data?.inputOrigin === 'desktop' || data?.inputOrigin === 'mobile' ? { inputOrigin: data.inputOrigin } : {}),
+            ...(data?.focused === true ? { focused: true } : {}),
+          };
+        } else if (ev.type === EVENTS.PEER_MESSAGE) {
+          if (!sessionRef || !isSafeSessionRef(data?.from)) continue;
+          data = { from: data.from };
+        }
+        const recvAt = config.now();
+        const eventId = store.appendEvent({ type: ev.type, sessionRef, at, data, recvAt });
+        if (ev.type === EVENTS.USER_INPUT) notices.onUserInput(sessionRef, recvAt);
+        if (ev.type === EVENTS.PEER_MESSAGE) checkNativeLoop(sessionRef, data.from, eventId);
         if (firstType === undefined) {
           firstType = ev.type;
           firstSessionRef = sessionRef ?? undefined;
@@ -803,10 +1135,8 @@ export function createHub(options = {}) {
 
   // ---- 客户端 /api/*（票02 02.1～02.4；交接单 CLI 命令表）------------------
   const ASK_MESSAGE_MAX = 64 * 1024;
-  // notify/ask 的 to：缺省按会话自动选（直接发来的送回去，其余给调度员）；只接受 dispatcher。
-  const isValidTo = (to) => to === undefined || to === null || to === 'dispatcher';
   // talks 里 hub 代送的消息类别：回报、提问、订阅的做完 / 等处理提醒。
-  const PEER_KIND_TALK = { notify: 'report', ask: 'question', done: 'done', attention: 'attention' };
+  const PEER_KIND_TALK = { notify: 'report', ask: 'question', done: 'done', attention: 'attention', 'user-notice': 'user-notice' };
 
   async function handleApiRequest(req, res, pathname, query, method, body) {
     if (pathname === '/api/call') {
@@ -818,7 +1148,7 @@ export function createHub(options = {}) {
       }
       const invalid = validateCallInput(body.action, body.input);
       if (invalid) return apiFail(res, invalid, { action: 'api-call', host: hostName });
-      // 派活时附带的一次性订阅（只限 create/send）：做完/等处理时叫醒 Grok。
+      // 派活时附带的一次性订阅（只限 create/send）：做完/等处理时叫醒 webhook 接入方。
       let notifyOn = null;
       if (body.notifyOn !== undefined && body.notifyOn !== null) {
         notifyOn = parseWatchKinds(body.notifyOn);
@@ -827,34 +1157,56 @@ export function createHub(options = {}) {
         }
       }
 
+      // 0.4.0 能力声明：对方宿主没声明这个动作就当场拒绝（不再排队后失败，如 Claude 的 create）。
+      const actions = hostActions(hostName);
+      if (actions && !actions.includes(body.action)) {
+        return apiFail(res, ERRORS.UNSUPPORTED_BY_HOST, { action: 'api-call', host: hostName });
+      }
+
       // 离线宿主的调用照常入队，bridge.online 后补发（主规格 §5）；
       // bridge-not-found 不适用于提交路径。
       const rawWait = Number.isFinite(body.waitMs) ? body.waitMs : config.callWaitDefaultMs;
       const waitMs = Math.max(0, Math.min(rawWait, config.callWaitMaxMs));
       const sessionRef = sessionRefForAction(body.action, body.input);
-      // 派活正文末尾附身份说明（谁发来的、怎么回报）；from 不认识按调度员。
-      // body.identity === false 可单条关闭（如纯机器对机器的探测）。
-      let input = body.input;
       const isForward = body.action === 'create' || body.action === 'send';
-      const fromRole = isForward ? (roleById(body.from, config.roles) ? body.from : 'dispatcher') : null;
-      // 各方直接沟通：产品经理/施工方从自己会话里发时带上会话，收件方的回报就送回这里。
-      const fromSession = isForward ? peerSessionOf(body.fromSession, fromRole) : null;
-      if (config.identityFooter && body.identity !== false && isForward && typeof input?.prompt === 'string') {
-        input = {
-          ...input,
-          prompt: withIdentityFooter(input.prompt, { host: hostName, fromRole, fromSession }, config.roles),
-        };
+      let task;
+      if (isForward) {
+        // 发送方：会话地址只认 fromSession（CLI 按运行环境、Claude 插件工具自动带上）；from 只能是
+        // webhook / 用户或用户起的名字；都没有按 webhook。
+        const fromSession = isSafeSessionRef(body.fromSession) ? body.fromSession : null;
+        let fromAddr = fromSession;
+        if (!fromAddr) {
+          const named = body.from === undefined || body.from === null ? null
+            : addressOf(body.from);
+          fromAddr = named === USER ? USER : WEBHOOK;
+        }
+        const r = forward({
+          host: hostName,
+          action: body.action,
+          input: body.input,
+          target: sessionRef,
+          fromAddr,
+          fromSession,
+          notifyOn,
+          explicitChain: typeof body.chain === 'string' && /^[A-Za-z0-9._:-]{1,80}$/.test(body.chain) ? body.chain : null,
+          identity: body.identity,
+        });
+        task = r.task;
+        if (r.held) {
+          return sendJson(res, 200, {
+            ok: true, status: 'held', taskId: task.taskId, operation: null, heldReason: task.heldReason,
+            chainId: task.chainId, hop: task.hop,
+          });
+        }
+      } else {
+        task = store.submitTask({
+          host: hostName,
+          action: body.action,
+          input: body.input,
+          sessionRef,
+          now: config.now(),
+        });
       }
-      const task = store.submitTask({
-        host: hostName,
-        action: body.action,
-        input,
-        sessionRef,
-        notifyOn,
-        fromRole,
-        fromSession,
-        now: config.now(),
-      });
       log('api.call.submitted', { action: 'call', host: hostName, taskId: task.taskId });
 
       // 与 pull 相同：deadline 用真实时钟，任务状态经注入时钟查询。
@@ -882,6 +1234,7 @@ export function createHub(options = {}) {
         status: current.status,
         result: current.result ?? null,
         errorCode: current.errorCode ?? null,
+        ...(current.chainId ? { chainId: current.chainId, hop: current.hop } : {}),
       }, {
         status: current.status, result: current.result, taskId: task.taskId,
         action: body.action, host: current.host,
@@ -904,6 +1257,7 @@ export function createHub(options = {}) {
 
     if (pathname === '/api/hosts') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-hosts' });
+      // hosts：各桥（旧字段保留，供旧插件查值班桥在线）；table：宿主表（名字、别名、接入方式、能做什么）。
       const hosts = store.listBridges().map((b) => ({
         host: b.host,
         bridgeId: b.bridgeId,
@@ -911,13 +1265,14 @@ export function createHub(options = {}) {
         online: b.online,
         lastSeen: b.lastSeen,
         capabilities: b.capabilities,
+        actions: isEventsOnly(b) ? [] : (b.actions ?? DEFAULT_ACTIONS[b.host] ?? null),
+        events: b.events ?? DEFAULT_EVENTS[b.host] ?? null,
         sessions: b.sessions,
-        role: roleOfBridge(b),
       }));
-      return sendJson(res, 200, { ok: true, hosts });
+      return sendJson(res, 200, { ok: true, hosts, table: hostTable(), identities: identities() });
     }
 
-    // 各方身份：调用方是谁（按 host 推出角色）＋角色表（含别名、在线宿主）。
+    // 我是谁（按调用方的会话 / 宿主）、宿主表、用户自定义的身份、用户最近在哪亲手输入过。
     if (pathname === '/api/whoami') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-whoami' });
       const host = query.get('host');
@@ -925,35 +1280,172 @@ export function createHub(options = {}) {
       if ((host && !isValidRefValue(host)) || (session && !isSafeSessionRef(session))) {
         return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-whoami' });
       }
-      const bridges = store.listBridges();
-      const youRole = host ? roleForHost(host, config.roles) : roleById('dispatcher', config.roles);
-      const roles = config.roles.map((r) => {
-        // 调度员没有桥，经 webhook 叫醒：“在线”按 webhook 是否配置算。
-        const viaWebhook = r.role === 'dispatcher';
-        const reachable = viaWebhook && webhook ? webhook.isConfigured() : false;
-        const hosts = new Map(r.hosts.map((h) => [h, reachable]));
-        for (const b of bridges) {
-          if (roleOfBridge(b) === r.role) hosts.set(b.host, hosts.get(b.host) || b.online);
-        }
-        return {
-          role: r.role,
-          name: r.name,
-          aliases: [...r.aliases],
-          duty: r.duty,
-          reach: r.reach,
-          hosts: [...hosts].map(([h, online]) => ({ host: h, online, via: viaWebhook ? 'webhook' : 'bridge' })),
-        };
-      });
+      const ids = identities();
+      const address = session ?? (host ? null : WEBHOOK);
+      const last = store.lastUserInput({ since: config.now() - (config.notices.activeWindowMs ?? DEFAULTS.USER_ACTIVE_WINDOW_MS) });
       return sendJson(res, 200, {
         ok: true,
         you: {
-          host: host ?? null,
-          session: session ?? null,
-          role: youRole?.role ?? null,
-          name: youRole?.name ?? null,
+          address,
+          host: host ?? (session ? hostOf(session) : null),
+          name: address ? nameOf(address) : hostEntry(host, config.hosts)?.name ?? host,
+          identities: ids.filter((i) => i.target === address || (host && i.target === host)).map((i) => i.name),
         },
-        roles,
+        hosts: hostTable(),
+        identities: ids,
+        user: last ? { lastInputAt: last.at, lastInput: last.address } : { lastInputAt: null, lastInput: null },
+        cli: config.cli || null,
       });
+    }
+
+    // 0.4.2 管理页「接入」：webhook 接入的状态、保存地址和密钥、发测试推送。
+    // 任何接口都不返回密钥和完整地址；日志只记动作和状态码。
+    if (pathname === '/api/webhook/setup') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-webhook-setup' });
+      const d = webhook ? webhook.describe() : null;
+      return sendJson(res, 200, {
+        ok: true,
+        available: Boolean(webhook),
+        configured: webhook ? webhook.isConfigured() : false,
+        ...(d ?? { urlSet: false, keySet: false, urlOrigin: null, urlHttps: false }),
+        canSave: Boolean(webhook) && (process.platform === 'win32' || typeof options.userEnvWriter === 'function'),
+        cli: config.cli || null,
+        lastTest: webhook ? webhook.lastTest() : null,
+        texts: readWebhookTexts(options.webhookDocsDir),
+      });
+    }
+    if (pathname === '/api/webhook/config') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-webhook-config' });
+      if (!webhook) return apiFail(res, ERRORS.UNSUPPORTED, { action: 'api-webhook-config' });
+      const clean = (v, max) => (typeof v === 'string' && v.trim() && v.trim().length <= max && !/[\u0000-\u001f\s]/.test(v.trim()) ? v.trim() : null);
+      const values = {};
+      if (body.clear === true) {
+        // 断开：地址和密钥一起清。
+        for (const n of [WEBHOOK_ENV_NAMES.url, WEBHOOK_ENV_NAMES.key]) values[n] = null;
+      } else {
+        if (body.url !== undefined) {
+          const u = clean(body.url, 2048);
+          let okUrl = false;
+          try { okUrl = Boolean(u) && new URL(u).protocol === 'https:'; } catch { okUrl = false; }
+          if (!okUrl) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-webhook-config' });
+          values[WEBHOOK_ENV_NAMES.url] = u;
+        }
+        if (body.key !== undefined) {
+          const k = clean(body.key, 512);
+          if (!k) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-webhook-config' });
+          values[WEBHOOK_ENV_NAMES.key] = k;
+        }
+        if (!Object.keys(values).length) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-webhook-config' });
+      }
+      let r;
+      try {
+        r = await userEnvWriter(values);
+      } catch {
+        r = { ok: false, code: ERRORS.WRITE_FAILED };
+      }
+      webhook.reload();
+      if (!r?.ok) {
+        log('api.webhook-config', { action: 'webhook-config', status: r?.code || ERRORS.WRITE_FAILED });
+        return apiFail(res, r?.code === 'unsupported' ? ERRORS.UNSUPPORTED : r?.code === 'invalid-input' ? ERRORS.INVALID_INPUT : ERRORS.WRITE_FAILED, { action: 'api-webhook-config' });
+      }
+      log('api.webhook-config', { action: 'webhook-config', status: body.clear === true ? 'cleared' : 'saved' });
+      const d = webhook.describe();
+      return sendJson(res, 200, { ok: true, configured: webhook.isConfigured(), ...d });
+    }
+    if (pathname === '/api/webhook/test') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-webhook-test' });
+      if (!webhook) return apiFail(res, ERRORS.UNSUPPORTED, { action: 'api-webhook-test' });
+      const t = Date.now();
+      while (webhookTestTimes.length && t - webhookTestTimes[0] > 60_000) webhookTestTimes.shift();
+      if (webhookTestTimes.length >= 5) return apiFail(res, ERRORS.RATE_LIMITED, { action: 'api-webhook-test' });
+      webhookTestTimes.push(t);
+      const result = await webhook.testSend();
+      return sendJson(res, 200, { ok: true, result });
+    }
+
+    // 用户自定义身份：列出 / 设置 / 删除。名字 1–40 字，别名最多 10 个；target 是地址、宿主名或另一个身份。
+    if (pathname === '/api/identities') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identities' });
+      return sendJson(res, 200, { ok: true, identities: identities() });
+    }
+    if (pathname === '/api/identity') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
+      const okName = (v) => typeof v === 'string' && v.trim().length > 0 && [...v.trim()].length <= 40 && !/[\u0000-\u001f]/.test(v);
+      if (!okName(body.name)) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
+      const name = body.name.trim();
+      if (body.remove === true) {
+        const removed = store.removeIdentity(name);
+        log('api.identity', { action: 'identity', status: 'removed' });
+        return sendJson(res, 200, { ok: true, removed, identities: identities() });
+      }
+      const aliases = body.aliases === undefined ? [] : body.aliases;
+      if (!Array.isArray(aliases) || aliases.length > 10 || !aliases.every(okName)) {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
+      }
+      let target = null;
+      if (body.target !== undefined && body.target !== null) {
+        if (typeof body.target !== 'string' || body.target.length > 128) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
+        const t = body.target.trim();
+        const r = resolveName(t, { identities: identities().filter((i) => i.name !== name), hosts: config.hosts });
+        if (!r) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
+        target = r.address ?? r.host;
+      }
+      const description = typeof body.description === 'string' ? body.description.trim().slice(0, 500) || null : null;
+      const identity = store.setIdentity({
+        name, aliases: aliases.map((x) => x.trim()), target, description, now: config.now(),
+      });
+      log('api.identity', { action: 'identity', status: 'set' });
+      return sendJson(res, 200, { ok: true, identity, identities: identities() });
+    }
+
+    // 给用户的消息：收件箱（默认没完成的；status=all 全部）、确认已收到。
+    if (pathname === '/api/inbox') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-inbox' });
+      const status = query.get('status');
+      if (status && !['all', 'open', 'pending', 'notified', 'done'].includes(status)) {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-inbox' });
+      }
+      const list = store.listNotices({ status: status === 'all' ? null : status ?? 'open', limit: 200 });
+      return sendJson(res, 200, { ok: true, notices: list, held: store.heldTasks({ limit: 50 }).map(forwardView) });
+    }
+    if (pathname === '/api/ack') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-ack' });
+      if (!Number.isInteger(body.id) || body.id < 1) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-ack' });
+      const by = typeof body.by === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(body.by) ? body.by : 'ack';
+      const n = notices.ack(body.id, by);
+      if (!n) return apiFail(res, ERRORS.NOTICE_NOT_FOUND, { action: 'api-ack' });
+      return sendJson(res, 200, { ok: true, notice: n });
+    }
+
+    // 扣下的消息：放行（照常派发）或丢弃；对应的“给用户”一并记已完成。
+    if (pathname === '/api/release' || pathname === '/api/drop') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-held' });
+      if (!isValidRefValue(body.taskId)) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-held' });
+      const release = pathname === '/api/release';
+      const t = release ? store.releaseHeld(body.taskId, { now: config.now() }) : store.dropHeld(body.taskId, { now: config.now() });
+      if (!t) {
+        return store.getTask(body.taskId)
+          ? apiFail(res, ERRORS.NOT_HELD, { action: 'api-held' })
+          : apiFail(res, ERRORS.TASK_NOT_FOUND, { action: 'api-held' });
+      }
+      const n = store.noticeByTask(body.taskId);
+      if (n) notices.ack(n.id, release ? 'released' : 'dropped');
+      log(release ? 'api.released' : 'api.dropped', { action: 'held', taskId: t.taskId });
+      return sendJson(res, 200, { ok: true, task: forwardView(t) });
+    }
+
+    // webhook 接入方 因用户的聊天而执行命令时带 --user-active：记一条 user.input（地址 webhook），给用户的消息就找 webhook 接入方 转告。
+    if (pathname === '/api/user-input') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-user-input' });
+      const address = body.address === WEBHOOK ? WEBHOOK : isSafeSessionRef(body.address) ? body.address : null;
+      if (!address) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-user-input' });
+      const t = config.now();
+      const eventId = store.appendEvent({
+        type: EVENTS.USER_INPUT, sessionRef: address === WEBHOOK ? null : address, at: t,
+        data: address === WEBHOOK ? { address: WEBHOOK } : {}, recvAt: t,
+      });
+      notices.onUserInput(address, t);
+      return sendJson(res, 200, { ok: true, eventId });
     }
 
     if (pathname === '/api/events') {
@@ -979,78 +1471,65 @@ export function createHub(options = {}) {
       return sendJson(res, 200, { ok: true, events, lastId });
     }
 
-    if (pathname === '/api/ask') {
-      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-ask' });
+    // ask / notify：会话主动提问 / 汇报。送给谁（0.4.0 从哪来回哪去）：
+    //  - 写了 to：照写的送（会话地址、webhook、用户，或用户自定义的身份名）；
+    //  - 没写：送进这个会话的最近一条转发（24 小时内）是谁发的就回给谁；发送方是 webhook 就叫醒 webhook；
+    //    找不到来处（用户自己在会话里交代的、或没带会话）就送“给用户”。
+    if (pathname === '/api/ask' || pathname === '/api/notify') {
+      const ask = pathname === '/api/ask';
+      const tag = ask ? 'api-ask' : 'api-notify';
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: tag });
       const message = typeof body.message === 'string' ? body.message : '';
       if (message.length === 0 || message.length > ASK_MESSAGE_MAX) {
-        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-ask' });
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: tag });
       }
       let sessionRef = null;
       if (body.session !== undefined && body.session !== null) {
-        if (!isSafeSessionRef(body.session)) {
-          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-ask' });
-        }
+        if (!isSafeSessionRef(body.session)) return apiFail(res, ERRORS.INVALID_INPUT, { action: tag });
         sessionRef = body.session;
       }
-      if (!isValidTo(body.to)) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-ask' });
-      const target = peerTargetOf(sessionRef, body.to);
+      let to;
+      if (body.to !== undefined && body.to !== null) {
+        to = addressOf(body.to);
+        if (!to || to === sessionRef) return apiFail(res, ERRORS.INVALID_INPUT, { action: tag });
+      } else {
+        to = replyTargetOf(sessionRef);
+      }
+      const type = ask ? EVENTS.AGENT_ASK : EVENTS.AGENT_NOTIFY;
+      const peer = isSessionAddress(to);
       const eventId = store.appendEvent({
-        type: EVENTS.AGENT_ASK,
+        type,
         sessionRef,
         at: config.now(),
-        data: target ? { message, routedTo: target.session, toRole: target.role } : { message },
+        data: peer ? { message, to, routedTo: to } : { message, to },
       });
-      log('api.ask', { action: 'ask', eventCount: 1 });
-      if (target) {
-        const task = routeToPeer({ kind: 'ask', sessionRef, message, target, eventId });
-        return sendJson(res, 200, { ok: true, eventId, to: target.role, routedTo: target.session, taskId: task.taskId });
+      log(ask ? 'api.ask' : 'api.notify', { action: ask ? 'ask' : 'notify', eventCount: 1 });
+      if (peer) {
+        const r = sessionRef
+          ? routeToPeer({ kind: ask ? 'ask' : 'notify', sessionRef, message, target: to, eventId })
+          : {
+            task: forward({
+              host: hostOf(to), input: { session: to, prompt: message }, target: to, fromAddr: WEBHOOK,
+              kind: ask ? 'ask' : 'notify',
+            }).task,
+            held: false,
+          };
+        return sendJson(res, 200, {
+          ok: true, eventId, to, routedTo: to, taskId: r.task.taskId, ...(r.held ? { held: true } : {}),
+        });
       }
-      // 叫醒 Grok 不阻塞 ask 响应；未配置时 onEvent 只记受控日志。
+      if (to === USER) {
+        store.setEventWake(eventId, 'user');
+        const n = toUser({ kind: ask ? 'ask' : 'report', from: sessionRef ?? WEBHOOK, session: sessionRef, text: message, eventId });
+        return sendJson(res, 200, { ok: true, eventId, to, noticeId: n.id });
+      }
+      // webhook：叫醒不阻塞响应；未配置 webhook 时 onEvent 只记受控日志。
       if (webhook) {
         void webhook
-          .onEvent({ type: EVENTS.AGENT_ASK, sessionRef, eventId, at: config.now() })
+          .onEvent({ type, sessionRef, eventId, at: config.now(), ...(ask ? {} : { summary: message }) })
           .catch(() => {});
       }
-      return sendJson(res, 200, { ok: true, eventId });
-    }
-
-    // 票06：agent 主动汇报（notify）。复用 ask 的校验与事件入库模式；
-    // 与 ask 的区别：一律叫醒、summary 允许调用方文本（由 webhook 侧去 Cc + 截 200）。
-    if (pathname === '/api/notify') {
-      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-notify' });
-      const message = typeof body.message === 'string' ? body.message : '';
-      if (message.length === 0 || message.length > ASK_MESSAGE_MAX) {
-        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-notify' });
-      }
-      let sessionRef = null;
-      if (body.session !== undefined && body.session !== null) {
-        if (!isSafeSessionRef(body.session)) {
-          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-notify' });
-        }
-        sessionRef = body.session;
-      }
-      if (!isValidTo(body.to)) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-notify' });
-      const target = peerTargetOf(sessionRef, body.to);
-      const eventId = store.appendEvent({
-        type: EVENTS.AGENT_NOTIFY,
-        sessionRef,
-        at: config.now(),
-        data: target ? { message, routedTo: target.session, toRole: target.role } : { message },
-      });
-      log('api.notify', { action: 'notify', eventCount: 1 });
-      if (target) {
-        const task = routeToPeer({ kind: 'notify', sessionRef, message, target, eventId });
-        return sendJson(res, 200, { ok: true, eventId, to: target.role, routedTo: target.session, taskId: task.taskId });
-      }
-      // 叫醒不阻塞响应；未配置 webhook 时 onEvent 只记受控日志。
-      if (webhook) {
-        void webhook
-          .onEvent({
-            type: EVENTS.AGENT_NOTIFY, sessionRef, eventId, at: config.now(), summary: message,
-          })
-          .catch(() => {});
-      }
-      return sendJson(res, 200, { ok: true, eventId });
+      return sendJson(res, 200, { ok: true, eventId, to });
     }
 
     if (pathname === '/api/watch' || pathname === '/api/unwatch') {
@@ -1058,7 +1537,7 @@ export function createHub(options = {}) {
       if (!isSafeSessionRef(body.session)) {
         return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
       }
-      // 订阅者：缺省调度员；也可以是产品经理/施工方的某个会话。谁都可以替别人挂或取消。
+      // 订阅者：缺省 webhook；也可以是 user（进用户收件箱）或某个会话（名字按用户自定义身份解析）。
       const subscriber = subscriberOf(body.subscriber);
       if (!subscriber || subscriber === body.session) {
         return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-watch' });
@@ -1099,7 +1578,7 @@ export function createHub(options = {}) {
       return sendJson(res, 200, { ok: true, watches });
     }
 
-    // 各方直接沟通的记录（产品经理 ↔ 施工方，不经调度员）：调度员用 msgbox talks 查。
+    // 各方之间直接沟通的记录：msgbox talks 查。
     // 旧→新排，便于按对话读；可按会话筛（发送方或收件方是它）。
     if (pathname === '/api/talks') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-talks' });
@@ -1113,7 +1592,6 @@ export function createHub(options = {}) {
         }
         limit = Number(rawLimit);
       }
-      const nameOf = (role) => roleById(role, config.roles)?.name ?? null;
       const talks = store.peerForwards({ limit: session ? 1000 : limit })
         .map((t) => ({ t, v: forwardView(t) }))
         .filter(({ t, v }) => !session || t.fromSession === session || v.sessionRef === session)
@@ -1123,17 +1601,38 @@ export function createHub(options = {}) {
           taskId: v.taskId,
           at: v.at,
           kind: PEER_KIND_TALK[t.peerKind] ?? (t.action === 'create' ? 'new-session' : 'message'),
-          from: { role: v.fromRole, name: nameOf(v.fromRole), session: t.fromSession },
-          to: { role: v.toRole, name: nameOf(v.toRole), session: v.sessionRef },
+          from: { address: v.from, name: v.fromName, session: t.fromSession },
+          to: { address: v.to, name: v.toName, session: v.sessionRef },
+          chainId: v.chainId,
+          hop: v.hop,
           delivery: v.delivery,
           reason: v.reason,
+          heldReason: v.heldReason,
           text: v.text,
           truncated: v.truncated,
         }));
       return sendJson(res, 200, { ok: true, talks });
     }
 
-    // 管理页一次取齐：桥、订阅、最近事件（新→旧，含叫醒结论）。
+    // 会话现在的阶段：最近一次停下事件推出 waiting-you / paused / stopped；之后又有用户输入、
+    // 它自己 notify/ask、或有消息送进去，就是 running（宿主重新开始跑时不报事件，只能这样推断）。
+    function phaseOf(sessionRef, lastEvent = store.sessionState(sessionRef).lastEvent) {
+      const background = lastEvent ? backgroundOf(lastEvent.data) : null;
+      let phase = 'unknown';
+      if (lastEvent?.type === 'session.needs_attention') phase = 'waiting-you';
+      else if (lastEvent?.type === 'session.idle') phase = background > 0 ? 'paused' : 'stopped';
+      const resumed = store.lastResumeAfter(sessionRef, {
+        afterEventId: lastEvent?.id ?? 0,
+        afterAt: lastEvent ? (lastEvent.recvAt ?? lastEvent.at) : 0,
+      });
+      if (resumed && lastEvent) phase = 'running';
+      const at = resumed && lastEvent ? resumed.at : lastEvent ? (lastEvent.recvAt ?? lastEvent.at) : null;
+      const u = Number(lastEvent?.data?.backgroundUnsure);
+      const unsure = Number.isInteger(u) && u > 0 ? u : 0;
+      return { phase, background, unsure, resumed: lastEvent ? resumed : null, at };
+    }
+
+    // 管理页一次取齐：宿主表、身份、桥、订阅、给你的、扣下的、最近事件与转发（新→旧）。
     if (pathname === '/api/overview') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-overview' });
       let limit = 300;
@@ -1146,22 +1645,37 @@ export function createHub(options = {}) {
       }
       const hosts = store.listBridges({ now: config.now() }).map((b) => ({
         host: b.host, bridgeId: b.bridgeId, version: b.version, online: b.online, lastSeen: b.lastSeen,
-        role: roleOfBridge(b),
       }));
+      const last = store.lastUserInput({ since: config.now() - (config.notices.activeWindowMs ?? DEFAULTS.USER_ACTIVE_WINDOW_MS) });
+      const events = store.recentEvents({ limit });
+      const forwards = store.recentForwards({ limit }).map(forwardView);
+      const watches = store.listWatchedSessions();
+      // 页面上出现的每个会话现在的阶段（见 phaseOf）。
+      const phases = {};
+      for (const ref of new Set([...events, ...forwards, ...watches].map((x) => x.sessionRef).filter(isSafeSessionRef))) {
+        const p = phaseOf(ref);
+        phases[ref] = { phase: p.phase, background: p.background, unsure: p.unsure, at: p.at, via: p.resumed?.via ?? null };
+      }
       return sendJson(res, 200, {
         ok: true,
         now: config.now(),
         port: actualPort,
         webhookConfigured: webhook ? webhook.isConfigured() : false,
-        roles: config.roles.map((r) => ({ role: r.role, name: r.name, aliases: [...r.aliases], duty: r.duty, hosts: [...r.hosts] })),
+        table: hostTable(),
+        identities: identities(),
         hosts,
-        watches: store.listWatchedSessions(),
-        events: store.recentEvents({ limit }),
-        forwards: store.recentForwards({ limit }).map(forwardView),
+        user: last ? { lastInputAt: last.at, lastInput: last.address } : { lastInputAt: null, lastInput: null },
+        notices: store.listNotices({ limit: 100 }),
+        held: store.heldTasks({ limit: 50 }).map(forwardView),
+        watches,
+        events,
+        forwards,
+        phases,
       });
     }
 
-    // 会话在 hub 眼里的阶段（由最近一次状态事件推出），供 msgbox brief 合成快照。
+    // 会话在 hub 眼里的阶段（由最近一次状态事件推出），供 msgbox brief 与 wait --settled 用。
+    // settled（停稳）：最近一次状态事件是 idle 且后台为 0，而且晚于最近一条送进它的消息，也没有还在排队的消息。
     if (pathname === '/api/session-state') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-session-state' });
       const sessionRef = query.get('session');
@@ -1169,20 +1683,24 @@ export function createHub(options = {}) {
         return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-session-state' });
       }
       const { lastEvent, lastAgentEvent } = store.sessionState(sessionRef);
-      const background = lastEvent ? backgroundOf(lastEvent.data) : null;
-      let phase = 'unknown';
-      if (lastEvent?.type === 'session.needs_attention') phase = 'waiting-you';
-      else if (lastEvent?.type === 'session.idle') phase = background > 0 ? 'paused' : 'stopped';
+      const { phase, background, resumed } = phaseOf(sessionRef, lastEvent);
+      const lastIn = store.lastDeliveredInto(sessionRef);
+      // 只看还没送进去的 create / send：brief 自己同时发出的 read 不能让它显示“没停稳”。
+      const pending = store.hasPendingInput(sessionRef);
+      const settled = phase === 'stopped' && !pending
+        && (!lastIn || (lastEvent.recvAt ?? lastEvent.at) >= (lastIn.finishedAt ?? lastIn.createdAt));
       return sendJson(res, 200, {
         ok: true,
         session: sessionRef,
         phase,
+        settled,
         lastEvent: lastEvent
           ? { id: lastEvent.id, type: lastEvent.type, at: lastEvent.at, background, kind: attentionKindOf(lastEvent.data) }
           : null,
         lastAgentEvent: lastAgentEvent
           ? { id: lastAgentEvent.id, type: lastAgentEvent.type, at: lastAgentEvent.at }
           : null,
+        resumed: resumed ? { at: resumed.at, via: resumed.via } : null,
         subscription: store.getSubscription(sessionRef),
         subscriptions: store.listSubscriptions(sessionRef),
       });
@@ -1192,6 +1710,10 @@ export function createHub(options = {}) {
   }
 
   const STATUS_DONE_SET = new Set([STATUS.DONE, STATUS.FAILED, STATUS.EXPIRED]);
+  const PRESERVE_CODE_ACTIONS = new Set([
+    ACTIONS.MODE, ACTIONS.RENAME, ACTIONS.READ, ACTIONS.LIST, ACTIONS.PROJECTS, ACTIONS.MODELS, ACTIONS.WAIT,
+    ACTIONS.INTERRUPT, ACTIONS.OPEN, ACTIONS.ANSWER, ACTIONS.ARCHIVE, ACTIONS.PIN, ACTIONS.TOAST,
+  ]);
 
   const handler = async (req, res) => {
     const started = Date.now();
@@ -1223,6 +1745,16 @@ export function createHub(options = {}) {
         pathname === '/api/overview' ||
         pathname === '/api/whoami' ||
         pathname === '/api/talks' ||
+        pathname === '/api/identities' ||
+        pathname === '/api/identity' ||
+        pathname === '/api/webhook/setup' ||
+        pathname === '/api/webhook/config' ||
+        pathname === '/api/webhook/test' ||
+        pathname === '/api/inbox' ||
+        pathname === '/api/ack' ||
+        pathname === '/api/release' ||
+        pathname === '/api/drop' ||
+        pathname === '/api/user-input' ||
         pathname.startsWith('/api/task/');
       // /api/* 用客户端契约错误体 {ok:false,error:{code,message}}；
       // /bridge/* 维持票01 的 {ok:false,error:<code>}。
@@ -1282,6 +1814,7 @@ export function createHub(options = {}) {
     config,
     store,
     webhook,
+    notices,
     get port() {
       return actualPort;
     },
@@ -1301,6 +1834,7 @@ export function createHub(options = {}) {
       actualPort = server.address().port;
       try {
         await persistHubJsonAndProtect();
+        persistCliHint();
       } catch (err) {
         await new Promise((r) => server.close(r));
         store.close();
@@ -1310,12 +1844,12 @@ export function createHub(options = {}) {
       }
       log('hub.started', { host: '127.0.0.1', status: 'ok' });
       // 票02：webhook 补发泵；unref 不阻止进程退出，hub 停止时清理。
-      if (webhook) {
-        pumpTimer = setInterval(() => {
-          void webhook.pump();
-        }, config.webhookPumpIntervalMs);
-        if (typeof pumpTimer.unref === 'function') pumpTimer.unref();
-      }
+      // 0.4.0：给用户的消息也由这个泵送出、到点再提醒（不依赖 webhook 是否启用）。
+      pumpTimer = setInterval(() => {
+        if (webhook) void webhook.pump();
+        void notices.tick();
+      }, config.webhookPumpIntervalMs);
+      if (typeof pumpTimer.unref === 'function') pumpTimer.unref();
       return { port: actualPort, token };
     },
 
