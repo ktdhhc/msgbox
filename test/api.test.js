@@ -245,7 +245,7 @@ test('02.1 /api/hosts 报告桥能力与在线情况', async () => {
   try {
     const empty = await api(ctx, '/api/hosts', { method: 'GET' });
     assert.deepEqual(empty.body.hosts, []);
-    // 0.4.0：宿主表总列出默认三方（ZCode / Claude Code / Grok），没桥时按默认能力。
+    // 0.4.0：宿主表总列出默认三方（ZCode / Claude Code / webhook），没桥时按默认能力。
     assert.deepEqual(empty.body.table.map((h) => h.host), ['zcode', 'claude', 'dsh', 'webhook']);
     assert.ok(!empty.body.table.find((h) => h.host === 'claude').actions.includes('create'));
 

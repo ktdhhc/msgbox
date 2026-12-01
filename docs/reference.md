@@ -192,7 +192,7 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 
 ### 地址、宿主表与身份
 
-- 每一方只是一个地址，不默认区分模型或角色：`zcode:sess_…`、`claude:local_…`、`dsh:…`（会话）、`webhook`（webhook 接入方：不能装插件或插件不兼容的宿主走的兜底通用接入，经 webhook 叫醒，没有会话）、`user`（用户收件箱，命令里写“用户”）。宿主表在 `src/hosts.js`：名字、别名、接入方式（bridge / webhook）。0.3.x 的角色名（调度员 / 产品经理 / 施工方）不再默认解析，只在读旧消息、旧记录时认；0.4.0 早期的地址 `grok` 启动时自动改成 `webhook`。
+- 每一方只是一个地址，不默认区分模型或角色：`zcode:sess_…`、`claude:local_…`、`dsh:…`（会话）、`webhook`（webhook 接入方：不能装插件或插件不兼容的宿主走的兜底通用接入，经 webhook 叫醒，没有会话）、`user`（用户收件箱，命令里写“用户”）。宿主表在 `src/hosts.js`：名字、别名、接入方式（bridge / webhook）。0.3.x 的角色名（调度员 / 产品经理 / 施工方）不再默认解析，只在读旧消息、旧记录时认。
 - **用户自定义身份**（`identities` 表）：名字、别名、指向（地址、宿主或另一个身份，最多 4 层）、说明。`msgbox identity 前端 --target zcode:sess_x --alias 页面`、`--target 我`（调用方会话）、`--remove`；`GET /api/identities`、`POST /api/identity`。身份优先于宿主表，所以把“前端”指到某个会话后，`--to 前端` 就送那个会话；删掉后这个名字就认不出了。
 - `msgbox whoami`（`GET /api/whoami?host=&session=`）：`you`（地址、宿主、显示名、身份名）、宿主表、身份、`user.lastInput`（用户最近亲手输入的地方）、`cli`。`msgbox hosts`（`GET /api/hosts`）：各桥（含声明的 `actions` / `events`）与宿主表 `table`。
 - **能力声明**：桥在 `/bridge/hello` 带 `actions`（能做的动作）和 `events`（会上报的事件）。没带的旧桥按宿主默认（zcode：projects、models、list、read、create、send、mode、rename、wait；claude：projects、models、list、read、send、rename）。`/api/call` 对宿主没声明的动作当场回 `unsupported-by-host`（400），不再排队后失败；不认识的宿主不拦。`role` 字段 0.4.0 起不再使用（hub 记为 null）。
@@ -277,7 +277,7 @@ msgbox := node "<本机 CLI 路径>"
 - `bridge.online/offline` 不叫醒（补发任务、`msgbox hosts` 可见即可）。
 - 防抖：同会话同类型 60 秒内合并为一次 POST；合并不删事件历史（`msgbox events` 完整保留）。
 - webhook 正文：`{"type","session","summary","suggestedAction","at"}`。`summary` 对 `session.idle`/`needs_attention`/`agent.ask` 为受控短语；仅 `agent.notify` 取调用方文本（先去 Unicode 控制字符、再按码点截前 200 字）。正文都不含会话全文，不进日志；webhook 接入方需要细节时自己 `msgbox read` 或 `msgbox events --since <id>`。认证为 `Authorization: Bearer <MSGBOX_WEBHOOK_KEY>`。
-- 配置在每次发送前解析：Windows 上 `MSGBOX_WEBHOOK_URL`/`MSGBOX_WEBHOOK_KEY`（没设时照读旧名 `GROK_WEBHOOK_URL`/`GROK_WEBHOOK_KEY`）以注册表 `HKCU\Environment` 为准、缺失回退进程环境（非 Windows 只读进程环境）。成功路径上配置最多缓存 60 秒，故更换地址/密钥后最长 60 秒内仍用旧配置；任一次非 2xx 或网络错误立即作废缓存，下一次发送前（含重试）重新读取配置，无需重启 hub。
+- 配置在每次发送前解析：Windows 上 `MSGBOX_WEBHOOK_URL`/`MSGBOX_WEBHOOK_KEY`以注册表 `HKCU\Environment` 为准、缺失回退进程环境（非 Windows 只读进程环境）。成功路径上配置最多缓存 60 秒，故更换地址/密钥后最长 60 秒内仍用旧配置；任一次非 2xx 或网络错误立即作废缓存，下一次发送前（含重试）重新读取配置，无需重启 hub。
 - 发送失败（HTTP 非 2xx、超时、连接异常）入 SQLite 队列；5xx 与网络错误按指数退避重试，自首次入队 24 小时后放弃。400/401/403/404 每次重试前重读配置，最多额外重试 3 次，仍失败则结束该队列项（记受控日志 `webhook.gave-up`，带 httpStatus/attempts），后续补发（含重启后）不再发送。hub 重启后其余未决项自动补发。队列只存 POST 正文，不存 URL/key。
 - 未配置 `MSGBOX_WEBHOOK_URL`/`MSGBOX_WEBHOOK_KEY` 时：只记日志、不报错、不发 POST，事件与 ask/notify 照常工作。
 
@@ -325,7 +325,7 @@ msgbox hosts / list / read / events
 
 ## 启动与常驻（Windows）
 
-下面的 `<仓库目录>` 换成你 clone 的位置（例如 `D:\1project\msgbox`）。用 msgbox 时 hub 要一直运行：它停着时，任务会排队等它，但宿主报来的“做完了”等事件会丢，webhook 接入方也就收不到通知。同一时间只能有一个 hub（占用 47831 端口，第二个会启动失败）。
+下面的 `<仓库目录>` 换成你 clone 的位置。用 msgbox 时 hub 要一直运行：它停着时，任务会排队等它，但宿主报来的“做完了”等事件会丢，webhook 接入方也就收不到通知。同一时间只能有一个 hub（占用 47831 端口，第二个会启动失败）。
 
 **不要让 AI 助手在它自己的会话里启动 hub**：会话结束时后台进程会被一起停掉。请用下面任一种方式自己启动。
 

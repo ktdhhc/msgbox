@@ -213,7 +213,6 @@ node <仓库目录>\bin\msgbox.mjs status
 | [`docs/reference.md`](docs/reference.md) | 完整命令、JSON 契约、叫醒规则、启动方式、测试 |
 | [`docs/webhook/`](docs/webhook/) | webhook 接入方的技能、搭建说明和命令速查 |
 | [`docs/design/`](docs/design/) | 设计文档与实测结论 |
-| [`docs/handoffs/`](docs/handoffs/) | 早期的施工单（历史记录） |
 | `tools/` | 加 PATH、webhook 连通测试 |
 
 ## 测试
@@ -242,3 +241,7 @@ claude plugin validate <仓库目录>\claude-bridge\plugins\msgbox-claude-bridge
 - Claude Code：不能新建会话（需要时在桌面端手动建，再用 `msgbox send` 派活），不能切权限模式，不能打断。
 - ZCode：切模式、逐条审批、替你回答只对插件项目里的会话有效；会话用 ZCode 自带会话工具互发的消息 hub 拦不住，只能在来回过多时提醒你。
 - Codex 暂未接入。
+
+## 许可证
+
+[MIT](LICENSE)

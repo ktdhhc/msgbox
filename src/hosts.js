@@ -54,7 +54,7 @@ export const DEFAULT_EVENTS = Object.freeze({
   webhook: Object.freeze(['wake']),
 });
 
-const USER_NAMES = ['用户', 'user', '你', 'kaho'];
+const USER_NAMES = ['用户', 'user', '你'];
 const norm = (s) => String(s ?? '').toLowerCase().replace(/\s+/g, '');
 
 export function hostOf(address) {
@@ -195,7 +195,6 @@ export function splitFooter(prompt) {
   const toAddr = (name) => {
     const n = String(name ?? '').replace(/（.*$/, '');
     if (isAddress(n)) return n;
-    if (n === 'grok') return WEBHOOK; // 0.4.0 早期的写法
     if (LEGACY_ROLE_NAMES[n]) return LEGACY_ROLE_NAMES[n];
     const r = resolveName(n);
     return r?.address ?? r?.host ?? null;

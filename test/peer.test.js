@@ -1,5 +1,5 @@
 // peer.test.js — 各方直接沟通（0.4.0 去角色）：会话之间直接派活，回报“从哪来回哪去”，
-// 没有来处的给用户，Grok 派的回 Grok；talks 可查。
+// 没有来处的给用户，webhook 接入方派的回 webhook；talks 可查。
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { startHub } from './helpers/hub.js';
@@ -72,7 +72,7 @@ test('会话直接派活：对方的 notify/ask 送回发送方会话，不叫�
   }
 });
 
-test('之后 Grok 又给这个会话派活：回报回到 Grok；没有来处的回报给用户', async () => {
+test('之后 webhook 接入方又给这个会话派活：回报回到 webhook；没有来处的回报给用户', async () => {
   const ctx = await startHub(SHORT_WAIT);
   const bridge = startFakeBridge({
     hub: { port: ctx.port, token: ctx.token },

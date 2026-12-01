@@ -18,7 +18,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Store } from './store.js';
-import { createWebhook, WEBHOOK_ENV_NAMES, LEGACY_WEBHOOK_ENV_NAMES } from './webhook.js';
+import { createWebhook, WEBHOOK_ENV_NAMES } from './webhook.js';
 import { createUserEnvWriter } from './userenv.js';
 import { createNotices, NOTICE_EVENT } from './notices.js';
 import {
@@ -1307,7 +1307,7 @@ export function createHub(options = {}) {
         ok: true,
         available: Boolean(webhook),
         configured: webhook ? webhook.isConfigured() : false,
-        ...(d ?? { urlSet: false, keySet: false, urlOrigin: null, urlHttps: false, legacyInUse: false, legacyPresent: false }),
+        ...(d ?? { urlSet: false, keySet: false, urlOrigin: null, urlHttps: false }),
         canSave: Boolean(webhook) && (process.platform === 'win32' || typeof options.userEnvWriter === 'function'),
         cli: config.cli || null,
         lastTest: webhook ? webhook.lastTest() : null,
@@ -1320,12 +1320,8 @@ export function createHub(options = {}) {
       const clean = (v, max) => (typeof v === 'string' && v.trim() && v.trim().length <= max && !/[\u0000-\u001f\s]/.test(v.trim()) ? v.trim() : null);
       const values = {};
       if (body.clear === true) {
-        // 断开：新旧变量名一起清，免得清了新名字又回落到旧名字。
+        // 断开：地址和密钥一起清。
         for (const n of [WEBHOOK_ENV_NAMES.url, WEBHOOK_ENV_NAMES.key]) values[n] = null;
-        if (webhook.describe().legacyPresent) for (const n of [LEGACY_WEBHOOK_ENV_NAMES.url, LEGACY_WEBHOOK_ENV_NAMES.key]) values[n] = null;
-      } else if (body.clearLegacy === true) {
-        values[LEGACY_WEBHOOK_ENV_NAMES.url] = null;
-        values[LEGACY_WEBHOOK_ENV_NAMES.key] = null;
       } else {
         if (body.url !== undefined) {
           const u = clean(body.url, 2048);
@@ -1352,7 +1348,7 @@ export function createHub(options = {}) {
         log('api.webhook-config', { action: 'webhook-config', status: r?.code || ERRORS.WRITE_FAILED });
         return apiFail(res, r?.code === 'unsupported' ? ERRORS.UNSUPPORTED : r?.code === 'invalid-input' ? ERRORS.INVALID_INPUT : ERRORS.WRITE_FAILED, { action: 'api-webhook-config' });
       }
-      log('api.webhook-config', { action: 'webhook-config', status: body.clear === true ? 'cleared' : body.clearLegacy === true ? 'legacy-cleared' : 'saved' });
+      log('api.webhook-config', { action: 'webhook-config', status: body.clear === true ? 'cleared' : 'saved' });
       const d = webhook.describe();
       return sendJson(res, 200, { ok: true, configured: webhook.isConfigured(), ...d });
     }

@@ -238,7 +238,7 @@ test('02.4 agent.ask 的正文 summary 受控、suggestedAction 可执行并取�
     const m = /^msgbox events --since (\d+)$/.exec(body.suggestedAction);
     assert.ok(m, `suggestedAction is an executable events query: ${body.suggestedAction}`);
     assert.equal(Number(m[1]), eventId - 1);
-    // webhook 正文不含问题原文（细节由 Grok 用 events 自取）。
+    // webhook 正文不含问题原文（细节由 webhook 接入方用 events 自取）。
     assert.equal(JSON.stringify(body).includes('SECRET-QUESTION-MARKER-q41'), false);
 
     // 执行建议命令对应的查询（CLI events / GET /api/events 同为 store.listEvents）：

@@ -7,13 +7,11 @@
 // 只支持 Windows（hub 只在 Windows 上运行）；其他平台返回 unsupported，测试注入假写入器。
 
 import { spawn as nodeSpawn } from 'node:child_process';
-import { WEBHOOK_ENV_NAMES, LEGACY_WEBHOOK_ENV_NAMES } from './webhook.js';
+import { WEBHOOK_ENV_NAMES } from './webhook.js';
 
 export const WRITABLE_ENV_NAMES = Object.freeze([
   WEBHOOK_ENV_NAMES.url,
   WEBHOOK_ENV_NAMES.key,
-  LEGACY_WEBHOOK_ENV_NAMES.url,
-  LEGACY_WEBHOOK_ENV_NAMES.key,
 ]);
 
 /** PowerShell 脚本：从内嵌的 base64 JSON 读 {名字: 值|null}，逐个写进用户环境变量（null 即删除）。 */

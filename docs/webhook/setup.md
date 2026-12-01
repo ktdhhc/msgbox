@@ -54,7 +54,7 @@ msgbox 不默认区分模型或角色，各方之间可以直接沟通，不一�
 推荐在管理页做：运行 `msgbox ui` 打开管理页，点「接入」页签，按五步走完。下面是不用管理页时的手动做法。
 
 1. **允许的命令**：在接入方的设置里只放行 msgbox 的命令（`cli.txt` 里那一行的 `node "…\bin\msgbox.mjs"`，或加入 PATH 后的 `msgbox`），以及读 `cli.txt`、写临时文件所需的命令。不要设成“始终允许全部命令”。
-2. **webhook**：在接入方那边建好接收 webhook 的入口，拿到地址（必须 https）和密钥，设成本机用户环境变量 `MSGBOX_WEBHOOK_URL`、`MSGBOX_WEBHOOK_KEY`（旧名 `GROK_WEBHOOK_URL`、`GROK_WEBHOOK_KEY` 照样能用，已设过的不用改）。hub 一分钟内会读到新值，不用重启。收到 webhook 时按上面「被叫醒时」一节做。
+2. **webhook**：在接入方那边建好接收 webhook 的入口，拿到地址（必须 https）和密钥，设成本机用户环境变量 `MSGBOX_WEBHOOK_URL`、`MSGBOX_WEBHOOK_KEY`。hub 一分钟内会读到新值，不用重启。收到 webhook 时按上面「被叫醒时」一节做。
    ```powershell
    [Environment]::SetEnvironmentVariable('MSGBOX_WEBHOOK_URL', '<地址>', 'User')
    [Environment]::SetEnvironmentVariable('MSGBOX_WEBHOOK_KEY', '<密钥>', 'User')

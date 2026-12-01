@@ -20,7 +20,7 @@ const tasksInto = (ctx, session, kind) => ctx.hub.store.db
   .prepare("SELECT taskId FROM tasks WHERE sessionRef = ? AND COALESCE(peerKind,'') = ? ORDER BY rowid")
   .all(session, kind).map((r) => ctx.hub.getTask(r.taskId));
 
-test('给用户：没人输入过先叫 Grok；用户在会话里打字后，到点转进那里；接着打字记已完成', async () => {
+test('给用户：没人输入过先叫 webhook 接入方；用户在会话里打字后，到点转进那里；接着打字记已完成', async () => {
   const clock = createClock(10_000_000);
   const ctx = await startHub({ clock });
   try {
@@ -29,7 +29,7 @@ test('给用户：没人输入过先叫 Grok；用户在会话里打字后，到
     assert.equal(n.body.to, 'user');
     await flush();
     let x = ctx.hub.store.getNotice(n.body.noticeId);
-    // 没配 webhook：叫不醒 Grok，但记已试过一次。
+    // 没配 webhook：叫不醒 webhook 接入方，但记已试过一次。
     assert.equal(x.status, 'notified');
     assert.equal(x.notifiedTo, 'webhook');
     assert.equal(x.attempts, 1);
@@ -173,7 +173,7 @@ test('防死循环：沿链计跳，提醒线加收口，到上限扣下并告�
     assert.equal(fresh.hop, 1);
     assert.notEqual(fresh.chainId, g.chainId);
 
-    // Grok 带 --chain 接上原链：原链最高跳 + 1 → 到上限照样扣下，再丢弃。
+    // webhook 接入方带 --chain 接上原链：原链最高跳 + 1 → 到上限照样扣下，再丢弃。
     const cont = await send(ctx, 'zcode:d', null, { chain: g.chainId });
     assert.equal(cont.status, 'held');
     assert.equal(cont.hop, 5);
@@ -320,7 +320,7 @@ test('宿主原生的会话间消息：计入来回次数，超过时告诉用�
   } finally { await ctx.stop(); }
 });
 
-test('Grok 带 --user-active：用户最近在 Grok；whoami 报出来', async () => {
+test('webhook 接入方带 --user-active：用户最近在 webhook；whoami 报出来', async () => {
   const ctx = await startHub({ clock: createClock(50_000_000) });
   try {
     const r = await ctx.post('/api/user-input', { address: 'webhook' });

@@ -27,9 +27,9 @@ import type { Register } from 'claude-code'
 //     offline for over 2 minutes (the app was quit and reopened, which does not restart sessions),
 //     sends the duty session a short message so the desktop starts it again. At most one wake per
 //     10 minutes across all sessions.
-//   - 0.4.0: msgbox has no fixed roles any more. Every party is an address (zcode:… / claude:… / grok /
+//   - 0.4.0: msgbox has no fixed roles any more. Every party is an address (zcode:… / claude:… / webhook /
 //     user) and the user may name any of them (msgbox identity). hello declares actions / events
-//     instead of a role; to / for take any address, "用户", "Grok", or a name the user defined; a
+//     instead of a role; to / for take any address, "用户", "webhook", or a name the user defined; a
 //     report with no origin goes to the user's inbox, and the hub relays it through the session the
 //     user typed in last. UserPromptSubmit reports `user.input` (no content) so the hub knows where
 //     the user is; prompts that msgbox itself put in the session are skipped. msgbox_ack confirms
