@@ -144,7 +144,7 @@ test('wait --settled：停稳就返回；等不到报 wait-timeout', async () =>
   } finally { await e.stop(); }
 });
 
-test('--user-active：先记用户最近在 Grok，再执行命令', async () => {
+test('--user-active：先记用户最近在 webhook 接入方，再执行命令', async () => {
   const e = await env();
   try {
     const r = await cli(['status', '--user-active'], e.dir);

@@ -11,7 +11,6 @@ import {
 test('称呼解析：地址原样；不默认认角色名；用户；只说宿主的只给宿主', () => {
   assert.deepEqual(resolveName('zcode:sess_a'), { address: 'zcode:sess_a' });
   assert.equal(resolveName('调度员'), null, '不再默认把角色名指到某一方');
-  assert.equal(resolveName('grok'), null, '不默认点名任何模型');
   assert.deepEqual(resolveName(' Web Hook '), { address: WEBHOOK });
   assert.deepEqual(resolveName('用户'), { address: USER });
   assert.equal(resolveName('产品经理'), null);
@@ -96,7 +95,7 @@ async function call(ctx, body) {
   return ctx.hub.getTask(r.body.taskId);
 }
 
-test('/api/call：send/create 附说明 v2；发送方按 fromSession，否则 grok / 用户；identity:false 与其他动作不附', async () => {
+test('/api/call：send/create 附说明 v2；发送方按 fromSession，否则 webhook / 用户；identity:false 与其他动作不附', async () => {
   const ctx = await startHub({ clock: createClock(5_000_000), config: { cli: 'node "/x/msgbox.mjs"' } });
   try {
     const sent = await call(ctx, { host: 'zcode', action: 'send', input: { session: 'zcode:sess_a', prompt: 'P' } });

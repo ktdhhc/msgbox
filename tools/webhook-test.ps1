@@ -1,14 +1,9 @@
 param([string]$Marker = 'WEBHOOK_WAKE_OK')
 # Sends one test POST to the webhook party (the fallback way in for hosts that can't load a plugin).
-# Reads the URL and key from user environment variables (MSGBOX_WEBHOOK_*, or the old GROK_WEBHOOK_*);
+# Reads the URL and key from user environment variables MSGBOX_WEBHOOK_URL / MSGBOX_WEBHOOK_KEY;
 # never prints them.
-function Get-UserEnv([string]$name, [string]$legacy) {
-  $v = [Environment]::GetEnvironmentVariable($name, 'User')
-  if (-not $v) { $v = [Environment]::GetEnvironmentVariable($legacy, 'User') }
-  return $v
-}
-$url = Get-UserEnv 'MSGBOX_WEBHOOK_URL' 'GROK_WEBHOOK_URL'
-$key = Get-UserEnv 'MSGBOX_WEBHOOK_KEY' 'GROK_WEBHOOK_KEY'
+$url = [Environment]::GetEnvironmentVariable('MSGBOX_WEBHOOK_URL', 'User')
+$key = [Environment]::GetEnvironmentVariable('MSGBOX_WEBHOOK_KEY', 'User')
 if (-not $url -or -not $key) { throw 'Set user env vars MSGBOX_WEBHOOK_URL and MSGBOX_WEBHOOK_KEY first.' }
 if ($url -notmatch '^https://') { throw 'MSGBOX_WEBHOOK_URL must be https.' }
 $sentAt = (Get-Date).ToString('o')

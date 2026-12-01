@@ -43,11 +43,6 @@ export const WEBHOOK_ENV_NAMES = Object.freeze({
   url: 'MSGBOX_WEBHOOK_URL',
   key: 'MSGBOX_WEBHOOK_KEY',
 });
-/** 0.3.x 的旧变量名：新名字没设时照读，已有配置不用改。 */
-export const LEGACY_WEBHOOK_ENV_NAMES = Object.freeze({
-  url: 'GROK_WEBHOOK_URL',
-  key: 'GROK_WEBHOOK_KEY',
-});
 
 /**
  * 从 HKCU\Environment 读取一个用户环境变量值。仅在 win32 上执行 reg query；
@@ -111,12 +106,12 @@ export function resolveWebhookConfig({
     }
     return env && typeof env[name] === 'string' && env[name].length > 0 ? env[name] : null;
   };
-  const pick = (name, injected, legacy) => {
+  const pick = (name, injected) => {
     if (typeof injected === 'string' && injected.length > 0) return injected;
-    return pickOne(name) ?? pickOne(legacy);
+    return pickOne(name);
   };
-  const resolvedUrl = pick(WEBHOOK_ENV_NAMES.url, url, LEGACY_WEBHOOK_ENV_NAMES.url);
-  const resolvedKey = pick(WEBHOOK_ENV_NAMES.key, key, LEGACY_WEBHOOK_ENV_NAMES.key);
+  const resolvedUrl = pick(WEBHOOK_ENV_NAMES.url, url);
+  const resolvedKey = pick(WEBHOOK_ENV_NAMES.key, key);
   return resolvedUrl && resolvedKey ? { url: resolvedUrl, key: resolvedKey } : null;
 }
 
@@ -136,15 +131,13 @@ export function describeWebhookConfig(opts = {}) {
     }
     return env && typeof env[name] === 'string' && env[name].length > 0 ? env[name] : null;
   };
-  const one = (name, injected, legacy) => {
+  const one = (name, injected) => {
     if (typeof injected === 'string' && injected.length > 0) return { value: injected, source: 'injected' };
     const v = pickOne(name);
-    if (v) return { value: v, source: 'current' };
-    const old = pickOne(legacy);
-    return old ? { value: old, source: 'legacy' } : { value: null, source: null };
+    return v ? { value: v, source: 'current' } : { value: null, source: null };
   };
-  const u = one(WEBHOOK_ENV_NAMES.url, url, LEGACY_WEBHOOK_ENV_NAMES.url);
-  const k = one(WEBHOOK_ENV_NAMES.key, key, LEGACY_WEBHOOK_ENV_NAMES.key);
+  const u = one(WEBHOOK_ENV_NAMES.url, url);
+  const k = one(WEBHOOK_ENV_NAMES.key, key);
   let urlOrigin = null;
   if (u.value) {
     try {
@@ -157,9 +150,6 @@ export function describeWebhookConfig(opts = {}) {
     keySet: Boolean(k.value),
     urlOrigin,
     urlHttps: Boolean(u.value) && /^https:\/\//i.test(u.value),
-    // 旧变量名（GROK_*）还在：正在用，或已被新名字盖住但没清掉。
-    legacyInUse: u.source === 'legacy' || k.source === 'legacy',
-    legacyPresent: Boolean(pickOne(LEGACY_WEBHOOK_ENV_NAMES.url) || pickOne(LEGACY_WEBHOOK_ENV_NAMES.key)),
   };
 }
 

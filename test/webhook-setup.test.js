@@ -126,35 +126,6 @@ test('0.4.2 接入：保存后立即生效，回执和日志里没有密钥和�
   }
 });
 
-test('0.4.2 接入：旧变量名在用时标出来，可以单独清掉', async () => {
-  const ctx = await setup({ env: { GROK_WEBHOOK_URL: SECRET_URL, GROK_WEBHOOK_KEY: SECRET_KEY } });
-  try {
-    const s = await get(ctx, '/api/webhook/setup');
-    assert.equal(s.body.configured, true);
-    assert.equal(s.body.legacyInUse, true);
-    assert.equal(s.body.legacyPresent, true);
-    await ctx.post('/api/webhook/config', { url: 'https://new.example.com/h', key: 'KEYSENTINEL-2' });
-    const s2 = await get(ctx, '/api/webhook/setup');
-    assert.equal(s2.body.legacyInUse, false);
-    assert.equal(s2.body.legacyPresent, true);
-    const c = await ctx.post('/api/webhook/config', { clearLegacy: true });
-    assert.equal(c.status, 200);
-    assert.deepEqual(ctx.writes.at(-1), { GROK_WEBHOOK_URL: null, GROK_WEBHOOK_KEY: null });
-    assert.equal(c.body.legacyPresent, false);
-    assert.equal(c.body.configured, true);
-    assertNoSecret(ctx, s.body, s2.body, c.body);
-
-    // 断开时旧变量还在的话一起清，不会回落到旧值
-    ctx.env.GROK_WEBHOOK_URL = SECRET_URL;
-    ctx.env.GROK_WEBHOOK_KEY = SECRET_KEY;
-    const d = await ctx.post('/api/webhook/config', { clear: true });
-    assert.deepEqual(ctx.writes.at(-1), { MSGBOX_WEBHOOK_URL: null, MSGBOX_WEBHOOK_KEY: null, GROK_WEBHOOK_URL: null, GROK_WEBHOOK_KEY: null });
-    assert.equal(d.body.configured, false);
-  } finally {
-    await ctx.stop();
-  }
-});
-
 test('0.4.2 接入：写入失败返回受控错误码', async () => {
   const ctx = await setup({ writer: async () => ({ ok: false, code: 'write-failed' }) });
   try {

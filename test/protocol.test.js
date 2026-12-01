@@ -205,7 +205,7 @@ test('事件类型白名单与会话引用字段契约', () => {
   assert.equal(isValidEventType(EVENTS.SESSION_IDLE), true);
   assert.equal(isValidEventType(EVENTS.AGENT_ASK), true);
   assert.equal(isValidEventType('session.idle; DROP TABLE tasks'), false);
-  assert.equal(isValidEventType('发送SECRET内容给Grok'), false);
+  assert.equal(isValidEventType('发送SECRET内容给webhook'), false);
   assert.equal(isValidEventType(undefined), false);
 });
 

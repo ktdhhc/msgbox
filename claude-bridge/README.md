@@ -1,6 +1,6 @@
 # msgbox Claude Code 桥
 
-Claude Code 桌面端插件（hooks 模块），把 Claude 会话接到本机 msgbox hub。设计见 `docs/bot-bridge-design.md` §8、§11。
+Claude Code 桌面端插件（hooks 模块），把 Claude 会话接到本机 msgbox hub。设计见 [`docs/design/bot-bridge-design.md`](../docs/design/bot-bridge-design.md) §8、§11。
 
 ## 它做什么
 
@@ -37,7 +37,7 @@ Claude Code 桌面端插件（hooks 模块），把 Claude 会话接到本机 ms
 ## 安装（在终端里执行）
 
 ```powershell
-claude plugin marketplace add C:\1projects\message_box\msgbox\claude-bridge
+claude plugin marketplace add <仓库目录>\claude-bridge
 claude plugin install msgbox-claude-bridge@msgbox-claude --scope user
 ```
 
@@ -53,5 +53,5 @@ claude plugin marketplace remove msgbox-claude
 ## 校验
 
 ```powershell
-claude plugin validate C:\1projects\message_box\msgbox\claude-bridge\plugins\msgbox-claude-bridge
+claude plugin validate <仓库目录>\claude-bridge\plugins\msgbox-claude-bridge
 ```

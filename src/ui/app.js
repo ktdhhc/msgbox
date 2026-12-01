@@ -956,9 +956,7 @@ function renderConnect() {
   $('whClear').hidden = !(s.urlSet || s.keySet);
   $('whClear').textContent = clearPending ? '确认断开？' : '断开';
   $('whClear').classList.toggle('danger', clearPending);
-  $('whClearLegacy').hidden = !s.legacyPresent;
-  $('whClearLegacy').title = s.legacyInUse ? '现在还在用旧变量名 GROK_WEBHOOK_*；先保存新的再清' : '旧变量 GROK_WEBHOOK_* 还在，已被新值覆盖';
-  for (const id of ['whUrl', 'whKey', 'whSave', 'whClear', 'whClearLegacy']) $(id).disabled = !s.canSave;
+  for (const id of ['whUrl', 'whKey', 'whSave', 'whClear']) $(id).disabled = !s.canSave;
   if (!s.canSave && s.available !== false) {
     $('whSaved').textContent = '这台电脑上 hub 不能代写环境变量，请按 docs/webhook/setup.md 手动设置。' + ($('whSaved').textContent ? ' ' + $('whSaved').textContent : '');
   }
@@ -1027,7 +1025,6 @@ $('whClear').addEventListener('click', () => {
   clearTimeout(clearTimer);
   saveWebhook({ clear: true }, () => '已断开：地址和密钥都清掉了');
 });
-$('whClearLegacy').addEventListener('click', () => saveWebhook({ clearLegacy: true }, () => '旧变量已清掉'));
 $('whTest').addEventListener('click', async () => {
   const out = $('whTestResult');
   out.dataset.busy = '1';

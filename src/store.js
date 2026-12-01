@@ -141,25 +141,10 @@ function migrateSubscriptions(db) {
   if (!t.includes('chainId')) db.exec('ALTER TABLE tasks ADD COLUMN chainId TEXT');
   if (!t.includes('hop')) db.exec('ALTER TABLE tasks ADD COLUMN hop INTEGER');
   if (!t.includes('heldReason')) db.exec('ALTER TABLE tasks ADD COLUMN heldReason TEXT');
-  // 0.4.0：旧订阅者 'dispatcher'（0.3.x）和 'grok'（0.4.0 早期）都改成 webhook 这个地址
-  // （主键冲突时保留已有的 webhook 那条）。
-  db.exec(`DELETE FROM watched_sessions WHERE subscriber IN ('dispatcher', 'grok')
+  // 0.4.0：0.3.x 的旧订阅者 'dispatcher' 改成 webhook 这个地址（主键冲突时保留已有的 webhook 那条）。
+  db.exec(`DELETE FROM watched_sessions WHERE subscriber = 'dispatcher'
              AND EXISTS (SELECT 1 FROM watched_sessions w2 WHERE w2.sessionRef = watched_sessions.sessionRef AND w2.subscriber = 'webhook');
-           DELETE FROM watched_sessions WHERE subscriber = 'dispatcher'
-             AND EXISTS (SELECT 1 FROM watched_sessions w2 WHERE w2.sessionRef = watched_sessions.sessionRef AND w2.subscriber = 'grok');
-           UPDATE watched_sessions SET subscriber = 'webhook' WHERE subscriber IN ('dispatcher', 'grok');`);
-}
-
-/** 0.4.0 早期把 webhook 接入方叫 grok：已有记录里的这个地址改成 webhook。幂等。 */
-function migrateGrokAddress(db) {
-  db.exec(`UPDATE tasks SET fromAddr = 'webhook' WHERE fromAddr = 'grok';
-           UPDATE user_notices SET fromAddr = 'webhook' WHERE fromAddr = 'grok';
-           UPDATE user_notices SET notifiedTo = 'webhook' WHERE notifiedTo = 'grok';
-           UPDATE identities SET target = 'webhook' WHERE target = 'grok';`);
-  for (const key of ['to', 'routedTo', 'address', 'from']) {
-    db.exec(`UPDATE events SET data = json_set(data, '$.${key}', 'webhook')
-             WHERE json_valid(data) AND json_extract(data, '$.${key}') = 'grok';`);
-  }
+           UPDATE watched_sessions SET subscriber = 'webhook' WHERE subscriber = 'dispatcher';`);
 }
 
 const SCHEMA_040 = `
@@ -305,7 +290,6 @@ export class Store {
     migrateWebhookQueue(this.db);
     migrateSubscriptions(this.db);
     this.db.exec(SCHEMA_040);
-    migrateGrokAddress(this.db);
     this.closed = false;
   }
 

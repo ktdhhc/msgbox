@@ -37,7 +37,7 @@ function remindersTo(ctx, session) {
     .filter((t) => t.sessionRef === session && (t.peerKind === 'done' || t.peerKind === 'attention'));
 }
 
-test('一个会话被 Grok 和两个 Claude 会话同时订阅：做完时各自收到；once 只结束自己那条', async () => {
+test('一个会话被 webhook 和两个 Claude 会话同时订阅：做完时各自收到；once 只结束自己那条', async () => {
   const env = await setup();
   const { ctx, fake } = env;
   try {
