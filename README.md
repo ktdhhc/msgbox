@@ -190,13 +190,7 @@ node <仓库目录>\bin\msgbox.mjs status
 
 ---
 
-## 多台电脑
-
-仓库只放代码和文档；令牌、数据库、webhook 地址和密钥都留在各自电脑上，不随仓库走。
-
-- 每台电脑各跑一份 hub，排队的任务和订阅不会同步。
-- 在新电脑上 clone 后按“安装”1–5 步做一遍即可。hub 首次启动会生成新令牌；webhook 地址和密钥要在这台电脑上重新设。
-- webhook 接入方在哪台电脑上执行命令，用的就是哪台电脑的 hub。两台同时开着时，只让一台配 webhook。
+## 更新插件
 
 改了插件之后：Claude 插件运行 `claude plugin marketplace update msgbox-claude` 再 `/reload-plugins`；ZCode 插件在市场里刷新后更新。
 
