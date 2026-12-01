@@ -3,7 +3,7 @@
   "version": "0.4.2",
   "private": true,
   "type": "module",
-  "description": "Local hub and CLI for the Grok/Claude/ZCode bridge (ticket 02: client API, CLI, webhook wake).",
+  "description": "Local message hub and CLI that lets AI coding sessions (ZCode, Claude Code, webhook) message each other.",
   "bin": {
     "msgbox": "bin/msgbox.mjs"
   },
