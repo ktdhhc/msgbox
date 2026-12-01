@@ -135,8 +135,8 @@ function defaultCli() {
 
 function defaultLoop() {
   return {
-    remindHop: DEFAULTS.LOOP_REMIND_HOP,
-    holdHop: DEFAULTS.LOOP_HOLD_HOP,
+    autoMax: DEFAULTS.LOOP_AUTO_MAX,
+    gapMs: DEFAULTS.LOOP_GAP_MS,
     pairWindowMs: DEFAULTS.LOOP_PAIR_WINDOW_MS,
     pairMax: DEFAULTS.LOOP_PAIR_MAX,
     senderWindowMs: DEFAULTS.LOOP_SENDER_WINDOW_MS,
@@ -540,43 +540,57 @@ export function createHub(options = {}) {
 
   // ---- 防死循环：对话链 ---------------------------------------------------------
   /**
-   * 发送方 X 现在发出的这条消息属于哪条链、第几跳：
-   *  - X 是会话：送进 X 的最近一条消息在 X 上一次停稳之后送达 → 那条链的下一跳；否则新链第 1 跳
-   *    （X 这一轮已做完，或是用户自己在 X 里打字触发的）。
+   * 回 last 这条消息时是连续的第几条（hop 记的就是“没有用户参与的连续条数”）：
+   *  - last 离现在超过 gapMs：不算连续，从 1 算；
+   *  - last 是用户放行过的（被扣下后送达）：放行等于用户参与了，从它之后重新算；
+   *  - 否则 last 的条数 + 1。
+   */
+  function nextHop(last) {
+    const deliveredAt = last.finishedAt ?? last.createdAt;
+    if (config.now() - deliveredAt > config.loop.gapMs) return 1;
+    const base = last.heldReason ? 1 : (Number.isInteger(last.hop) ? last.hop : 1);
+    return base + 1;
+  }
+
+  /**
+   * 发送方 X 现在发出的这条消息属于哪条链、连续第几条——看 X 这一轮是被什么叫起来的：
+   *  - X 是会话：送进 X 的最近一条消息（不含订阅提醒和给用户的转告）晚于用户最近一次在 X 里亲手输入
+   *    → 这一轮是那条消息叫起来的，接那条链；否则（用户打字叫起来的、或从没收到过）开新链第 1 条。
    *  - webhook 接入方 带 chain 接上原链；不带算新链（说明是用户新交代的）。
+   * 不再看“停稳”：后台任务一挂几小时，停稳判断会让不相干的活串成一条链（2026-11-30 清存量那次）。
    */
   function chainFor(fromAddr, explicitChain = null) {
     if (isSessionAddress(fromAddr)) {
-      const last = store.lastDeliveredInto(fromAddr, { since: store.lastSettledAt(fromAddr) });
-      if (last) return { chainId: last.chainId ?? last.taskId, hop: (last.hop ?? 1) + 1 };
+      const last = store.lastTriggerInto(fromAddr);
+      if (last && store.lastUserInputAt(fromAddr) <= (last.finishedAt ?? last.createdAt)) {
+        return { chainId: last.chainId ?? last.taskId, hop: nextHop(last) };
+      }
+      return { chainId: randomUUID(), hop: 1 };
     }
     if (typeof explicitChain === 'string' && explicitChain) {
-      const max = store.chainMaxHop(explicitChain);
-      if (max != null) return { chainId: explicitChain, hop: max + 1 };
+      const last = store.lastInChain(explicitChain);
+      if (last) return { chainId: explicitChain, hop: nextHop(last) };
     }
     return { chainId: randomUUID(), hop: 1 };
   }
 
-  /** 订阅提醒不算跳：沿用被盯会话所在的链和跳数。 */
+  /** 订阅提醒不计数、也不当作叫起对方的消息：只为显示沿用被盯会话所在的链和条数。 */
   function reminderChainOf(watched) {
-    const last = store.lastDeliveredInto(watched);
+    const last = store.lastTriggerInto(watched);
     return last ? { chainId: last.chainId ?? last.taskId, hop: last.hop ?? 1 } : { chainId: randomUUID(), hop: 1 };
   }
 
-  /** 要不要扣下：第 holdHop 跳、两会话来回过多、一个会话发得过多。返回原因或 null。 */
-  function holdReasonOf({ fromAddr, target, hop }) {
+  /** 要不要扣下：没有用户参与连续来回超过 autoMax 条，或一个会话短时间发得过多。返回原因或 null。 */
+  function holdReasonOf({ fromAddr, hop }) {
     const L = config.loop;
-    if (Number.isInteger(hop) && hop >= L.holdHop) return 'hop';
+    if (Number.isInteger(hop) && hop > L.autoMax) return 'auto';
     if (!isSessionAddress(fromAddr)) return null;
-    const t = config.now();
-    if (isSessionAddress(target) && store.countPairSince(fromAddr, target, t - L.pairWindowMs) >= L.pairMax) return 'pair';
-    if (store.countSentSince(fromAddr, t - L.senderWindowMs) >= L.senderMax) return 'rate';
+    if (store.countSentSince(fromAddr, config.now() - L.senderWindowMs) >= L.senderMax) return 'rate';
     return null;
   }
 
   const HELD_TEXT = Object.freeze({
-    hop: (h) => `同一条对话链已到第 ${h} 跳`,
-    pair: () => `两个会话 ${Math.round(config.loop.pairWindowMs / 60000)} 分钟内来回超过 ${config.loop.pairMax} 条`,
+    auto: (h) => `没有你参与，已连续自动来回到第 ${h} 条（上限 ${config.loop.autoMax} 条）`,
     rate: () => `同一会话 ${Math.round(config.loop.senderWindowMs / 60000)} 分钟内向外发超过 ${config.loop.senderMax} 条`,
   });
 
@@ -591,7 +605,7 @@ export function createHub(options = {}) {
     const exempt = kind === 'user-notice';
     const c = exempt ? { chainId: null, hop: null } : chain ?? chainFor(fromAddr, explicitChain);
     const reminder = kind === 'done' || kind === 'attention';
-    const heldReason = exempt || reminder ? null : holdReasonOf({ fromAddr, target, hop: c.hop });
+    const heldReason = exempt || reminder ? null : holdReasonOf({ fromAddr, hop: c.hop });
     let prompt = input.prompt;
     if (config.identityFooter && identity !== false && typeof prompt === 'string') {
       prompt = withFooter(prompt, {
@@ -599,7 +613,8 @@ export function createHub(options = {}) {
         to: target ?? `${host}:新会话`,
         kind,
         hop: c.hop,
-        wrapUp: Number.isInteger(c.hop) && c.hop >= config.loop.remindHop,
+        // 离上限还剩两条起提醒收口。
+        wrapUp: !reminder && Number.isInteger(c.hop) && c.hop >= config.loop.autoMax - 1,
         noticeId,
         cli: config.cli || null,
         identities: identities(),

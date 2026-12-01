@@ -106,7 +106,7 @@ function describe(ev) {
     case 'agent.ask': return [`问${addrName(d.to ?? 'webhook')}：${d.message ?? ''}`, 'blue'];
     case 'user.input': return [`你在这里亲手输入了${d.inputOrigin === 'mobile' ? '（手机）' : ''}`, ''];
     case 'peer.message': return [`收到 ${addrName(d.from)} 用宿主自带工具发来的消息`, 'violet'];
-    case 'chain.held': return [`一条消息被扣下：${HELD_REASON[d.reason] ?? d.reason ?? ''}（第 ${d.hop ?? '?'} 跳）`, 'red'];
+    case 'chain.held': return [`一条消息被扣下：${HELD_REASON[d.reason] ?? d.reason ?? ''}（连续第 ${d.hop ?? '?'} 条）`, 'red'];
     case 'bridge.online': return ['桥上线', ''];
     case 'bridge.offline': return ['桥离线', 'red'];
     case 'host.stuck': return [`${d.host === 'claude' ? 'Claude 值班会话' : d.host === 'zcode' ? 'ZCode 桥' : d.host ?? '宿主'}离线，${d.queued ?? '?'} 条任务排队送不出去`, 'red'];
@@ -168,7 +168,7 @@ async function loadTitles(hosts) {
   }
 }
 const HOST_LABEL = { zcode: 'ZCode', claude: 'Claude', dsh: 'DSH', webhook: 'Webhook', user: '用户' };
-const HELD_REASON = { hop: '同一条对话链跳数到上限', pair: '两个会话短时间来回太多', rate: '一个会话短时间发得太多' };
+const HELD_REASON = { auto: '没有你参与，连续自动来回到上限', hop: '同一条对话链跳数到上限', pair: '两个会话短时间来回太多', rate: '一个会话短时间发得太多' };
 const hostOf = (ref) => (ref ? ref.split(':')[0] : null);
 function hostTag(host) {
   if (!host) return null;
@@ -455,7 +455,7 @@ function forwardRow(x) {
   const head = x.text.length > PREVIEW ? x.text.slice(0, PREVIEW) + '…' : x.text;
   const KIND = { notify: '回报', ask: '提问', done: '做完提醒', attention: '等处理提醒', 'user-notice': '转告给你' };
   const [dl, dc, dt] = deliveryInfo(x);
-  const hop = Number.isInteger(x.hop) ? ' · 第 ' + x.hop + ' 跳' : '';
+  const hop = Number.isInteger(x.hop) && x.hop >= 1 ? ' · 连续第 ' + x.hop + ' 条' : '';
   return el('tr', { class: 'fwd' },
     el('td', { class: 'time', title: new Date(x.at).toLocaleString('zh-CN') }, clock(x.at)),
     el('td', { class: 'id', title: '任务 ' + x.taskId }, '转发'),
