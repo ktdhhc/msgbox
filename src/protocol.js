@@ -439,9 +439,12 @@ export const DEFAULTS = Object.freeze({
   // 宿主没有在线的派活桥、最老的排队任务等了这么久，就提醒调度员；仍没恢复时每隔 HOST_STUCK_REPEAT_MS 再提醒一次。
   HOST_STUCK_AFTER_MS: 5 * 60 * 1000,
   HOST_STUCK_REPEAT_MS: 2 * 60 * 60 * 1000,
-  // 0.4.0 防死循环阈值（方案初稿，用户 2026-11-25 同意）；hub 选项 loop 或数据目录 config.json 可改。
-  LOOP_REMIND_HOP: 6,
-  LOOP_HOLD_HOP: 10,
+  // 防死循环（2026-12-01 改为按触发来源分链）；hub 选项 loop 或数据目录 config.json 可改。
+  // autoMax：没有用户参与时一条链最多连续自动来回几条，再多就扣下问用户；
+  // gapMs：一条消息离它回的那条超过这么久，就不算连续，从头计数。
+  LOOP_AUTO_MAX: 10,
+  LOOP_GAP_MS: 30 * 60 * 1000,
+  // 只用于宿主原生会话间消息（hub 拦不住）的提醒。
   LOOP_PAIR_WINDOW_MS: 15 * 60 * 1000,
   LOOP_PAIR_MAX: 8,
   LOOP_SENDER_WINDOW_MS: 10 * 60 * 1000,

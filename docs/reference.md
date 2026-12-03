@@ -21,7 +21,7 @@ msgbox 在单台 Windows 机器上提供：
 | `hub.json` | `{ port, token }`。首次启动生成 32 字节随机令牌；仅当前用户可读（Windows icacls 去继承）。CLI 与桥都从这里发现连接。 |
 | `msgbox.sqlite` | 任务、事件、桥、关注列表、webhook 发送队列（WAL 模式，跨重启保留）。 |
 | `cli.txt` | 一行本机 CLI 的写法（`node "<仓库>\bin\msgbox.mjs"`），hub 启动时写，不含令牌；插件技能和 webhook 接入方靠它找到命令。 |
-| `config.json`（可选，自己建） | `{ "loop": {…}, "notices": {…} }`：防死循环阈值（`remindHop` 6、`holdHop` 10、`pairWindowMs` 15 分钟、`pairMax` 8、`senderWindowMs` 10 分钟、`senderMax` 20）与给用户的提醒（`remindMs` 30 分钟、`maxAttempts` 3、`activeWindowMs` 24 小时）。 |
+| `config.json`（可选，自己建） | `{ "loop": {…}, "notices": {…} }`：防死循环阈值（`autoMax` 10、`gapMs` 30 分钟、`senderWindowMs` 10 分钟、`senderMax` 20；`pairWindowMs` 15 分钟、`pairMax` 8 只用于宿主原生会话间消息的提醒）与给用户的提醒（`remindMs` 30 分钟、`maxAttempts` 3、`activeWindowMs` 24 小时）。 |
 | `logs/hub-YYYY-MM-DD.log` | 运行日志：只有动作、引用、耗时、受控错误码。**绝不包含** prompt/会话正文、令牌、webhook URL 与密钥。 |
 
 环境变量：`MSGBOX_DATA_DIR`（运行目录）、`MSGBOX_PORT`（监听端口，默认 47831）。
@@ -231,8 +231,8 @@ msgbox := node "<本机 CLI 路径>"
 
 ### 防死循环
 
-- 每条转发带 `chainId` 与 `hop`。会话 X 发出时：送进 X 的最近一条已送达消息（不含转告）晚于 X 上一次停稳（`session.idle` 且后台 0），就属于那条链、跳数 +1；否则新链第 1 跳（X 这一轮做完了，或是用户在 X 里打字触发的）。webhook 接入方带 `--chain <id>` 接上原链（原链最高跳 +1），不带算新链。订阅提醒沿用被盯会话的链和跳数，给用户的转告不计。
-- 第 `remindHop`（6）跳起说明里加“请收口”一行；第 `holdHop`（10）跳、两会话 `pairWindowMs`（15 分钟）内来回 ≥ `pairMax`（8）条、一个会话 `senderWindowMs`（10 分钟）内发出 ≥ `senderMax`（20）条时扣下：任务状态 `held`，回执 `status:"held"` 带 `heldReason`（hop / pair / rate）；记 `chain.held` 事件并给用户一条消息。`msgbox release <taskId>` 放行（照常派发），`msgbox drop <taskId>` 丢弃（`failed` / `dropped`）。阈值在 `config.json` 的 `loop` 里改。
+- 每条转发带 `chainId` 与 `hop`（没有用户参与的连续条数）。会话 X 发出时看 X 这一轮是被什么叫起来的：送进 X 的最近一条已送达消息（不含订阅提醒和转告）晚于用户最近一次在 X 里亲手输入（`user.input`），就接那条链，条数 = 那条的条数 + 1；否则（用户打字叫起来的，或从没收到过）开新链第 1 条。不看“停稳”。接上时：那条消息送达已超过 `gapMs`（30 分钟）就从 1 算；那条是用户放行过的就从它之后重新算（回它的是第 2 条）。webhook 接入方带 `--chain <id>` 接上原链（按原链最近一条送达的消息算），不带算新链。订阅提醒不计数，只为显示沿用被盯会话的链；给用户的转告不计。
+- 第 `autoMax` - 1 条起（默认第 9 条）说明里加“请收口”一行；超过 `autoMax`（10）条、或一个会话 `senderWindowMs`（10 分钟）内发出 ≥ `senderMax`（20）条时扣下：任务状态 `held`，回执 `status:"held"` 带 `heldReason`（auto / rate；旧记录里还有 hop / pair）；记 `chain.held` 事件并给用户一条消息。`msgbox release <taskId>` 放行（照常派发），`msgbox drop <taskId>` 丢弃（`failed` / `dropped`）。阈值在 `config.json` 的 `loop` 里改。
 - 宿主原生的会话间消息（ZCode 自带的 SendToSession）hub 拦不住：ZCode 桥报 `peer.message`（只带发送方会话），计入两会话来回次数，超过时每对会话每个窗口提醒用户一次，用户可 `msgbox interrupt`。
 
 ### 停稳与查记录

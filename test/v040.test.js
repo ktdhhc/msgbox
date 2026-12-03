@@ -1,9 +1,10 @@
-// v040.test.js — 0.4.0 新机制：给用户（待通知 → 最近输入的会话转告 → 已完成）、防死循环（跳数、
-// 扣下、放行 / 丢弃）、停稳、宿主原生会话间消息的提醒、新事件只收受控字段。
+// v040.test.js — 0.4.0 新机制：给用户（待通知 → 最近输入的会话转告 → 已完成）、防死循环（按触发来源分链、
+// 连续条数与间隔、扣下、放行 / 丢弃）、停稳、宿主原生会话间消息的提醒、新事件只收受控字段。
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { startHub, createClock } from './helpers/hub.js';
 import { startFakeBridge } from './helpers/fake-bridge.js';
+import { startFakeWebhook } from './helpers/fake-webhook.js';
 
 const MIN = 60_000;
 const SHORT_WAIT = { callWaitDefaultMs: 300, callWaitMaxMs: 3000 };
@@ -113,7 +114,7 @@ test('给用户：用户换了会话就跟过去，同一条最多提醒 3 次',
 });
 
 function loopHub(loop) {
-  return startHub({ ...SHORT_WAIT, clock: createClock(20_000_000), config: { loop: { pairMax: 100, senderMax: 100, ...loop } } });
+  return startHub({ ...SHORT_WAIT, clock: createClock(20_000_000), config: { loop: { senderMax: 100, ...loop } } });
 }
 function okBridge(ctx) {
   return startFakeBridge({
@@ -130,8 +131,8 @@ async function send(ctx, to, fromSession, extra = {}) {
   return r.body;
 }
 
-test('防死循环：沿链计跳，提醒线加收口，到上限扣下并告诉用户；放行 / 丢弃', async () => {
-  const ctx = await loopHub({ remindHop: 3, holdHop: 4 });
+test('防死循环：沿链计连续条数，快到上限加收口，超过上限扣下并告诉用户；放行后重新计数、丢弃', async () => {
+  const ctx = await loopHub({ autoMax: 3 });
   const bridge = okBridge(ctx);
   try {
     const g = await send(ctx, 'zcode:a', null);
@@ -144,7 +145,7 @@ test('防死循环：沿链计跳，提醒线加收口，到上限扣下并告�
     assert.match(ctx.hub.getTask(h3.taskId).input.prompt, /--hop 3\n.*\n已第 3 跳，请收口/);
     const h4 = await send(ctx, 'zcode:b', 'zcode:a');
     assert.equal(h4.status, 'held');
-    assert.equal(h4.heldReason, 'hop');
+    assert.equal(h4.heldReason, 'auto');
     assert.equal(h4.hop, 4);
     assert.equal(bridge.received.filter((t) => t.taskId === h4.taskId).length, 0, '扣下的不派发');
 
@@ -156,6 +157,7 @@ test('防死循环：沿链计跳，提醒线加收口，到上限扣下并告�
     assert.equal(inbox.body.held[0].delivery, 'held');
     const note = inbox.body.notices.find((x) => x.kind === 'held');
     assert.match(note.text, new RegExp(`msgbox release ${h4.taskId}`));
+    assert.match(note.text, /连续自动来回到第 4 条（上限 3 条）/);
 
     const rel = await ctx.post('/api/release', { taskId: h4.taskId });
     assert.equal(rel.status, 200);
@@ -165,19 +167,19 @@ test('防死循环：沿链计跳，提醒线加收口，到上限扣下并告�
     assert.equal((await ctx.post('/api/release', { taskId: h4.taskId })).status, 409);
     assert.equal((await ctx.post('/api/drop', { taskId: 'nope' })).status, 404);
 
-    // b 停稳后再发：算新链。
-    ctx.clock.advance(1000);
-    await bridge.postEvent([{ type: 'session.idle', session: 'zcode:b', at: ctx.clock.now(), data: { background: 0 } }]);
-    ctx.clock.advance(1000);
-    const fresh = await send(ctx, 'zcode:c', 'zcode:b');
-    assert.equal(fresh.hop, 1);
-    assert.notEqual(fresh.chainId, g.chainId);
+    // 放行等于用户参与了：回放行那条的消息从头计数，不会马上又被扣。
+    const after = await send(ctx, 'zcode:a', 'zcode:b');
+    assert.equal(after.status, 'done');
+    assert.equal(after.hop, 2);
+    assert.equal(after.chainId, g.chainId);
 
-    // webhook 接入方带 --chain 接上原链：原链最高跳 + 1 → 到上限照样扣下，再丢弃。
+    // webhook 接入方带 --chain 接上原链：接最近一条的条数，超过上限照样扣下，再丢弃。
     const cont = await send(ctx, 'zcode:d', null, { chain: g.chainId });
-    assert.equal(cont.status, 'held');
-    assert.equal(cont.hop, 5);
-    const drop = await ctx.post('/api/drop', { taskId: cont.taskId });
+    assert.equal(cont.hop, 3);
+    const cont2 = await send(ctx, 'zcode:d', null, { chain: g.chainId });
+    assert.equal(cont2.status, 'held');
+    assert.equal(cont2.hop, 4);
+    const drop = await ctx.post('/api/drop', { taskId: cont2.taskId });
     assert.equal(drop.body.task.delivery, 'dropped');
   } finally {
     bridge.stop();
@@ -185,30 +187,87 @@ test('防死循环：沿链计跳，提醒线加收口，到上限扣下并告�
   }
 });
 
-test('防死循环：两会话短时间来回过多、一个会话发得过多都扣下；窗口过了恢复', async () => {
-  const ctx = await loopHub({ pairMax: 2, senderMax: 3 });
+test('防死循环：用户亲手输入后发的算新链；离上一条超过间隔不算连续；后台没停稳也不影响', async () => {
+  const ctx = await loopHub({ autoMax: 3 });
+  const bridge = okBridge(ctx);
+  const tick = () => ctx.clock.advance(1000);
+  try {
+    const g = await send(ctx, 'zcode:a', null);
+    const h2 = await send(ctx, 'zcode:b', 'zcode:a');
+    assert.equal(h2.hop, 2);
+    // b 停下时后台还挂着任务（从没停稳），用户在 b 里打字交代了新活：b 再发出去的是新链第 1 条。
+    tick();
+    await bridge.postEvent([{ type: 'session.idle', session: 'zcode:b', at: ctx.clock.now(), data: { background: 2 } }]);
+    tick();
+    await bridge.postEvent([{ type: 'user.input', session: 'zcode:b', at: ctx.clock.now(), data: {} }]);
+    tick();
+    const fresh = await send(ctx, 'zcode:c', 'zcode:b');
+    assert.equal(fresh.hop, 1);
+    assert.notEqual(fresh.chainId, g.chainId);
+    // 用户打字之后又有消息送进 b：b 这一轮算那条消息叫起来的，接那条链。
+    tick();
+    const into = await send(ctx, 'zcode:b', 'zcode:c');
+    assert.equal(into.hop, 2);
+    tick();
+    const reply = await send(ctx, 'zcode:c', 'zcode:b');
+    assert.equal(reply.hop, 3);
+    assert.equal(reply.chainId, fresh.chainId);
+
+    // c 隔了 31 分钟才回：不算连续，从 1 算（链不变）。
+    ctx.clock.advance(31 * MIN);
+    const slow = await send(ctx, 'zcode:b', 'zcode:c');
+    assert.equal(slow.status, 'done');
+    assert.equal(slow.hop, 1);
+    assert.equal(slow.chainId, fresh.chainId);
+  } finally {
+    bridge.stop();
+    await ctx.stop();
+  }
+});
+
+test('防死循环：订阅提醒不计数，也不当作叫起订阅方的消息', async () => {
+  const fake = await startFakeWebhook();
+  const ctx = await startHub({
+    ...SHORT_WAIT, clock: createClock(25_000_000), config: { loop: { autoMax: 3 } },
+    webhook: { url: fake.url, key: 'k', debounceMs: 60_000 },
+  });
   const bridge = okBridge(ctx);
   try {
-    // 每次发之前让发送方停稳，跳数都是 1，只看计数。
-    const settle = (s) => bridge.postEvent([{ type: 'session.idle', session: s, at: ctx.clock.now(), data: { background: 0 } }]);
-    await send(ctx, 'zcode:b', 'zcode:a');
-    await settle('zcode:b');
-    await send(ctx, 'zcode:a', 'zcode:b');
-    await settle('zcode:a');
-    const third = await send(ctx, 'zcode:b', 'zcode:a');
-    assert.equal(third.status, 'held');
-    assert.equal(third.heldReason, 'pair');
+    // 派活方 p 给 w 派活（第 1 条），订阅 w 的做完提醒。
+    const job = await send(ctx, 'zcode:w', 'zcode:p');
+    assert.equal(job.hop, 1);
+    const sub = await ctx.post('/api/watch', { session: 'zcode:w', subscriber: 'zcode:p', on: ['done'] });
+    assert.equal(sub.status, 200, JSON.stringify(sub.body));
+    ctx.clock.advance(40 * MIN);
+    const idle = ctx.hub.store.appendEvent({ type: 'session.idle', sessionRef: 'zcode:w', at: ctx.clock.now(), data: { background: 0 } });
+    const r = await ctx.hub.webhook.onEvent({ type: 'session.idle', sessionRef: 'zcode:w', eventId: idle });
+    assert.equal(r.peer, true);
+    const [reminder] = tasksInto(ctx, 'zcode:p', 'done');
+    for (let i = 0; i < 100 && !ctx.hub.getTask(reminder.taskId).ok; i += 1) await flush();
+    assert.equal(ctx.hub.getTask(reminder.taskId).ok, true, '做完提醒送进了派活方');
+    // p 被提醒叫起来后再派活：提醒本身不算叫起它的消息，p 没收到过别的消息 → 新链第 1 条。
+    ctx.clock.advance(1000);
+    const next = await send(ctx, 'zcode:w', 'zcode:p');
+    assert.equal(next.hop, 1);
+    assert.notEqual(next.chainId, job.chainId);
+  } finally {
+    bridge.stop();
+    await ctx.stop();
+    await fake.stop();
+  }
+});
 
+test('防死循环：一个会话短时间发得过多扣下；窗口过了恢复', async () => {
+  const ctx = await loopHub({ senderMax: 3 });
+  const bridge = okBridge(ctx);
+  try {
     await send(ctx, 'zcode:x1', 'zcode:r');
     await send(ctx, 'zcode:x2', 'zcode:r');
     await send(ctx, 'zcode:x3', 'zcode:r');
     const rate = await send(ctx, 'zcode:x4', 'zcode:r');
     assert.equal(rate.heldReason, 'rate');
-
-    // 窗口过了就恢复。
-    ctx.clock.advance(16 * MIN);
-    await settle('zcode:a');
-    const later = await send(ctx, 'zcode:b', 'zcode:a');
+    ctx.clock.advance(11 * MIN);
+    const later = await send(ctx, 'zcode:x5', 'zcode:r');
     assert.equal(later.status, 'done');
   } finally {
     bridge.stop();

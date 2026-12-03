@@ -1100,15 +1100,40 @@ export class Store {
   }
 
   // ---- 0.4.0 防死循环：对话链、来回次数、扣下的消息 ------------------------
-  /** 会话最近一次「停稳」（idle 且后台为 0）的时刻；没有返回 0。 */
-  lastSettledAt(sessionRef) {
+  /** 用户最近一次在这个会话里亲手输入（user.input）的时刻；没有返回 0。 */
+  lastUserInputAt(sessionRef) {
     const row = this.db
-      .prepare(
-        `SELECT MAX(COALESCE(recvAt, at)) AS at FROM events WHERE sessionRef = ? AND type = 'session.idle'
-            AND COALESCE(json_extract(data, '$.background'), 0) = 0`,
-      )
+      .prepare(`SELECT MAX(COALESCE(recvAt, at)) AS at FROM events WHERE sessionRef = ? AND type = 'user.input'`)
       .get(sessionRef);
     return Number(row?.at ?? 0) || 0;
+  }
+
+  /**
+   * 能叫起这个会话一轮的最近一条已送达消息：create / send、回报、提问，
+   * 不含订阅提醒（done / attention）和给用户的转告。用来判定会话 X 现在发出的消息接哪条链。
+   */
+  lastTriggerInto(sessionRef) {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM tasks
+          WHERE action IN ('create', 'send') AND ok = 1
+            AND (sessionRef = ? OR json_extract(result, '$.session') = ?)
+            AND COALESCE(peerKind, '') NOT IN ('user-notice', 'done', 'attention')
+          ORDER BY COALESCE(finishedAt, createdAt) DESC, rowid DESC LIMIT 1`,
+      )
+      .get(sessionRef, sessionRef);
+    return toTask(row);
+  }
+
+  /** 一条链里最近一条已送达的消息（webhook 接入方带 --chain 接上原链时用）。 */
+  lastInChain(chainId) {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM tasks WHERE chainId = ? AND ok = 1
+          ORDER BY COALESCE(finishedAt, createdAt) DESC, rowid DESC LIMIT 1`,
+      )
+      .get(chainId);
+    return toTask(row);
   }
 
   /**
@@ -1127,11 +1152,6 @@ export class Store {
       )
       .get(sessionRef, sessionRef, since);
     return toTask(row);
-  }
-
-  chainMaxHop(chainId) {
-    const row = this.db.prepare('SELECT MAX(hop) AS hop FROM tasks WHERE chainId = ?').get(chainId);
-    return Number.isInteger(row?.hop) ? row.hop : null;
   }
 
   /** 两个会话之间 since 之后互发的条数（订阅提醒与给用户的转告不算；宿主原生互发 peer.message 也算）。 */
