@@ -103,8 +103,8 @@ test('hello declares actions, events and the modes this machine has', async () =
     await waitFor(() => hub.seen.hello.length === 1);
     const h = hub.seen.hello[0];
     assert.equal(h.host, 'dsh');
-    assert.equal(h.version, '0.2.0');
-    assert.deepEqual(h.actions.sort(), ['create', 'interrupt', 'list', 'mode', 'models', 'projects', 'read', 'rename', 'send', 'wait']);
+    assert.equal(h.version, '0.2.1');
+    assert.deepEqual(h.actions.sort(), ['create', 'interrupt', 'list', 'mode', 'models', 'projects', 'read', 'rename', 'send', 'steer', 'wait']);
     assert.deepEqual(h.events, ['events.idle', 'events.attention', 'events.userInput', 'events.peer']);
     assert.deepEqual(h.modes, ['build', 'yolo']); // 没装 Auto 评审：没有 guarded
     assert.ok(h.capabilities.includes('sessions.read'));
@@ -142,18 +142,23 @@ test('pulls tasks, runs them and reports events', async () => {
     { taskId: 't5', requestId: 'r5', action: 'mode', input: { session: 'dsh:s1', mode: 'guarded' } },
     { taskId: 't6', requestId: 'r6', action: 'read', input: { session: 'dsh:s1' } },
     { taskId: 't7', requestId: 'r7', action: 'read', input: { session: 'dsh:s1', view: 'messages' } },
+    { taskId: 't8', requestId: 'r8', action: 'send', input: { session: 'dsh:s1', prompt: 'turn left', delivery: 'steer' } },
   ]);
   const { cfgPath } = writeCfg(hub.port);
   const { ctx, calls, agent } = fakeCtx();
   const bridge = createBridge(ctx, { configPath: cfgPath, logger: quiet, timings: { pullWaitMs: 100 } });
   bridge.start();
   try {
-    await waitFor(() => hub.seen.results.length === 7);
+    await waitFor(() => hub.seen.results.length === 8);
     const byId = Object.fromEntries(hub.seen.results.map((r) => [r.taskId, r]));
     assert.deepEqual(byId.t1.result.sessions.map((s) => [s.session, s.title, s.status]), [['dsh:s1', '修 bug', 'idle']]);
     assert.equal(byId.t2.result.status, 'start_now');
     const prompt = calls.find((c) => c[0] === 'prompt' && c[1].sessionId === 's1');
     assert.equal(prompt[1].requestId, 'msgbox-r2');
+    assert.equal(prompt[1].mode, 'queue', 'send defaults to queue');
+    const steer = calls.find((c) => c[0] === 'prompt' && c[1].requestId === 'msgbox-r8');
+    assert.equal(steer[1].mode, 'steer');
+    assert.equal(byId.t8.result.delivery, 'steer');
     assert.equal(byId.t3.result.creation, 'created');
     assert.equal(byId.t3.result.session, 'dsh:new1');
     assert.deepEqual(calls.find((c) => c[0] === 'preset')[1], { sessionId: 'new1', preset: 'danger-full-access' });

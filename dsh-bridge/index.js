@@ -1,4 +1,4 @@
-// dsh-msgbox 0.2.0 — DeepSeek Harness (dsh) 桌面端里的 msgbox 桥，对接 msgbox 0.4.0 hub。
+// dsh-msgbox 0.2.1 — DeepSeek Harness (dsh) 桌面端里的 msgbox 桥，对接 msgbox 0.4.0 hub。
 //
 // 形态同 zcode-bridge：插件和 dsh 宿主跑在同一个 Node 进程里，读
 // %USERPROFILE%\.msgbox\hub.json 主动连本机 hub（hello / 长轮询 pull / result / event），
@@ -41,7 +41,7 @@ import { createTools, mountTools } from './tools.js';
 export const name = 'dsh-msgbox';
 export const inject = ['sessionController'];
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.2.1';
 const BRIDGE_ID = 'dsh-bridge';
 const HOST = 'dsh';
 const REQUEST_PREFIX = 'msgbox-';
@@ -653,6 +653,8 @@ export function createBridge(ctx, options = {}) {
     const out = Object.entries(ACTION_NEEDS)
       .filter(([, need]) => need.every((m) => typeof c[m] === 'function'))
       .map(([a]) => a);
+    // 0.2.1：send 能插进正在跑的那一轮（prompt 的 mode: 'steer'）。hub 只对声明了 steer 的宿主收 delivery=steer。
+    if (out.includes('send')) out.push('steer');
     if (typeof svc('workspaceRegistry')?.list === 'function') out.push('projects');
     if (availableModes().length > 0) out.push('mode');
     return out;

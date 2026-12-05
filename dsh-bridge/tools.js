@@ -84,10 +84,12 @@ export function createTools({ configPath = defaultConfigPath(), sessionOf, timeo
       notifyOn = watchKinds(args.notify_on);
       if (!notifyOn) return 'notify_on 只能是 done、attention 或 done,attention。';
     }
+    const delivery = clean(args.delivery) || null;
+    if (delivery && delivery !== 'queue' && delivery !== 'steer') return 'delivery 只能是 queue 或 steer。';
     const host = target.slice(0, target.indexOf(':'));
     try {
       const r = await hub('POST', '/api/call', {
-        host, action: 'send', input: { session: target, prompt: text.slice(0, 60_000) },
+        host, action: 'send', input: { session: target, prompt: text.slice(0, 60_000), ...(delivery ? { delivery } : {}) },
         ...(me ? { fromSession: me } : {}), waitMs: 15_000, ...(notifyOn ? { notifyOn } : {}),
       });
       const res = r?.result ?? {};
@@ -99,11 +101,16 @@ export function createTools({ configPath = defaultConfigPath(), sessionOf, timeo
       if (r?.status === 'done' && accepted) {
         const sub = notifyOn ? ` 已给这个会话挂上一次性提醒：对方${notifyOn.map((k) => KIND_NAMES[k]).join(' / ')}时通知你。` : '';
         const hop = r?.hop ? `（第 ${r.hop} 跳）` : '';
-        return `已送到 ${target}${hop}${res.status === 'queued' ? '，对方正忙，排在它后面' : ''}。对方的回报会作为新消息回到这个会话。${sub}`;
+        const how = res.delivery === 'steer' ? '，插进了它正在跑的这一轮' : res.status === 'queued' ? '，对方正忙，排在它后面' : '';
+        return `已送到 ${target}${hop}${how}。对方的回报会作为新消息回到这个会话。${sub}`;
       }
       return `没送到 ${target}：${res.reason ?? r?.errorCode ?? r?.status ?? 'unknown'}。`;
     } catch (e) {
-      if (e?.code === 'unsupported-by-host') return `${host} 不支持 send（见 msgbox_hosts）。`;
+      if (e?.code === 'unsupported-by-host') {
+        return delivery === 'steer'
+          ? `${host} 不支持引导（steer），只能排队：去掉 delivery 再发。`
+          : `${host} 不支持 send（见 msgbox_hosts）。`;
+      }
       return unreachable(e) ?? `没送到 ${target}：${e?.code ?? 'internal'}。`;
     }
   }
@@ -222,6 +229,7 @@ export function createTools({ configPath = defaultConfigPath(), sessionOf, timeo
           session: str('目标会话地址，如 zcode:sess_…（从 msgbox_list 来）。'),
           message: str('要放进那个会话的完整消息；对方看不到你这边的对话。'),
           notify_on: str('可选："done"、"attention" 或 "done,attention"：对方做完 / 等审批时提醒你（一次）。'),
+          delivery: { type: 'string', enum: ['queue', 'steer'], description: '可选。"queue"（缺省）：对方正忙就等它这一轮做完再处理。"steer"：插进对方正在跑的这一轮，让它不停下就改方向。只有声明了 steer 的宿主能用（目前是 dsh），别的会回不支持。只在用户要你纠正或改变对方正在做的事时用。' },
         },
         required: ['session', 'message'],
       },

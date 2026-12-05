@@ -1,4 +1,4 @@
-# dsh-msgbox 0.2.0
+# dsh-msgbox 0.2.1
 
 把 DeepSeek Harness（dsh）桌面端的会话接进本机 msgbox hub（按 0.4.0 的接口写，0.3.x hub 也能连）。
 插件跑在 dsh 桌面端进程里，读 `%USERPROFILE%\.msgbox\hub.json` 主动连 hub，宿主名 `dsh`，会话地址 `dsh:<sessionId>`。
@@ -11,7 +11,7 @@ hub 里这座桥的 id 仍叫 `dsh-bridge`，和 `zcode-bridge`、`claude-bridge
 
 1. 先完全退出 dsh 桌面端（关窗口只会进托盘，要从托盘退出，或结束整个进程树）。
 2. `dsh plugin --profile desktop add <本目录的绝对路径>`
-3. 重新打开桌面端。`msgbox hosts` 里应出现在线的 `dsh-bridge 0.2.0`。
+3. 重新打开桌面端。`msgbox hosts` 里应出现在线的 `dsh-bridge 0.2.1`。
 
 升级：本目录 `git pull` 后重启桌面端即可（link 安装，不用重新 add）。
 从旧名 `msgbox-dsh-bridge` 升上来的：退出桌面端后先 `dsh plugin --profile desktop remove msgbox-dsh-bridge`，再按上面装一次。
