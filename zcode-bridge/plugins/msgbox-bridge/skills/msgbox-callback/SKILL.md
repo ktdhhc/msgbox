@@ -62,8 +62,8 @@ msgbox whoami                                    # 我是谁、各方是谁、�
 msgbox hosts                                     # 各宿主能做什么
 msgbox notify "<内容>" [--to <地址或名字>]         # 回报（缺省回给发消息的一方）
 msgbox ask "<问题>" [--to 用户]                   # 提问，答复以后作为新消息回到本会话
-msgbox list --host zcode|claude [--query <关键词>]
-msgbox send <会话> --prompt-file <UTF-8 文件> [--notify-on done]
+msgbox list --host zcode|claude|dsh [--query <关键词>]   # 宿主名以 msgbox hosts 为准
+msgbox send <会话> --prompt-file <UTF-8 文件> [--notify-on done] [--delivery queue|steer]
 msgbox watch <会话> [--on done,attention] [--once] [--for 我|用户|webhook|<会话或名字>]
 msgbox unwatch <会话> [--for …|--all]
 msgbox ack <id>                                  # 原话转告用户之后
@@ -71,7 +71,7 @@ msgbox inbox                                     # 给用户的消息、被扣�
 ```
 
 - 长内容或带引号的内容先写进 UTF-8 文件，再用 `--prompt-file`。
-- `send` 的回执带 `hop`（第几跳）。回执 `status: held` 表示被 hub 扣下了：不要重发，按纪律 5 收口。
+- `send --delivery`：缺省 `queue`，对方正忙就等它这一轮做完再处理；`steer`（引导）把消息插进对方正在跑的这一轮，让它不停下就改方向。只有声明了 steer 的宿主能用（目前是 dsh），别的宿主回 `unsupported-by-host`，这时去掉 `--delivery` 再发。只在用户要你纠正或改变对方正在做的事时用引导。（第几跳）。回执 `status: held` 表示被 hub 扣下了：不要重发，按纪律 5 收口。
 - 回执 `Queued` / `pending`：对方在忙或不在线，消息已排队，会自动送达。
 - hub 进程没在跑时命令立即失败（`hub-unreachable`），消息没有送出；不要以为已经送到。
 - `notify` 的正文按前 200 字送达，细节留在本会话里。
