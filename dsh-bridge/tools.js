@@ -101,7 +101,7 @@ export function createTools({ configPath = defaultConfigPath(), sessionOf, timeo
       if (r?.status === 'done' && accepted) {
         const sub = notifyOn ? ` 已给这个会话挂上一次性提醒：对方${notifyOn.map((k) => KIND_NAMES[k]).join(' / ')}时通知你。` : '';
         const hop = r?.hop ? `（第 ${r.hop} 跳）` : '';
-        const how = res.delivery === 'steer' ? '，插进了它正在跑的这一轮' : res.status === 'queued' ? '，对方正忙，排在它后面' : '';
+        const how = res.status !== 'queued' ? '' : res.delivery === 'steer' ? '，插进了它正在跑的这一轮' : '，对方正忙，排在它后面';
         return `已送到 ${target}${hop}${how}。对方的回报会作为新消息回到这个会话。${sub}`;
       }
       return `没送到 ${target}：${res.reason ?? r?.errorCode ?? r?.status ?? 'unknown'}。`;
