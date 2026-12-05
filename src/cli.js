@@ -650,8 +650,8 @@ async function cmdBrief(conn, positional) {
   const activity = activityRes && activityRes.view === 'activity' ? activityRes : null;
 
   let lastText = activity?.lastText ?? null;
-  if (!activity) {
-    // 旧桥或 Claude：从最近消息里取最后一段有文字的内容。
+  if (!lastText) {
+    // activity 没给最后一段文字（旧桥、Claude、dsh 等）：从最近消息里取。
     const m = resultOf(await read({ view: 'messages', limit: host === 'claude' ? 15 : 50 }));
     if (Array.isArray(m?.messages)) {
       const last = [...m.messages].reverse().find((x) => x && x.role === 'assistant' && String(x.text ?? '').trim());

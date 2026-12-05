@@ -476,7 +476,8 @@ async function sendToSession($: any, target: string, text: string, notifyOn: str
     // bridges (dsh) answer start_now or queued; { accepted: '…' } also counts.
     const accepted = ['accepted', 'start_now', 'queued'].includes(res.status) || res.admission === 'accepted' || typeof res.accepted === 'string'
     if (r?.status === 'done' && accepted) {
-      const how = res.delivery === 'steer' ? ' into the turn it is running (steer)' : res.status === 'queued' ? ' (it is busy; queued after its current turn)' : ''
+      // dsh answers status queued when the session was busy; with steer that means it went into the running turn.
+      const how = res.status !== 'queued' ? '' : res.delivery === 'steer' ? ' into the turn it is running (steer)' : ' (it is busy; queued after its current turn)'
       const sub = notifyOn ? ` This session is subscribed (once) to its ${notifyOn.join(' + ')}.` : ''
       return `Delivered to ${target}${how}${r?.hop ? ` (hop ${r.hop})` : ''}. Its reply (msgbox notify/ask) comes back to this session as a new message.${sub}`
     }
