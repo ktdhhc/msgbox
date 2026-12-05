@@ -29,7 +29,7 @@ import {
   parseWatchKinds,
   SEND_DELIVERIES,
 } from './protocol.js';
-import { resolveName } from './hosts.js';
+import { resolveName, isSessionAddress } from './hosts.js';
 
 const USAGE =
   'msgbox serve | status | hosts | projects --host <h> [--query <q>] | ' +
@@ -73,6 +73,10 @@ const COMMANDS = Object.freeze([
  * ZCODE_SESSION_ID（sess_…），据此补 `zcode:<id>`，hub 才能与该会话的订阅去重。
  */
 function defaultAgentSession() {
+  // 通用写法：任何宿主的插件都可以给 agent 的命令设 MSGBOX_SESSION=<宿主>:<会话 id>，
+  // 新接的宿主不用再改 CLI。下面几种是已有宿主自带的环境变量。
+  const g = process.env.MSGBOX_SESSION;
+  if (typeof g === 'string' && isSessionAddress(g)) return g;
   const z = process.env.ZCODE_SESSION_ID;
   if (typeof z === 'string' && /^sess_[A-Za-z0-9-]{1,100}$/.test(z)) return `zcode:${z}`;
   // DeepSeek Harness（dsh 插件）给 agent 的命令设 DSH_SESSION_ID。
@@ -631,7 +635,8 @@ async function cmdBrief(conn, positional) {
     callHub(conn, {
       method: 'GET', route: `/api/session-state?session=${encodeURIComponent(session)}`, timeoutMs: 10_000,
     }),
-    host === 'zcode' ? read({ view: 'activity', limit: 200 }) : Promise.resolve(null),
+    // activity 视图（后台数、最后一段文字）：不按宿主名判断，谁的桥给出来就用；Claude 没有这个视图，不问。
+    host === 'claude' ? Promise.resolve(null) : read({ view: 'activity', limit: 200 }),
   ]);
   const summaryRes = resultOf(summaryR);
   if (!summaryRes) {
@@ -640,12 +645,14 @@ async function cmdBrief(conn, positional) {
   }
   const summary = summaryRes.summary ?? {};
   const state = stateR.ok ? stateR.body : null;
-  const activity = activityR ? resultOf(activityR) : null;
+  // 桥不认 activity 时可能回别的视图：只有真带 view: 'activity' 的才算。
+  const activityRes = activityR ? resultOf(activityR) : null;
+  const activity = activityRes && activityRes.view === 'activity' ? activityRes : null;
 
   let lastText = activity?.lastText ?? null;
   if (!activity) {
     // 旧桥或 Claude：从最近消息里取最后一段有文字的内容。
-    const m = resultOf(await read({ view: 'messages', limit: host === 'zcode' ? 50 : 15 }));
+    const m = resultOf(await read({ view: 'messages', limit: host === 'claude' ? 15 : 50 }));
     if (Array.isArray(m?.messages)) {
       const last = [...m.messages].reverse().find((x) => x && x.role === 'assistant' && String(x.text ?? '').trim());
       if (last) lastText = { text: clipText(last.text, 600), at: null };

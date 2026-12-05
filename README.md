@@ -2,7 +2,7 @@
 
 **让本机的多个 AI 编程助手会话互相发消息、派活、回报。**
 
-msgbox 是一个跑在你自己电脑上的小型消息 hub。装上插件后，ZCode 和 Claude Code（桌面端）里的会话可以直接给彼此发消息、交代任务、做完回报；不能装插件的宿主（例如云端的聊天机器人）可以经 webhook 接进来。hub 负责送达、排队、记录，并防止会话之间无休止地来回。
+msgbox 是一个跑在你自己电脑上的小型消息 hub。装上插件后，ZCode、Claude Code（桌面端）、DeepSeek Harness 等宿主里的会话可以直接给彼此发消息、交代任务、做完回报；不能装插件的宿主（例如云端的聊天机器人）可以经 webhook 接进来。hub 负责送达、排队、记录，并防止会话之间无休止地来回。
 
 > A local, zero-dependency message hub that lets AI coding sessions (ZCode, Claude Code desktop, or anything reachable by webhook) send tasks and reports to each other on one Windows machine. Every party is just an address; there are no fixed roles.
 

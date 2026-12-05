@@ -835,15 +835,19 @@ export function createHub(options = {}) {
   }
 
   /**
-   * 暂停复查：实时问 ZCode 桥这个会话现在还有几个后台任务、是否在跑。
-   * 只对在线、版本带 activity 视图（0.3.0+）的 ZCode 桥做；Claude 的后台数由 Stop 钩子直接给，不复查。
+   * 暂停复查：实时问会话所在宿主的桥，这个会话现在还有几个后台任务、是否在跑。
+   * 不按宿主名单：任何在线、声明了 read 的桥都问（ZCode、dsh，以后接的宿主也一样）；
+   * 桥回的不是带整数 background 的 activity 视图就当不知道。例外：Claude 的后台数由 Stop 钩子
+   * 直接给，读会话要占用值班会话，不复查；0.3.0 以前的 ZCode 桥没有 activity 视图，也不问。
    */
   async function recheckSession(sessionRef) {
     const host = typeof sessionRef === 'string' ? sessionRef.slice(0, sessionRef.indexOf(':')) : '';
-    if (host !== 'zcode') return null;
-    const bridge = store.listBridges({ now: config.now() }).find((b) => b.host === 'zcode' && b.online);
-    const [major, minor] = String(bridge?.version ?? '0.0').split('.').map(Number);
-    if (!bridge || !(major > 0 || minor >= 3)) return null;
+    if (!host || host === 'claude') return null;
+    if (!(hostActions(host) ?? []).includes('read')) return null;
+    const bridge = store.listBridges({ now: config.now() }).find((b) => b.host === host && b.online && !isEventsOnly(b));
+    if (!bridge) return null;
+    const [major, minor] = String(bridge.version ?? '0.0').split('.').map(Number);
+    if (host === 'zcode' && !(major > 0 || minor >= 3)) return null;
     const [summary, activity] = await Promise.all([
       readViaBridge(host, { session: sessionRef, view: 'summary' }),
       readViaBridge(host, { session: sessionRef, view: 'activity', limit: 200 }),

@@ -20,7 +20,7 @@ msgbox identity <名字> --remove
 ```
 
 - 你用 `create`/`send` 派出的正文，hub 会在末尾自动附 `<msgbox_reminder>`：谁发的、怎么回话、CLI 写法。派活时写“完成后回报”即可。`msgbox talks` 和管理页显示正文时会去掉这段。个别不需要的加 `--no-identity`。
-- 发送方默认按调用环境推断（在 ZCode / Claude 会话里跑就是那个会话，其余是 `webhook`）；`--from 用户` 表示是用户直接交代的（回报会送用户收件箱，不回你）。
+- 发送方默认按调用环境推断（在接了插件的宿主会话里跑就是那个会话，如 ZCode / Claude / dsh，其余是 `webhook`）；`--from 用户` 表示是用户直接交代的（回报会送用户收件箱，不回你）。
 
 ## 查状态
 

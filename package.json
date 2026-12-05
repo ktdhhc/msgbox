@@ -1,10 +1,10 @@
 {
   "name": "msgbox",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Local message hub and CLI that lets AI coding sessions (ZCode, Claude Code, webhook) message each other.",
+  "description": "Local message hub and CLI that lets AI coding sessions (ZCode, Claude Code, DeepSeek Harness and other hosts, webhook) message each other.",
   "bin": {
     "msgbox": "bin/msgbox.mjs"
   },
