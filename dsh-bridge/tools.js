@@ -117,7 +117,7 @@ export function createTools({ configPath = defaultConfigPath(), sessionOf, timeo
 
   async function list(args) {
     const host = clean(args.host);
-    if (!/^[A-Za-z0-9._-]{1,64}$/.test(host)) return 'host 填 zcode、claude 或 dsh。';
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(host)) return 'host 填宿主名，如 zcode、claude、dsh（见 msgbox_hosts）。';
     const query = clean(args.query);
     try {
       const r = await hub('POST', '/api/call', { host, action: 'list', input: { limit: 20, ...(query ? { query } : {}) }, waitMs: 15_000 });
@@ -237,8 +237,8 @@ export function createTools({ configPath = defaultConfigPath(), sessionOf, timeo
     },
     {
       name: 'msgbox_list',
-      description: '经 msgbox hub 列出某个宿主的会话，找 msgbox_send 要用的地址。host 填 zcode、claude 或 dsh；query 按标题过滤。',
-      parameters: { type: 'object', properties: { host: { type: 'string', enum: ['zcode', 'claude', 'dsh'] }, query: str('可选：标题关键词。') }, required: ['host'] },
+      description: '经 msgbox hub 列出某个宿主的会话，找 msgbox_send 要用的地址。host 填宿主名，如 zcode、claude、dsh（以 msgbox_hosts 为准）；query 按标题过滤。',
+      parameters: { type: 'object', properties: { host: str('宿主名，如 zcode、claude、dsh。'), query: str('可选：标题关键词。') }, required: ['host'] },
       run: (_me, a) => list(a),
     },
     {
