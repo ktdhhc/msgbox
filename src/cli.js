@@ -27,6 +27,7 @@ import {
   isValidMode,
   isValidTitle,
   parseWatchKinds,
+  SEND_DELIVERIES,
 } from './protocol.js';
 import { resolveName } from './hosts.js';
 
@@ -36,7 +37,7 @@ const USAGE =
   'list --host <h> [--query <q>] [--project <id>] [--limit <n>] | ' +
   'read <session> [--messages | --activity [--debug]] [--limit <n>] | brief <session> | ' +
   'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] [--notify-on <done,attention>] [--from <地址|身份>] [--no-identity] | ' +
-  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--notify-on <done,attention>] [--from <地址|身份>] [--chain <链>] [--no-identity] | ' +
+  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--delivery <queue|steer>] [--notify-on <done,attention>] [--from <地址|身份>] [--chain <链>] [--no-identity] | ' +
   'mode <session> <build|guarded|yolo> | rename <session> --title <新名字> | ' +
   'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | ' +
   'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
@@ -54,7 +55,7 @@ const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
   'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session', 'command',
   'on', 'notify-on', 'from', 'title', 'to', 'for',
-  'chain', 'target', 'alias', 'desc', 'interaction', 'option', 'text',
+  'chain', 'target', 'alias', 'desc', 'interaction', 'option', 'text', 'delivery',
 ]);
 const BOOL_FLAGS = new Set([
   'messages', 'once', 'all', 'activity', 'debug', 'no-identity', 'interactions',
@@ -511,6 +512,11 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
     // 票03：send --model 与 create --model 同口径，原样透传到 input.model，
     // 不按斜杠拆 id；hub/桥负责送宿主 sendToSession.model。
     input.model = flags.model;
+  }
+  if (flags.delivery !== undefined) {
+    // 投递方式：queue（缺省）排在对方当前这一轮后面；steer 插进正在跑的这一轮（宿主要声明 steer）。
+    if (action !== 'send' || !SEND_DELIVERIES.includes(flags.delivery)) return emitError(ERRORS.INVALID_INPUT);
+    input.delivery = flags.delivery;
   }
   if (action === 'models' && flags.query !== undefined) {
     // query 只作为 CLI 侧过滤条件传入，桥仍调用无参 ctx.models.list()。

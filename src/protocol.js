@@ -514,6 +514,9 @@ function isOptionalLimit(v) {
   return v === undefined || v === null || (Number.isInteger(v) && v >= 1 && v <= 200);
 }
 
+/** send 的投递方式。steer 要宿主在握手 actions 里声明 'steer'。 */
+export const SEND_DELIVERIES = Object.freeze(['queue', 'steer']);
+
 /**
  * 校验 /api/call 的 input。返回 null 表示合法；否则返回受控错误码。
  * prompt 不接受空串（防止误触发宿主动作）；字段类型错误一律 invalid-input。
@@ -539,6 +542,11 @@ export function validateCallInput(action, input) {
       // 票03：send.model 与 create.model 同口径（可选非空字符串），桥原样透传
       // 给 sendToSession.model；不在此解析或按斜杠拆 id。
       if (!isOptionalString(input.model)) return ERRORS.INVALID_INPUT;
+      // 投递方式（可选）：queue＝排在对方当前这一轮后面（缺省，各宿主原有行为）；
+      // steer＝插进对方正在跑的这一轮。只有声明了 steer 的宿主能用，hub 在 /api/call 拦。
+      if (input.delivery !== undefined && input.delivery !== null && !SEND_DELIVERIES.includes(input.delivery)) {
+        return ERRORS.INVALID_INPUT;
+      }
       return null;
     }
     case ACTIONS.READ: {

@@ -1,5 +1,5 @@
 {
   "name": "msgbox-claude-bridge",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Connects Claude Code desktop sessions to the local msgbox hub (0.4.0): reports turn ends, approvals and where the user typed (no content); lets agents message any session the hub can reach (ZCode, Claude, DeepSeek Harness, …) directly, report back to whoever messaged them (else to the user), and relay messages for the user; the duty session runs hub tasks with the desktop session tools."
 }

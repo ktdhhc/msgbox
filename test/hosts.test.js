@@ -254,3 +254,25 @@ test('能力声明：对方宿主没声明的动作当场拒绝 unsupported-by-h
     assert.equal(other.status, 200);
   } finally { await ctx.stop(); }
 });
+
+test('send 投递方式：queue 谁都行；steer 要宿主声明 steer，否则 unsupported-by-host；别的值 invalid-input', async () => {
+  const ctx = await startHub({ clock: createClock(5_000_000) });
+  try {
+    const call = (host, delivery) => ctx.post('/api/call', {
+      host, action: 'send', input: { session: `${host}:s1`, prompt: 'x', delivery }, waitMs: 0,
+    });
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'z', version: '1', capabilities: [], actions: ['send'] });
+    await ctx.post('/bridge/hello', { host: 'dsh', bridgeId: 'd', version: '1', capabilities: [], actions: ['send', 'steer'] });
+    assert.equal((await call('zcode', 'queue')).status, 200);
+    const z = await call('zcode', 'steer');
+    assert.equal(z.status, 400);
+    assert.equal(z.body.error.code, 'unsupported-by-host');
+    const d = await call('dsh', 'steer');
+    assert.equal(d.status, 200);
+    const task = await ctx.post(`/api/task/${d.body.taskId}`, undefined, { method: 'GET' });
+    assert.equal(task.body.task.input.delivery, 'steer', '投递方式原样交给桥');
+    const bad = await call('dsh', 'now');
+    assert.equal(bad.status, 400);
+    assert.equal(bad.body.error.code, 'invalid-input');
+  } finally { await ctx.stop(); }
+});

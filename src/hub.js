@@ -1177,6 +1177,10 @@ export function createHub(options = {}) {
       if (actions && !actions.includes(body.action)) {
         return apiFail(res, ERRORS.UNSUPPORTED_BY_HOST, { action: 'api-call', host: hostName });
       }
+      // send 要引导（steer）：对方宿主得声明过 steer，否则当场拒绝，不悄悄退回排队。
+      if (body.action === 'send' && body.input?.delivery === 'steer' && actions && !actions.includes('steer')) {
+        return apiFail(res, ERRORS.UNSUPPORTED_BY_HOST, { action: 'api-call', host: hostName });
+      }
 
       // 离线宿主的调用照常入队，bridge.online 后补发（主规格 §5）；
       // bridge-not-found 不适用于提交路径。

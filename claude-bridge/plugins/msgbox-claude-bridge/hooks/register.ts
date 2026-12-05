@@ -40,6 +40,8 @@ import type { Register } from 'claude-code'
 //   - 0.4.2: msgbox_send / msgbox_list / msgbox_watch take any host, not just zcode / claude. Which
 //     hosts can send or list comes from the hub (/api/hosts), so a newly connected host (e.g. dsh)
 //     works without a plugin update.
+//   - 0.4.3: msgbox_send takes delivery: queue (default) or steer (into the running turn). Steer
+//     needs the target host to declare the `steer` action (dsh does); the hub refuses it otherwise.
 // The duty session (chosen with /msgbox-duty) also pulls hub tasks for host `claude` and runs them
 // with the desktop's own session tools: list / projects / read / send. Only one copy pulls, so a
 // host-level task never runs in a random session.
@@ -49,7 +51,7 @@ import type { Register } from 'claude-code'
 //
 // Never logs prompts, transcripts or the hub token.
 
-const VERSION = '0.4.2'
+const VERSION = '0.4.3'
 const HOST = 'claude'
 // What the duty session can do for the hub, and what every session reports (0.4.0 hello).
 const DUTY_ACTIONS = ['list', 'projects', 'read', 'send', 'models', 'rename']
@@ -450,7 +452,7 @@ async function hostFor($: any, host: string, action: string): Promise<HostRow | 
 }
 
 /** msgbox_send: message another party's session (any host the hub can send to). */
-async function sendToSession($: any, target: string, text: string, notifyOn: string[] | null = null): Promise<string> {
+async function sendToSession($: any, target: string, text: string, notifyOn: string[] | null = null, delivery: string | null = null): Promise<string> {
   const m = SESSION_RE.exec(target)
   if (!m) return SESSION_HINT
   if (!text) return 'message is empty.'
@@ -459,8 +461,11 @@ async function sendToSession($: any, target: string, text: string, notifyOn: str
   try {
     const h = await hostFor($, m[1], 'send')
     if (typeof h === 'string') return h
+    if (delivery === 'steer' && !h.actions.includes('steer')) {
+      return `Host "${m[1]}" cannot steer (put a message into the turn it is running); send without delivery to queue it after that turn.`
+    }
     const r = await hubPost($, '/api/call', {
-      host: m[1], action: 'send', input: { session: target, prompt: text },
+      host: m[1], action: 'send', input: { session: target, prompt: text, ...(delivery ? { delivery } : {}) },
       fromSession: id ? `${HOST}:${id}` : undefined, waitMs: 15000,
       ...(notifyOn ? { notifyOn } : {}),
     })
@@ -471,8 +476,9 @@ async function sendToSession($: any, target: string, text: string, notifyOn: str
     // bridges (dsh) answer start_now or queued; { accepted: '…' } also counts.
     const accepted = ['accepted', 'start_now', 'queued'].includes(res.status) || res.admission === 'accepted' || typeof res.accepted === 'string'
     if (r?.status === 'done' && accepted) {
+      const how = res.delivery === 'steer' ? ' into the turn it is running (steer)' : res.status === 'queued' ? ' (it is busy; queued after its current turn)' : ''
       const sub = notifyOn ? ` This session is subscribed (once) to its ${notifyOn.join(' + ')}.` : ''
-      return `Delivered to ${target}${r?.hop ? ` (hop ${r.hop})` : ''}. Its reply (msgbox notify/ask) comes back to this session as a new message.${sub}`
+      return `Delivered to ${target}${how}${r?.hop ? ` (hop ${r.hop})` : ''}. Its reply (msgbox notify/ask) comes back to this session as a new message.${sub}`
     }
     return `Not delivered to ${target}: ${res.reason ?? r?.errorCode ?? r?.status ?? 'unknown'}.`
   } catch (e) {
@@ -609,6 +615,7 @@ export const register: Register = on => {
           session: { type: 'string', description: 'Target session, e.g. zcode:sess_… or dsh:session-… (from msgbox_list).' },
           message: { type: 'string', description: 'The full message to put in that session.' },
           notify_on: { type: 'string', description: 'Optional: "done", "attention" or "done,attention" — remind this session (once) when that session finishes its turn / waits for approval. Use it when you hand off work and need to know it finished even if they forget to report.' },
+          delivery: { type: 'string', enum: ['queue', 'steer'], description: 'Optional. "queue" (default): if that session is busy, the message waits until its current turn ends. "steer": put the message into the turn it is running now, so it changes course without stopping. Only hosts that declare steer (currently dsh) accept it; others answer that they cannot. Use steer only when the user asks to redirect or correct running work.' },
         },
         required: ['session', 'message'],
       },
@@ -705,13 +712,15 @@ export const register: Register = on => {
   }))
 
   on('tool.call', { tool: 'mcp__msgbox-claude-bridge__msgbox_send' }, async ($, e) => {
-    const x = e as { session?: unknown; message?: unknown; notify_on?: unknown }
+    const x = e as { session?: unknown; message?: unknown; notify_on?: unknown; delivery?: unknown }
     let notifyOn: string[] | null = null
     if (x.notify_on !== undefined && x.notify_on !== null && x.notify_on !== '') {
       notifyOn = watchKinds(x.notify_on)
       if (!notifyOn) return { result: 'notify_on must be done, attention, or done,attention.' }
     }
-    return { result: await sendToSession($, cleanText(x.session), cleanText(x.message).slice(0, 60000), notifyOn) }
+    const delivery = cleanText(x.delivery) || null
+    if (delivery && delivery !== 'queue' && delivery !== 'steer') return { result: 'delivery must be queue or steer.' }
+    return { result: await sendToSession($, cleanText(x.session), cleanText(x.message).slice(0, 60000), notifyOn, delivery) }
   })
 
   on('tool.call', { tool: 'mcp__msgbox-claude-bridge__msgbox_watch' }, async ($, e) => ({

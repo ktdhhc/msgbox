@@ -53,7 +53,7 @@ msgbox create --host <h> (--prompt <t> | --prompt-file <p> | --prompt -)
             [--notify-on <done,attention>] [--from <webhook|用户>] [--chain <链>] [--no-identity]
             新建会话并提交首条 prompt；--mode 与 --project 互斥
 msgbox send <session> (--prompt <t> | --prompt-file <p> | --prompt -)
-            [--model <id>] [--notify-on <done,attention>] [--from <webhook|用户>] [--chain <链>] [--no-identity]
+            [--model <id>] [--delivery <queue|steer>] [--notify-on <done,attention>] [--from <webhook|用户>] [--chain <链>] [--no-identity]
             续发到已有会话（正文末尾由 hub 附说明，见 §5½）；发送方会话按运行环境自动带上
 msgbox mode <session> <build|guarded|yolo>          切换插件项目会话的权限模式
 msgbox rename <session> --title <新名字>             改会话标题（ZCode 桥 0.3.8+、Claude 桥 0.3.2+）
@@ -111,6 +111,8 @@ msgbox send zcode:s1 --prompt "again" --model vendor/glm-4.5-air
 ```
 
 Claude 宿主（桥 0.2.0 起）同样支持 `models --host claude` 与 `send --model <id>`：id 是桌面端模型选择器里的名字（如 `claude-sonnet-5-5`），没有 `/`；`send --model` 先切目标会话的模型（从下一轮起生效）再发消息，切换被拒或 id 无效时不发，回执 `reason` 为 `model-denied` / `model-invalid`。Claude 不支持 `create`，也不支持 `mode`。
+
+**投递方式**（`send --delivery`，API 为 `input.delivery`）：`queue`（缺省）＝对方正忙就排在它当前这一轮后面，各宿主原有行为；`steer`（引导）＝插进对方正在跑的这一轮，不打断它。`steer` 要宿主在握手 `actions` 里声明 `steer`（目前只有 dsh 桥 0.2.1 起），没声明的 hub 当场回 `unsupported-by-host`，不会悄悄改成排队；其他值回 `invalid-input`。对方空闲时两种方式一样，都是立刻开跑。
 
 **权限模式**（`create --mode` 与 `mode` 命令）：三档文案与宿主权限菜单一致——
 
