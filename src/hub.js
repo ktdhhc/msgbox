@@ -21,6 +21,7 @@ import { Store } from './store.js';
 import { createWebhook, WEBHOOK_ENV_NAMES } from './webhook.js';
 import { createUserEnvWriter } from './userenv.js';
 import { createNotices, NOTICE_EVENT } from './notices.js';
+import { PLANNED, REPO_ROOT, pluginDocs, pluginOf, repoVersion } from './connect.js';
 import {
   DEFAULT_HOSTS, DEFAULT_ACTIONS, DEFAULT_EVENTS, WEBHOOK, USER, hostOf, hostEntry, isAddress, isSessionAddress,
   legacyRoleAddress, resolveName, displayName, splitFooter, withFooter,
@@ -403,7 +404,12 @@ export function createHub(options = {}) {
     secureToken: options.secureToken !== false,
     fileLog: options.fileLog !== false,
     webhookPumpIntervalMs: options.webhookPumpIntervalMs ?? 2_000,
+    // 管理页「测一下」最多等多久（毫秒）。
+    connectTestWaitMs: options.connectTestWaitMs ?? 15_000,
   };
+  // 插件文档和清单所在的仓库（测试可注入）。
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
+  const connectTests = new Set(); // 正在“测一下”的宿主，同一宿主一次只测一个
 
   // webhook 选项（票02）：仅当 options.webhook 为对象时启用（serve 生产路径
   // 显式传入 {}）。缺省关闭——测试不读真实环境/注册表；webhook 测试注入
@@ -737,7 +743,12 @@ export function createHub(options = {}) {
         actions: webhookHost ? [] : hostActions(host),
         events: hostEvents(host),
         identities: ids.filter((i) => i.target === host || hostOf(i.target) === host).map((i) => i.name),
-        bridges: mine.map((b) => ({ bridgeId: b.bridgeId, version: b.version, online: b.online, lastSeen: b.lastSeen })),
+        bridges: mine.map((b) => ({
+          bridgeId: b.bridgeId, version: b.version, online: b.online, lastSeen: b.lastSeen,
+          eventsOnly: isEventsOnly(b),
+        })),
+        // 仓库里这个插件的版本：装的比它旧时管理页提示更新。
+        latest: pluginOf(host) ? repoVersion(pluginOf(host), repoRoot) : null,
       };
     });
   }
@@ -918,6 +929,7 @@ export function createHub(options = {}) {
         role: null,
         actions: Array.isArray(body.actions) ? body.actions.filter(isControlledName).slice(0, 64) : null,
         events: Array.isArray(body.events) ? body.events.filter(isControlledName).slice(0, 64) : null,
+        modes: Array.isArray(body.modes) ? body.modes.filter(isControlledName).slice(0, 16) : null,
         now: config.now(),
       });
       store.markBridgesOffline({ now: config.now(), timeoutMs: config.onlineTimeoutMs });
@@ -956,6 +968,7 @@ export function createHub(options = {}) {
         role: bridge.role, // 心跳不改握手声明
         actions: bridge.actions,
         events: bridge.events,
+        modes: bridge.modes,
         now: config.now(),
       });
       store.markBridgesOffline({ now: config.now(), timeoutMs: config.onlineTimeoutMs });
@@ -1096,6 +1109,7 @@ export function createHub(options = {}) {
         role: bridge.role,
         actions: bridge.actions,
         events: bridge.events,
+        modes: bridge.modes,
         now: config.now(),
       });
       let count = 0;
@@ -1319,6 +1333,95 @@ export function createHub(options = {}) {
         user: last ? { lastInputAt: last.at, lastInput: last.address } : { lastInputAt: null, lastInput: null },
         cli: config.cli || null,
       });
+    }
+
+    // 管理页「接入」：每个接入方的桥、版本（装的和仓库里的）、能力、排队、装法和局限（读插件 README）。
+    if (pathname === '/api/connect') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect' });
+      const now = config.now();
+      const all = store.listBridges({ now });
+      const queued = new Map(store.queuedByHost({ now }).map((q) => [q.host, q]));
+      const hosts = hostTable().map((h) => {
+        const plugin = pluginOf(h.host);
+        const known = plugin?.bridges ?? {};
+        const mine = all.filter((b) => b.host === h.host);
+        return {
+          host: h.host,
+          name: h.name,
+          via: h.via,
+          summary: plugin?.summary ?? null,
+          pluginName: plugin?.pluginName ?? null,
+          copiesOnInstall: plugin?.copiesOnInstall ?? null,
+          repoVersion: plugin ? repoVersion(plugin, repoRoot) : null,
+          expectedBridges: Object.entries(known).map(([bridgeId, v]) => ({ bridgeId, name: v.name, kind: v.kind })),
+          bridges: mine.map((b) => ({
+            bridgeId: b.bridgeId,
+            name: known[b.bridgeId]?.name ?? b.bridgeId,
+            kind: known[b.bridgeId]?.kind ?? (isEventsOnly(b) ? 'events' : 'main'),
+            version: b.version,
+            online: b.online,
+            lastSeen: b.lastSeen,
+            hostStartedAt: b.hostStartedAt ?? null,
+            modes: b.modes ?? null,
+          })),
+          declared: mine.some((b) => Array.isArray(b.actions) || Array.isArray(b.events)),
+          actions: h.actions,
+          events: h.events,
+          identities: h.identities,
+          queued: queued.get(h.host)?.queued ?? 0,
+          oldestQueuedAt: queued.get(h.host)?.oldestAt ?? null,
+          logPath: plugin?.log ? path.join(dataDir, 'logs', plugin.log) : null,
+          docs: plugin ? pluginDocs(plugin, repoRoot) : null,
+        };
+      });
+      for (const p of PLANNED) {
+        if (hosts.some((x) => x.host === p.host)) continue;
+        hosts.push({
+          host: p.host, name: p.name, via: 'planned', summary: p.summary, pluginName: null, copiesOnInstall: null,
+          repoVersion: null, expectedBridges: [], bridges: [], declared: false, actions: [], events: [], identities: [],
+          queued: 0, oldestQueuedAt: null, logPath: null, docs: null,
+        });
+      }
+      return sendJson(res, 200, { ok: true, now, port: actualPort, repo: repoRoot, cli: config.cli || null, hosts });
+    }
+
+    // 「测一下」：给这个宿主的常驻桥派一个只读的 list（limit 1），看多久回来。桥不在线不派；
+    // 等不到桥领走就作废，不留到桥上线后再执行。
+    if (pathname === '/api/connect/test') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect-test' });
+      const hostName = isValidRefValue(body.host) ? body.host : null;
+      if (!hostName) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect-test' });
+      const live = store.listBridges({ now: config.now() }).filter((b) => b.host === hostName && b.online && !isEventsOnly(b));
+      if (!live.length) return sendJson(res, 200, { ok: true, status: 'offline' });
+      const actions = hostActions(hostName);
+      if (actions && !actions.includes('list')) return sendJson(res, 200, { ok: true, status: 'unsupported' });
+      if (connectTests.has(hostName)) return sendJson(res, 200, { ok: true, status: 'busy' });
+      connectTests.add(hostName);
+      try {
+        const started = Date.now();
+        const task = store.submitTask({ host: hostName, action: 'list', input: { limit: 1 }, now: config.now() });
+        log('api.connect.test', { action: 'connect-test', host: hostName, taskId: task.taskId });
+        const deadline = started + config.connectTestWaitMs;
+        let current = task;
+        while (!isTerminalStatus(current.status)) {
+          if (Date.now() >= deadline) {
+            const dropped = store.expireQueuedTask(task.taskId, { now: config.now() });
+            return sendJson(res, 200, { ok: true, status: 'timeout', claimed: !dropped });
+          }
+          await sleep(Math.min(config.pollIntervalMs, Math.max(1, deadline - Date.now())));
+          current = store.getTask(task.taskId, { now: config.now() });
+        }
+        const list = current.result?.sessions;
+        return sendJson(res, 200, {
+          ok: true,
+          status: current.status,
+          ms: Date.now() - started,
+          count: Array.isArray(list) ? list.length : null,
+          errorCode: current.errorCode ?? null,
+        });
+      } finally {
+        connectTests.delete(hostName);
+      }
     }
 
     // 0.4.2 管理页「接入」：webhook 接入的状态、保存地址和密钥、发测试推送。
@@ -1771,6 +1874,8 @@ export function createHub(options = {}) {
         pathname === '/api/identities' ||
         pathname === '/api/identity' ||
         pathname === '/api/webhook/setup' ||
+        pathname === '/api/connect' ||
+        pathname === '/api/connect/test' ||
         pathname === '/api/webhook/config' ||
         pathname === '/api/webhook/test' ||
         pathname === '/api/inbox' ||

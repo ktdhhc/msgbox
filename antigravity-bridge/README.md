@@ -8,15 +8,17 @@
 
 前提：hub 已启动（见主 README「[启动 hub](../README.md#1-启动-hub)」）；装了 Antigravity 桌面 App，系统能运行 `node`。
 
+标了【要你做】的步骤要你在界面里操作，其他步骤可以交给能在这台电脑上执行命令的 agent（管理页「接入」页能复制现成的提示词）。
+
 1. 把仓库里的 `antigravity-bridge` 目录复制到 `%USERPROFILE%\.gemini\config\plugins\msgbox-bridge`。App 会自动发现插件，启动 sidecar，同时加载插件的技能和规则。
-2. 在 App 里打开 **Plugins → Installed → Msgbox → Automations → Msgbox bridge**，确认状态是 **Running**。如果 sidecar 是停用状态，在这里打开。
+2. 【要你做】在 App 里打开 **Plugins → Installed → Msgbox → Automations → Msgbox bridge**，确认状态是 **Running**。如果 sidecar 是停用状态，在这里打开。
 3. 运行 `msgbox hosts`，`antigravity-bridge` 应为在线；`msgbox list --host antigravity` 能列出会话。
 
 App 要一直开着：关掉后桥离线，再打开会自动恢复。
 
 可选：装了 Antigravity 的 `agy` 命令行时，可以先用 `agy plugin validate <仓库目录>\antigravity-bridge` 校验插件。
 
-更新：重新复制目录，再在上面那一页点 **Restart**。
+更新：重新复制目录，再【要你做】在上面那一页点 **Restart**。
 
 卸载：删掉 `%USERPROFILE%\.gemini\config\plugins\msgbox-bridge`。
 

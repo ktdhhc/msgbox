@@ -8,6 +8,8 @@
 
 前提：hub 已启动（见主 README「[启动 hub](../README.md#1-启动-hub)」）；装了 Claude 桌面端和 `claude` 命令行。
 
+标了【要你做】的步骤要你在界面里操作，其他步骤可以交给能在这台电脑上执行命令的 agent（管理页「接入」页能复制现成的提示词）。
+
 1. 在终端里安装插件：
 
    ```powershell
@@ -15,12 +17,12 @@
    claude plugin install msgbox-claude-bridge@msgbox-claude --scope user
    ```
 
-2. 已开的会话执行一次 `/reload-plugins`，新开的会话自动加载。
-3. 单独开一个会话当值班会话，起个明确的名字（例如“msgbox 值班”），在里面输入 `/msgbox-duty`，保持它开着、平时空闲。选哪个模型都行。`/msgbox-duty off` 取消。
+2. 【要你做】已开的会话执行一次 `/reload-plugins`，新开的会话自动加载。
+3. 【要你做】单独开一个会话当值班会话，起个明确的名字（例如“msgbox 值班”），在里面输入 `/msgbox-duty`，保持它开着、平时空闲。选哪个模型都行。`/msgbox-duty off` 取消。
 4. 在 `~/.claude/settings.json` 的 `permissions.allow` 里加入 `mcp__ccd_session_mgmt__get_session`（只读）。不加的话，处在“每步都问”或计划模式的会话认不出自己，回报里不带会话引用。
 5. 运行 `msgbox hosts`，`claude-bridge`（值班会话）和 `claude-events`（各会话的事件）应为在线。
 
-更新：`claude plugin marketplace update msgbox-claude`，再在会话里 `/reload-plugins`。
+更新：`claude plugin marketplace update msgbox-claude`，再【要你做】在会话里 `/reload-plugins`。
 
 卸载：
 

@@ -136,6 +136,8 @@ function migrateSubscriptions(db) {
   // 0.4.0：动作级能力与事件能力（握手 actions / events；旧桥没有为 null，按宿主给默认）。
   if (!b.includes('actions')) db.exec('ALTER TABLE bridges ADD COLUMN actions TEXT');
   if (!b.includes('events')) db.exec('ALTER TABLE bridges ADD COLUMN events TEXT');
+  // 插件报的可切权限档位（dsh 等）：管理页「接入」显示用。
+  if (!b.includes('modes')) db.exec('ALTER TABLE bridges ADD COLUMN modes TEXT');
   // 0.4.0 去角色：发送方地址（会话 / webhook / user），防死循环的对话链与跳数。
   if (!t.includes('fromAddr')) db.exec('ALTER TABLE tasks ADD COLUMN fromAddr TEXT');
   if (!t.includes('chainId')) db.exec('ALTER TABLE tasks ADD COLUMN chainId TEXT');
@@ -615,12 +617,12 @@ export class Store {
   // ---- bridges ------------------------------------------------------------
   upsertBridge({
     bridgeId, host, version = null, capabilities = null, sessions = null, role = null,
-    actions = null, events = null, now = Date.now(),
+    actions = null, events = null, modes = null, now = Date.now(),
   }) {
     this.db
       .prepare(
-        `INSERT INTO bridges (bridgeId, host, version, capabilities, sessions, role, actions, events, lastSeen, online)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+        `INSERT INTO bridges (bridgeId, host, version, capabilities, sessions, role, actions, events, modes, lastSeen, online)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
          ON CONFLICT(bridgeId) DO UPDATE SET
            host = excluded.host,
            version = excluded.version,
@@ -629,6 +631,7 @@ export class Store {
            role = excluded.role,
            actions = excluded.actions,
            events = excluded.events,
+           modes = excluded.modes,
            lastSeen = excluded.lastSeen,
            online = 1`,
       )
@@ -641,6 +644,7 @@ export class Store {
         role,
         actions == null ? null : JSON.stringify(actions),
         events == null ? null : JSON.stringify(events),
+        modes == null ? null : JSON.stringify(modes),
         now,
       );
     return this.getBridge(bridgeId);
@@ -659,6 +663,7 @@ export class Store {
       role: row.role ?? null,
       actions: parseJson(row.actions, null),
       events: parseJson(row.events, null),
+      modes: parseJson(row.modes, null),
       hostPid: row.hostPid ?? null,
       hostStartedAt: row.hostStartedAt ?? null,
       lastSeen: row.lastSeen,
@@ -695,6 +700,8 @@ export class Store {
         role: row.role ?? null,
         actions: parseJson(row.actions, null),
         events: parseJson(row.events, null),
+        modes: parseJson(row.modes, null),
+        hostStartedAt: row.hostStartedAt ?? null,
         lastSeen: row.lastSeen,
         online: Boolean(row.online),
       }));
@@ -709,6 +716,13 @@ export class Store {
       )
       .all(STATUS.QUEUED, now - olderThanMs, now)
       .map((r) => ({ host: r.host, queued: Number(r.queued), oldestAt: Number(r.oldestAt) }));
+  }
+
+  /** 管理页「测一下」没等到桥领走的任务：还在排队就作废，不留到桥上线后再执行。 */
+  expireQueuedTask(taskId, { now = Date.now() } = {}) {
+    return this.db
+      .prepare('UPDATE tasks SET status = ?, finishedAt = ? WHERE taskId = ? AND status = ?')
+      .run(STATUS.EXPIRED, now, taskId, STATUS.QUEUED).changes > 0;
   }
 
   markBridgesOffline({ now = Date.now(), timeoutMs } = {}) {
