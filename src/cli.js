@@ -77,6 +77,10 @@ function defaultAgentSession() {
   // 新接的宿主不用再改 CLI。下面几种是已有宿主自带的环境变量。
   const g = process.env.MSGBOX_SESSION;
   if (typeof g === 'string' && isSessionAddress(g)) return g;
+  // Codex 给 agent 运行的命令设 CODEX_THREAD_ID（会话 id）。放在别的宿主前面：Codex 若是从
+  // 别的宿主里启动的，那边的变量会一路继承下来，最里层的 Codex 才是真正的发送方。
+  const x = process.env.CODEX_THREAD_ID;
+  if (typeof x === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(x)) return `codex:${x}`;
   const z = process.env.ZCODE_SESSION_ID;
   if (typeof z === 'string' && /^sess_[A-Za-z0-9-]{1,100}$/.test(z)) return `zcode:${z}`;
   // DeepSeek Harness（dsh 插件）给 agent 的命令设 DSH_SESSION_ID。

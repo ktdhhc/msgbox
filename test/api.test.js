@@ -246,7 +246,7 @@ test('02.1 /api/hosts 报告桥能力与在线情况', async () => {
     const empty = await api(ctx, '/api/hosts', { method: 'GET' });
     assert.deepEqual(empty.body.hosts, []);
     // 宿主表总列出已知宿主，没桥时按默认能力。
-    assert.deepEqual(empty.body.table.map((h) => h.host), ['zcode', 'claude', 'dsh', 'antigravity', 'webhook']);
+    assert.deepEqual(empty.body.table.map((h) => h.host), ['zcode', 'claude', 'dsh', 'antigravity', 'codex', 'webhook']);
     assert.ok(!empty.body.table.find((h) => h.host === 'claude').actions.includes('create'));
 
     const bridge = startFakeBridge({

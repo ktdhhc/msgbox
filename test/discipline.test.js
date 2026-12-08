@@ -26,6 +26,7 @@ const COPIES = [
   'claude-bridge/plugins/msgbox-claude-bridge/skills/msgbox/SKILL.md',
   'docs/webhook/skill.md',
   'antigravity-bridge/rules/AGENTS.md',
+  'codex-bridge/skills/msgbox/SKILL.md',
 ];
 
 test('共用纪律逐字出现在插件规则、技能和 webhook 接入方技能里', () => {
