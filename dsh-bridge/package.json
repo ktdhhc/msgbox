@@ -1,0 +1,33 @@
+{
+  "name": "dsh-msgbox",
+  "version": "0.2.1",
+  "description": "msgbox hub bridge for DeepSeek Harness (dsh) Desktop",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "msgbox"
+  ],
+  "type": "module",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "hub.js",
+    "tools.js",
+    "discipline.md",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "engines": {
+    "dsh": ">=0.2.2-0 <0.3.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/bridge.test.js"
+  }
+}
