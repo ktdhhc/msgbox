@@ -247,6 +247,9 @@ function showTab(name) {
   try { sessionStorage.setItem('msgbox.tab', name); } catch { /* 忽略 */ }
   for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.tab === name);
   for (const p of document.querySelectorAll('[data-panel]')) p.hidden = p.dataset.panel !== name;
+  // 接入页自带接入方列表，左侧“各方”栏在这一页收起，只留一个侧栏。
+  document.querySelector('aside.parties').hidden = name === 'connect';
+  document.querySelector('.layout').classList.toggle('solo', name === 'connect');
   if (name === 'connect' && token) { loadConnect(); loadConnectHosts(); }
 }
 

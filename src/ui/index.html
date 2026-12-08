@@ -35,6 +35,7 @@
   main { max-width: 1400px; margin: 0 auto; padding: 16px 20px 60px; display: grid; gap: 18px; }
   /* 各方侧栏 + 内容；窄屏时侧栏叠到上面 */
   .layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 18px; align-items: start; }
+  .layout.solo { grid-template-columns: minmax(0, 1fr); }
   @media (max-width: 860px) {
     .layout { grid-template-columns: minmax(0, 1fr); }
     .layout > aside.parties { position: static; }
