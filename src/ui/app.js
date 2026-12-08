@@ -1366,6 +1366,19 @@ function copyButton(text, label = '复制路径') {
   return b;
 }
 
+// hub 顺带拉起 Codex 桥的状态（config.json 的 companions.codex 开关）。
+function companionRow(c) {
+  const sw = '开关在数据目录 config.json 的 companions.codex（"auto" / true / false），改完重启 hub。';
+  if (c.reason === 'off') return checkRow('info', 'hub 不会顺带拉起桥（已关）。要用就自己运行桥，或把开关改成 true。' + sw);
+  if (c.reason === 'not-installed') return checkRow('info', '没检测到 Codex 插件（技能文件不在），hub 不拉起桥。装好后重启 hub 即可。');
+  if (c.reason === 'missing-script') return checkRow('bad', '仓库里找不到 codex-bridge/bridge/main.mjs，没法拉起桥。');
+  if (c.gaveUp) return checkRow('bad', '桥 10 分钟内连着崩了好几次，hub 不再重启它。看日志 codex-bridge.log，修好后重启 hub。');
+  if (c.running) return checkRow('ok', '桥由 hub 顺带拉起，hub 停它也停' + (c.restarts ? `（已自动重启 ${c.restarts} 次）` : '') + '。');
+  if (c.external) return checkRow('info', '已有一份桥在跑（不是 hub 拉起的），hub 不再起第二份；它停了 hub 会接手。');
+  if (c.reason === 'restarting') return checkRow('warn', '桥退出了，hub 稍后自动重启。');
+  return checkRow('info', 'hub 启动后约 20 秒拉起桥。');
+}
+
 function renderConnectStatus(h, now) {
   const sig = JSON.stringify([h, h.via === 'webhook' ? setup && [setup.urlSet, setup.keySet, setup.urlOrigin, setup.urlHttps, setup.lastTest] : null, Math.floor(Date.now() / 30000)]);
   paint($('cStatus'), sig, () => {
@@ -1411,6 +1424,7 @@ function renderConnectStatus(h, now) {
           smallButton('看更新步骤', () => { setupKind = 'update'; renderConnectPage(); $('cSetupBox').scrollIntoView({ behavior: 'smooth', block: 'start' }); })));
       } else if (c > 0) checks.push(checkRow('info', `装的 ${on.version} 比仓库里的 ${h.repoVersion} 新：本机仓库可能不在最新的分支上。`));
     }
+    if (h.companion) checks.push(companionRow(h.companion));
     const eventsBridge = h.expectedBridges.find((x) => x.kind === 'events');
     if (eventsBridge) {
       const eb = h.bridges.find((b) => b.bridgeId === eventsBridge.bridgeId);

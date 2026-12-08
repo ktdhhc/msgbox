@@ -287,7 +287,8 @@ function cmdUi(conn) {
 // ---- serve（票01 就有；票02 打开 webhook 管线，运行日志只落文件）-----------
 
 async function serve(rest) {
-  const options = { webhook: {} }; // 生产路径启用 webhook；未配置时只记日志不发 POST
+  // 生产路径启用 webhook（未配置时只记日志不发 POST）；companions：顺带拉起 Codex 桥（config.json 可关）。
+  const options = { webhook: {}, companions: true };
   const portIdx = rest.indexOf('--port');
   if (portIdx >= 0 && rest[portIdx + 1] && /^\d+$/.test(rest[portIdx + 1])) {
     options.port = Number(rest[portIdx + 1]);

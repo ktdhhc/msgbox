@@ -2,7 +2,7 @@
 
 把 Codex（桌面端和命令行共用的会话）接进本机 msgbox hub。分两半：
 
-- **桥**（`bridge/`）：一个单独运行的 Node 程序，主动连 hub 领任务，经官方 `codex app-server` 新建会话、往会话里发消息、读会话，一轮做完报给 hub。不改 app-server，也不用 `codex://` 链接。
+- **桥**（`bridge/`）：一个单独的 Node 程序（`msgbox serve` 会顺带拉起它），主动连 hub 领任务，经官方 `codex app-server` 新建会话、往会话里发消息、读会话，一轮做完报给 hub。不改 app-server，也不用 `codex://` 链接。
 - **msgbox MCP 工具**（`mcp/`）：登记进 Codex 的配置，让 Codex 会话能给别的会话发消息、回报、提问、订阅。工具由 Codex 以你本人的身份启动，内部调用 msgbox 命令行。
 
 会话地址是 `codex:<会话 id>`。HTTP 请求只发往本机。
@@ -23,24 +23,22 @@
 
    它经 app-server 官方的写配置接口，在 Codex 的 `config.toml` 里加一段 `[mcp_servers.msgbox]`（工具设为免审批），再把技能复制到 `CODEX_HOME\skills\msgbox`。不会改别的配置项。
 2. 【要你做】完全退出 Codex 桌面端（托盘图标也退掉）再打开，新配置和技能才会加载。
-3. 【要你做】启动桥，和 hub 一样自己开着（不设开机自启）。前台运行：
+3. 【要你做】重启 hub。`msgbox serve` 启动约 20 秒后会顺带拉起桥，hub 停它也停；桥崩了 hub 会自动重启（10 分钟内超过 5 次就不再重启）。不用另开窗口，也不设开机自启。
 
-   ```powershell
-   node <仓库目录>\codex-bridge\bridge\main.mjs
+   开关在数据目录的 `config.json`（`%USERPROFILE%\.msgbox\config.json`，没有就新建）：
+
+   ```json
+   { "companions": { "codex": "auto" } }
    ```
 
-   或后台运行：
+   `"auto"`（缺省）＝装过本插件（`CODEX_HOME\skills\msgbox` 在）才拉起；`true`＝总是拉起；`false`＝不拉起。改完重启 hub。管理页「接入」页的 Codex 详情里能看到桥是不是 hub 拉起的、重启过几次。
 
-   ```powershell
-   Start-Process node -ArgumentList '<仓库目录>\codex-bridge\bridge\main.mjs' -WindowStyle Hidden
-   ```
-
-   不要让 AI 助手在它自己的会话里启动桥，会话结束时会被一起停掉。可以照 hub 的样子做一个桌面快捷方式。
+   不经 hub、自己单独运行也行：`node <仓库目录>\codex-bridge\bridge\main.mjs`。同一时间只会跑一份（`.msgbox\codex-bridge.pid` 记着），已有一份在跑时，hub 不会再起第二份。不要让 AI 助手在它自己的会话里启动桥，会话结束时会被一起停掉。
 4. 运行 `msgbox hosts`，`codex-bridge` 应为在线；`msgbox list --host codex` 能列出会话。在一个 Codex 会话里说“用 msgbox 看看我是谁”，应答出 `codex:<会话 id>`。
 
-更新：桥和 MCP 工具直接用仓库里的文件。【要你做】重启桥；MCP 工具在新开的 Codex 会话里生效。
+更新：桥和 MCP 工具直接用仓库里的文件。【要你做】重启 hub（桥跟着重启）；MCP 工具在新开的 Codex 会话里生效。
 
-卸载：`node <仓库目录>\codex-bridge\install.mjs --uninstall` 去掉那段配置和技能，再停掉桥。
+卸载：`node <仓库目录>\codex-bridge\install.mjs --uninstall` 去掉那段配置和技能；重启 hub 后就不会再拉起桥。
 
 日志在 `%USERPROFILE%\.msgbox\logs\codex-bridge.log`，只记动作名和错误码。
 
@@ -71,7 +69,7 @@ Codex 用 msgbox 的 MCP 工具，不用命令行：`msgbox_send`、`msgbox_noti
 - **桥只看得到自己跑的那几轮**：你在桌面端里亲手跑的轮次，桥不知道在跑、做完也不报；订阅这类会话的“做完”收不到提醒。桥也不上报你在哪亲手输入，所以 hub 不会把转给你的消息送到 Codex 会话里。
 - **桥跑的轮次不能审批**：用 `approvalPolicy=never` 跑，沙箱照旧（一般是 workspace-write）。需要越权的命令直接失败，不会弹审批；也不上报“等审批 / 提问”，不能替你回答审批，不能切权限模式。
 - **命令行在 Codex 沙箱里连不上 hub**：Windows 上 Codex 用单独的低权限用户跑命令，读不到 hub 令牌、也连不上本机端口，所以 Codex 往外发消息只能走 MCP 工具。没装 MCP 工具（或装了没重开桌面端）的会话只能收、不能发。
-- **桥要自己开着**：桥停着时发给 Codex 的任务在 hub 里排队，桥上线后补发。桥跑着的一轮如果桥被关掉，这一轮会跟着中断。
+- **桥跟着 hub**：hub 停着时桥也停，发给 Codex 的任务在 hub 里排队，上线后补发。桥正在跑的一轮会随 hub 停止而中断。
 - 不能聚焦或打开会话，没有系统通知。
 
 ## 测试

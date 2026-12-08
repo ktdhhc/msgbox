@@ -21,7 +21,7 @@ msgbox 在单台 Windows 机器上提供：
 | `hub.json` | `{ port, token }`。首次启动生成 32 字节随机令牌；仅当前用户可读（Windows icacls 去继承）。CLI 与桥都从这里发现连接。 |
 | `msgbox.sqlite` | 任务、事件、桥、关注列表、webhook 发送队列（WAL 模式，跨重启保留）。 |
 | `cli.txt` | 一行本机 CLI 的写法（`node "<仓库>\bin\msgbox.mjs"`），hub 启动时写，不含令牌；插件技能和 webhook 接入方靠它找到命令。 |
-| `config.json`（可选，自己建） | `{ "loop": {…}, "notices": {…} }`：防死循环阈值（`autoMax` 10、`gapMs` 30 分钟、`senderWindowMs` 10 分钟、`senderMax` 20；`pairWindowMs` 15 分钟、`pairMax` 8 只用于宿主原生会话间消息的提醒）与给用户的提醒（`remindMs` 30 分钟、`maxAttempts` 3、`activeWindowMs` 24 小时）。 |
+| `config.json`（可选，自己建） | `{ "loop": {…}, "notices": {…}, "companions": {…} }`：`companions.codex`（`"auto"` 缺省 / `true` / `false`）决定 `msgbox serve` 是否顺带拉起 Codex 桥（见 codex-bridge/README.md）；防死循环阈值（`autoMax` 10、`gapMs` 30 分钟、`senderWindowMs` 10 分钟、`senderMax` 20；`pairWindowMs` 15 分钟、`pairMax` 8 只用于宿主原生会话间消息的提醒）与给用户的提醒（`remindMs` 30 分钟、`maxAttempts` 3、`activeWindowMs` 24 小时）。 |
 | `logs/hub-YYYY-MM-DD.log` | 运行日志：只有动作、引用、耗时、受控错误码。**绝不包含** prompt/会话正文、令牌、webhook URL 与密钥。 |
 
 环境变量：`MSGBOX_DATA_DIR`（运行目录）、`MSGBOX_PORT`（监听端口，默认 47831）。
