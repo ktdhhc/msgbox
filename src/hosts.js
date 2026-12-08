@@ -34,6 +34,12 @@ export const DEFAULT_HOSTS = Object.freeze([
     via: 'bridge',
   }),
   Object.freeze({
+    host: 'antigravity',
+    name: 'Antigravity',
+    aliases: Object.freeze(['antigravity', 'agy']),
+    via: 'bridge',
+  }),
+  Object.freeze({
     host: WEBHOOK,
     name: 'Webhook 接入',
     aliases: Object.freeze(['webhook', 'web hook']),

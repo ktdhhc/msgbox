@@ -17,6 +17,10 @@ test('称呼解析：地址原样；不默认认角色名；用户；只说宿�
   assert.deepEqual(resolveName('claude code'), { host: 'claude' });
   assert.equal(resolveName('施工方'), null);
   assert.deepEqual(resolveName('dsh'), { host: 'dsh' });
+  assert.deepEqual(resolveName('agy'), { host: 'antigravity' });
+  assert.deepEqual(resolveName('Antigravity'), { host: 'antigravity' });
+  assert.equal(displayName('antigravity:conv-1'), 'Antigravity 会话');
+  assert.equal(DEFAULT_HOSTS.find((h) => h.host === 'antigravity').via, 'bridge');
   assert.equal(resolveName('路人'), null);
   assert.equal(resolveName(''), null);
   assert.equal(legacyRoleAddress('dispatcher'), WEBHOOK);

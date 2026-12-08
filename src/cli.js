@@ -82,6 +82,8 @@ function defaultAgentSession() {
   // DeepSeek Harness（dsh 插件）给 agent 的命令设 DSH_SESSION_ID。
   const d = process.env.DSH_SESSION_ID;
   if (typeof d === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(d)) return `dsh:${d}`;
+  const a = process.env.ANTIGRAVITY_CONVERSATION_ID;
+  if (typeof a === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(a)) return `antigravity:${a}`;
   return undefined;
 }
 
