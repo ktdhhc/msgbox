@@ -8,7 +8,7 @@ msgbox 在单台 Windows 机器上提供：
 
 零第三方依赖（Node ≥ 24 内置 `node:http` / `node:sqlite` / `node:test`），ESM 纯 JS。
 
-各宿主插件在 `zcode-bridge/`、`claude-bridge/`、`dsh-bridge/`、`antigravity-bridge/`，接入方法、用法和局限见各自目录下的 README（webhook 接入见 [docs/webhook/README.md](webhook/README.md)）；本文只覆盖 hub 与 CLI。
+各宿主插件在 `zcode-bridge/`、`claude-bridge/`、`dsh-bridge/`、`antigravity-bridge/`、`codex-bridge/`，接入方法、用法和局限见各自目录下的 README（webhook 接入见 [docs/webhook/README.md](webhook/README.md)）；本文只覆盖 hub 与 CLI。
 
 ---
 
@@ -83,7 +83,7 @@ msgbox talks [--session <session>] [--limit <n>]  各方之间的消息记录（
 msgbox ui                                          用默认浏览器打开管理页（链接带令牌，不打印令牌）
 ```
 
-`ask`/`notify` 未给 `--session` 时，若环境变量 `ZCODE_SESSION_ID`（ZCode 给 agent 运行的命令设置）是 `sess_…`，自动补 `--session zcode:<id>`；DeepSeek Harness 用 `DSH_SESSION_ID` 补 `dsh:<id>`；Antigravity 用 `ANTIGRAVITY_CONVERSATION_ID` 补 `antigravity:<id>`；在 Claude Code 桌面端里跑（`CLAUDECODE=1`）则用 `CLAUDE_CODE_HOST_SESSION_ID`（`local_…`）补 `claude:<id>`。hub 靠它去重，也靠它决定回报送给谁（见 §5½“各方直接沟通”）。
+`ask`/`notify` 未给 `--session` 时，若环境变量 `ZCODE_SESSION_ID`（ZCode 给 agent 运行的命令设置）是 `sess_…`，自动补 `--session zcode:<id>`；DeepSeek Harness 用 `DSH_SESSION_ID` 补 `dsh:<id>`；Antigravity 用 `ANTIGRAVITY_CONVERSATION_ID` 补 `antigravity:<id>`；Codex 用 `CODEX_THREAD_ID` 补 `codex:<id>`（Codex 沙箱里命令行连不上 hub，实际由 msgbox MCP 工具设 `MSGBOX_SESSION`，见 codex-bridge/README.md）；在 Claude Code 桌面端里跑（`CLAUDECODE=1`）则用 `CLAUDE_CODE_HOST_SESSION_ID`（`local_…`）补 `claude:<id>`。hub 靠它去重，也靠它决定回报送给谁（见 §5½“各方直接沟通”）。
 
 `ask` 与 `notify` 送给谁见 §5½（0.4.0 起不再总是叫醒 webhook 接入方），区别是：`ask` 提问等 webhook 接入方决定，摘要为受控短语；`notify` 汇报状态/定时回调，摘要取调用方内容（先去 Unicode 控制字符，再按码点截前 200 字），内容必填但不会写入日志。两者的 `suggestedAction` 都能用 `msgbox events --since <id-1>` 取回本事件。
 
@@ -219,7 +219,7 @@ msgbox := node "<本机 CLI 路径>"
 
 ### 发送方与回报送给谁（从哪来回哪去）
 
-- 发送方：会话里运行的 CLI 按 `ZCODE_SESSION_ID` / `DSH_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID` / `CLAUDE_CODE_HOST_SESSION_ID` 自动带上发送方会话（`fromSession`），不能冒充别的会话；`--from` 只收 `webhook` / `用户` 这类名字，认不出报 `invalid-input`；都没有按 `webhook`。
+- 发送方：会话里运行的 CLI 按 `ZCODE_SESSION_ID` / `DSH_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID` / `CODEX_THREAD_ID` / `CLAUDE_CODE_HOST_SESSION_ID` 自动带上发送方会话（`fromSession`），不能冒充别的会话；`--from` 只收 `webhook` / `用户` 这类名字，认不出报 `invalid-input`；都没有按 `webhook`。
 - `notify` / `ask` 写了 `--to`：照写的送（会话地址、webhook、用户或身份名；只说宿主没有会话的如“zcode”报 `invalid-input`；不能送给自己）。
 - 没写 `--to`：看送进这个会话的最近一条转发（24 小时内）是谁发的。是会话 → 作为一条转发送进那个会话（`peerKind` = notify / ask，回执带 `to`、`routedTo`、`taskId`）；是 webhook → 叫醒 webhook 接入方（`agent.notify` / `agent.ask`）；是用户、或没有来处（用户直接在会话里交代的、没带会话的）→ 送“给用户”（回执 `to:"user"`、`noticeId`）。
 

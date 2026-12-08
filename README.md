@@ -28,11 +28,13 @@ flowchart LR
     c["Claude Code 插件<br/>(claude-bridge)"]
     d["DeepSeek Harness 插件<br/>(dsh-bridge)"]
     a["Antigravity 插件<br/>(antigravity-bridge)"]
+    x["Codex 桥 + MCP 工具<br/>(codex-bridge)"]
     ui["管理页 /ui"]
     z <--> hub
     c <--> hub
     d <--> hub
     a <--> hub
+    x <--> hub
     cli --> hub
     ui --> hub
   end
@@ -53,6 +55,7 @@ flowchart LR
 | `claude:local_…` | Claude Code 的一个会话 |
 | `dsh:<id>` | DeepSeek Harness 的一个会话 |
 | `antigravity:<id>` | Antigravity 的一个会话 |
+| `codex:<id>` | Codex 的一个会话 |
 | `webhook` | webhook 接入方（没有会话，经 webhook 叫醒） |
 | `用户`（`user`） | 你的收件箱 |
 
@@ -60,19 +63,19 @@ flowchart LR
 
 ### 接入方式
 
-| | ZCode | Claude Code | DeepSeek Harness | Antigravity | webhook 接入（兜底） |
-|---|---|---|---|---|---|
-| 适用 | ZCode 桌面端 4.0+ | Claude 桌面端（Code） | dsh 桌面端 0.2.x | Antigravity 桌面 App | 不能装插件、或插件不兼容的宿主 |
-| 运行位置 | ZCode 进程里，一份 | 每个打开的 Claude 会话各一份，由**值班会话**转交任务 | dsh 桌面端进程里，一份 | App 托管的 sidecar，一份 | 宿主自己；hub 推 webhook 叫醒它，它在本机执行 `msgbox` 命令 |
-| 列 / 读 / 发消息 / 改标题 | ✅ | ✅ | ✅ | ✅（只读摘要和忙闲） | 用命令操作其他宿主 |
-| 新建会话 | ✅ | ❌ | ✅ | ✅ | — |
-| 插进对方正在跑的这一轮 | ❌ 只能排队 | ❌ 只能排队 | ✅ | 由 App 设置决定 | — |
-| 切权限模式 | ✅ 限插件项目里的会话 | ❌ | ✅ 本机有的档位 | ❌ | — |
-| 打断 | ✅ | ❌ | ✅ | ❌ | — |
-| 上报等审批 / 提问 | ✅ | ✅ 只报类别 | ✅ | ❌ | — |
-| 替你回答审批 | ✅ 限插件项目里的会话 | ❌ | ❌ | ❌ | — |
-| 上报你在哪亲手输入 | ✅ | ✅ | ✅ | ❌ | 执行命令时带 `--user-active` |
-| 说明 | [zcode-bridge](zcode-bridge/README.md) | [claude-bridge](claude-bridge/README.md) | [dsh-bridge](dsh-bridge/README.md) | [antigravity-bridge](antigravity-bridge/README.md) | [docs/webhook](docs/webhook/README.md) |
+| | ZCode | Claude Code | DeepSeek Harness | Antigravity | Codex | webhook 接入（兜底） |
+|---|---|---|---|---|---|---|
+| 适用 | ZCode 桌面端 4.0+ | Claude 桌面端（Code） | dsh 桌面端 0.2.x | Antigravity 桌面 App | Codex 桌面端 / 命令行 0.172+ | 不能装插件、或插件不兼容的宿主 |
+| 运行位置 | ZCode 进程里，一份 | 每个打开的 Claude 会话各一份，由**值班会话**转交任务 | dsh 桌面端进程里，一份 | App 托管的 sidecar，一份 | 单独运行的桥（自己开着），经官方 `codex app-server`；Codex 往外发消息走 MCP 工具 | 宿主自己；hub 推 webhook 叫醒它，它在本机执行 `msgbox` 命令 |
+| 列 / 读 / 发消息 / 改标题 | ✅ | ✅ | ✅ | ✅（只读摘要和忙闲） | ✅（发不进桌面端开着的会话） | 用命令操作其他宿主 |
+| 新建会话 | ✅ | ❌ | ✅ | ✅ | ✅ | — |
+| 插进对方正在跑的这一轮 | ❌ 只能排队 | ❌ 只能排队 | ✅ | 由 App 设置决定 | ✅ 限桥正在跑的那一轮 | — |
+| 切权限模式 | ✅ 限插件项目里的会话 | ❌ | ✅ 本机有的档位 | ❌ | ❌ | — |
+| 打断 | ✅ | ❌ | ✅ | ❌ | ✅ 限桥跑的那一轮 | — |
+| 上报等审批 / 提问 | ✅ | ✅ 只报类别 | ✅ | ❌ | ❌ | — |
+| 替你回答审批 | ✅ 限插件项目里的会话 | ❌ | ❌ | ❌ | ❌ | — |
+| 上报你在哪亲手输入 | ✅ | ✅ | ✅ | ❌ | ❌ | 执行命令时带 `--user-active` |
+| 说明 | [zcode-bridge](zcode-bridge/README.md) | [claude-bridge](claude-bridge/README.md) | [dsh-bridge](dsh-bridge/README.md) | [antigravity-bridge](antigravity-bridge/README.md) | [codex-bridge](codex-bridge/README.md) | [docs/webhook](docs/webhook/README.md) |
 
 各宿主实际能做什么以 `msgbox hosts` 为准：插件握手时声明自己支持的动作，不支持的动作 hub 当场拒绝。每个接入方的完整能力、接入步骤和局限见上表最后一行的说明。
 
@@ -122,6 +125,7 @@ powershell -ExecutionPolicy Bypass -File <仓库目录>\tools\add-to-path.ps1
 | Claude Code | `claude plugin` 命令安装，再开一个会话输入 `/msgbox-duty` 当值班会话 | [claude-bridge/README.md](claude-bridge/README.md) |
 | DeepSeek Harness | 退出桌面端后 `dsh plugin --profile desktop add <仓库目录>\dsh-bridge` | [dsh-bridge/README.md](dsh-bridge/README.md) |
 | Antigravity | 把 `antigravity-bridge` 目录复制进 App 的插件目录，确认 sidecar 在运行 | [antigravity-bridge/README.md](antigravity-bridge/README.md) |
+| Codex | `install.mjs` 登记 MCP 工具，重开桌面端，再自己启动桥 | [codex-bridge/README.md](codex-bridge/README.md) |
 
 #### ZCode
 
@@ -154,6 +158,14 @@ dsh plugin --profile desktop add <仓库目录>\dsh-bridge
 
 把仓库的 `antigravity-bridge` 目录复制到 `%USERPROFILE%\.gemini\config\plugins\msgbox-bridge`。App 会自动发现插件并启动 sidecar。在 **Plugins → Installed → Msgbox → Automations → Msgbox bridge** 确认状态是 **Running**，停用时在这里打开。App 要一直开着。
 
+#### Codex
+
+```powershell
+node <仓库目录>\codex-bridge\install.mjs
+```
+
+然后【要你做】完全退出 Codex 桌面端再打开，并像 hub 一样自己启动桥（`node <仓库目录>\codex-bridge\bridge\main.mjs`，不设开机自启）。PATH 上的 `codex` 要 0.172.0 或更新。
+
 ### 3. 配置 webhook 接入（可选）
 
 给不能装插件的宿主用。运行 `msgbox ui` 打开管理页，在「接入」页签按向导做完，见 [docs/webhook/README.md](docs/webhook/README.md)。
@@ -164,7 +176,7 @@ dsh plugin --profile desktop add <仓库目录>\dsh-bridge
 node <仓库目录>\bin\msgbox.mjs status
 ```
 
-装了哪个插件，对应的 `zcode-bridge`、`claude-bridge` 和 `claude-events`、`dsh-bridge` 或 `antigravity-bridge`，应为 `online:true`。
+装了哪个插件，对应的 `zcode-bridge`、`claude-bridge` 和 `claude-events`、`dsh-bridge`、`antigravity-bridge` 或 `codex-bridge`，应为 `online:true`。
 
 ---
 
@@ -226,6 +238,7 @@ hub 看每个会话这一轮是被什么叫起来的：被别的会话发来的�
 | [`claude-bridge/`](claude-bridge/) | Claude Code 插件（本地市场目录） |
 | [`dsh-bridge/`](dsh-bridge/) | DeepSeek Harness 插件 |
 | [`antigravity-bridge/`](antigravity-bridge/) | Antigravity sidecar 插件、共用纪律与技能 |
+| [`codex-bridge/`](codex-bridge/) | Codex 桥、msgbox MCP 工具、技能与安装脚本 |
 | `test/` | hub 和 CLI 的测试 |
 | [`docs/prompts/hub-discipline.md`](docs/prompts/hub-discipline.md) | 各方共用的沟通纪律 |
 | [`docs/reference.md`](docs/reference.md) | 完整命令、JSON 契约、叫醒规则、启动方式、测试 |
@@ -241,6 +254,7 @@ node --test "test/*.test.js"                  # hub + CLI
 cd zcode-bridge; node --test "test/*.test.js" # ZCode 插件
 cd ..\dsh-bridge; node --test "test/*.test.js" # dsh 插件
 cd ..; node --test antigravity-bridge/test/*.test.mjs # Antigravity 插件
+node --test codex-bridge/test/*.test.mjs       # Codex 插件
 claude plugin validate <仓库目录>\claude-bridge\plugins\msgbox-claude-bridge
 ```
 
@@ -259,7 +273,6 @@ claude plugin validate <仓库目录>\claude-bridge\plugins\msgbox-claude-bridge
 - 只支持 Windows。
 - hub 停着时，宿主报来的事件会丢失（任务不受影响，会排队）。
 - 各宿主做不到的事见各插件 README 的「局限」，例如 Claude Code 不能新建会话、ZCode 发进去的消息只能排队。
-- Codex 暂未接入。
 
 ## 许可证
 

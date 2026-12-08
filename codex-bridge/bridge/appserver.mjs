@@ -33,7 +33,8 @@ export async function openAppServer({
   version = '0.1.0',
 } = {}) {
   const useShell = process.platform === 'win32' && !/\.exe$/i.test(bin);
-  const child = spawnFn(useShell ? `"${bin}"` : bin, ['app-server'], {
+  // 经 shell 时整条命令写成一个字符串（bin 来自本机配置，不是外部输入）。
+  const child = spawnFn(useShell ? `"${bin}" app-server` : bin, useShell ? [] : ['app-server'], {
     shell: useShell, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const events = new EventEmitter();

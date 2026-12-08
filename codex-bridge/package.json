@@ -1,0 +1,16 @@
+{
+  "name": "msgbox-codex-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "msgbox bridge for Codex: drives Codex sessions through the official codex app-server, plus a stdio MCP server that lets Codex message other sessions.",
+  "scripts": {
+    "bridge": "node bridge/main.mjs",
+    "install-codex": "node install.mjs",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}
