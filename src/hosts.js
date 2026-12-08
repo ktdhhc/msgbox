@@ -40,6 +40,12 @@ export const DEFAULT_HOSTS = Object.freeze([
     via: 'bridge',
   }),
   Object.freeze({
+    host: 'codex',
+    name: 'Codex',
+    aliases: Object.freeze(['codex']),
+    via: 'bridge',
+  }),
+  Object.freeze({
     host: WEBHOOK,
     name: 'Webhook 接入',
     aliases: Object.freeze(['webhook', 'web hook']),

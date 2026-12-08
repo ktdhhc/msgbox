@@ -52,15 +52,18 @@ export const PLUGINS = Object.freeze([
     summary: 'App 托管的 sidecar 当桥，App 要一直开着；安装时复制一份插件目录',
     copiesOnInstall: true,
   }),
+  Object.freeze({
+    host: 'codex', dir: 'codex-bridge', pluginName: 'msgbox（MCP 服务）',
+    manifest: 'codex-bridge/package.json',
+    bridges: Object.freeze({ 'codex-bridge': { name: 'Codex 桥', kind: 'main' } }),
+    log: 'codex-bridge.log',
+    summary: '单独运行的桥（像 hub 一样自己开着），经官方 codex app-server 操作会话；Codex 往外发消息走 msgbox MCP 工具，直接用仓库里的文件',
+    copiesOnInstall: false,
+  }),
 ]);
 
 /** 还在设计的接入方：页面上先占一格。 */
-export const PLANNED = Object.freeze([
-  Object.freeze({
-    host: 'codex', name: 'Codex',
-    summary: '计划由 hub 调官方 codex app-server 接入，接入方式还在设计。',
-  }),
-]);
+export const PLANNED = Object.freeze([]);
 
 export function pluginOf(host) {
   return PLUGINS.find((p) => p.host === host) ?? null;

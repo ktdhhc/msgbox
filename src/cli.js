@@ -77,6 +77,10 @@ function defaultAgentSession() {
   // 新接的宿主不用再改 CLI。下面几种是已有宿主自带的环境变量。
   const g = process.env.MSGBOX_SESSION;
   if (typeof g === 'string' && isSessionAddress(g)) return g;
+  // Codex 给 agent 运行的命令设 CODEX_THREAD_ID（会话 id）。放在别的宿主前面：Codex 若是从
+  // 别的宿主里启动的，那边的变量会一路继承下来，最里层的 Codex 才是真正的发送方。
+  const x = process.env.CODEX_THREAD_ID;
+  if (typeof x === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(x)) return `codex:${x}`;
   const z = process.env.ZCODE_SESSION_ID;
   if (typeof z === 'string' && /^sess_[A-Za-z0-9-]{1,100}$/.test(z)) return `zcode:${z}`;
   // DeepSeek Harness（dsh 插件）给 agent 的命令设 DSH_SESSION_ID。
@@ -283,7 +287,8 @@ function cmdUi(conn) {
 // ---- serve（票01 就有；票02 打开 webhook 管线，运行日志只落文件）-----------
 
 async function serve(rest) {
-  const options = { webhook: {} }; // 生产路径启用 webhook；未配置时只记日志不发 POST
+  // 生产路径启用 webhook（未配置时只记日志不发 POST）；companions：顺带拉起 Codex 桥（config.json 可关）。
+  const options = { webhook: {}, companions: true };
   const portIdx = rest.indexOf('--port');
   if (portIdx >= 0 && rest[portIdx + 1] && /^\d+$/.test(rest[portIdx + 1])) {
     options.port = Number(rest[portIdx + 1]);

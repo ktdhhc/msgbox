@@ -55,7 +55,7 @@ test('仓库里每个插件都读得到版本、装法和局限，<仓库目录>
   assert.ok(z.install.includes(REPO_ROOT));
 });
 
-test('/api/connect：桥、版本、可切档位、事件桥、排队、文档和占位的 Codex', async () => {
+test('/api/connect：桥、版本、可切档位、事件桥、排队、文档和 Codex', async () => {
   const ctx = await startHub({ clock: createClock(5_000_000) });
   try {
     await ctx.post('/bridge/hello', {
@@ -89,7 +89,9 @@ test('/api/connect：桥、版本、可切档位、事件桥、排队、文档�
     assert.equal(by.zcode.bridges.length, 0);
     assert.equal(by.webhook.via, 'webhook');
     assert.equal(by.webhook.docs, null);
-    assert.equal(by.codex.via, 'planned');
+    assert.equal(by.codex.via, 'bridge');
+    assert.ok(by.codex.docs.install.includes('install.mjs'));
+    assert.match(by.codex.logPath, /codex-bridge.log$/);
 
     // 侧栏用的宿主表带仓库版本和事件桥标记。
     const o = await get(ctx, '/api/overview?limit=5');

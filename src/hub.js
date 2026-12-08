@@ -22,6 +22,7 @@ import { createWebhook, WEBHOOK_ENV_NAMES } from './webhook.js';
 import { createUserEnvWriter } from './userenv.js';
 import { createNotices, NOTICE_EVENT } from './notices.js';
 import { PLANNED, REPO_ROOT, pluginDocs, pluginOf, repoVersion } from './connect.js';
+import { startCodexCompanion } from './companions.js';
 import {
   DEFAULT_HOSTS, DEFAULT_ACTIONS, DEFAULT_EVENTS, WEBHOOK, USER, hostOf, hostEntry, isAddress, isSessionAddress,
   legacyRoleAddress, resolveName, displayName, splitFooter, withFooter,
@@ -868,6 +869,7 @@ export function createHub(options = {}) {
   }
   let server = null;
   let pumpTimer = null;
+  let companion = null; // msgbox serve 顺带拉起的 Codex 桥（hub 选项 companions）
   let actualPort = requestedPort;
 
   async function persistHubJsonAndProtect() {
@@ -1372,6 +1374,8 @@ export function createHub(options = {}) {
           oldestQueuedAt: queued.get(h.host)?.oldestAt ?? null,
           logPath: plugin?.log ? path.join(dataDir, 'logs', plugin.log) : null,
           docs: plugin ? pluginDocs(plugin, repoRoot) : null,
+          // Codex 桥由 hub 顺带拉起时的状态（开关、在不在跑、重启次数）；没开 companions 时为 null。
+          companion: h.host === 'codex' && companion ? companion.status() : null,
         };
       });
       for (const p of PLANNED) {
@@ -1978,10 +1982,22 @@ export function createHub(options = {}) {
         void notices.tick();
       }, config.webhookPumpIntervalMs);
       if (typeof pumpTimer.unref === 'function') pumpTimer.unref();
+      if (options.companions) {
+        companion = startCodexCompanion({
+          repoRoot: REPO_ROOT, dataDir, fileConfig: fileConfig(dataDir), log,
+          alreadyOnline: () => store.listBridges({ now: config.now() })
+            .some((b) => b.bridgeId === 'codex-bridge' && b.online),
+          ...(options.companionOptions ?? {}),
+        });
+      }
       return { port: actualPort, token };
     },
 
     async stop() {
+      if (companion) {
+        companion.stop();
+        companion = null;
+      }
       if (pumpTimer) {
         clearInterval(pumpTimer);
         pumpTimer = null;
