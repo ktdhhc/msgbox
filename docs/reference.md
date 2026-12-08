@@ -8,7 +8,7 @@ msgbox 在单台 Windows 机器上提供：
 
 零第三方依赖（Node ≥ 24 内置 `node:http` / `node:sqlite` / `node:test`），ESM 纯 JS。
 
-正式的 ZCode 宿主桥插件在 **`msgbox/zcode-bridge/`**（票03 交付）。安装、授权、重启 ZCode 与真机联调步骤由主管提供、用户执行；本 README 只覆盖 hub 与 CLI。
+各宿主插件在 `zcode-bridge/`、`claude-bridge/`、`dsh-bridge/`、`antigravity-bridge/`，安装步骤见仓库根目录 README；本文只覆盖 hub 与 CLI。
 
 ---
 
@@ -316,7 +316,7 @@ node --test "test/*.test.js"
 
 ## 9. 联调入口（正式桥）
 
-正式 ZCode 桥插件位于 `msgbox/zcode-bridge/`（票03）：读 `%USERPROFILE%\.msgbox\hub.json` 连 hub，`hello` 后长轮询领取任务，事件订阅 `ctx.sessions.onDidChangeList`。插件清单声明 `sessions.read`/`sessions.write`/`sessions.fullAccess`（0.2.1 起；`fullAccess` 为 yolo 所需且需用户重新授权；hosts 报告的是清单声明而非已授权状态）。安装目录、插件市场位置、重启 ZCode 与 SELFTEST 会话的操作步骤由主管提供，用户执行。
+正式 ZCode 桥插件位于 `msgbox/zcode-bridge/`：读 `%USERPROFILE%\.msgbox\hub.json` 连 hub，`hello` 后长轮询领取任务，事件订阅 `ctx.sessions.onDidChangeList`。插件清单声明 `sessions.read`/`sessions.write`/`sessions.fullAccess`（0.2.1 起；`fullAccess` 为 yolo 所需且需用户重新授权；hosts 报告的是清单声明而非已授权状态）。安装步骤见仓库根目录 README。
 
 Antigravity 插件位于 `antigravity-bridge/`。复制到 `%USERPROFILE%\.gemini\config\plugins\msgbox-bridge` 后，本机 2.38.0 会自动发现插件、加载 Skills 和 Rules，并启动 sidecar。在 **Plugins → Installed → Msgbox → Automations → Msgbox bridge** 确认 **Running**；仅在已停用时开启，该页面也提供 **Restart**。配置和日志位置见 [插件说明](../antigravity-bridge/README.md)。桥随 App 运行，App 必须保持打开。`msgbox hosts` 应显示 `antigravity` 在线。
 
