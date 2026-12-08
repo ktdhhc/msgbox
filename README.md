@@ -60,25 +60,21 @@ flowchart LR
 
 ### 接入方式
 
-| | ZCode 插件 | Claude Code 插件 | webhook 接入（兜底） |
-|---|---|---|---|
-| 适用 | ZCode 桌面端 4.0+ | Claude 桌面端（Code） | 不能装插件、或插件不兼容的宿主 |
-| 运行位置 | ZCode 应用级插件，一份 | 每个打开的 Claude 会话各一份 | 宿主自己；hub 推 webhook 叫醒它，它在本机执行 `msgbox` 命令 |
-| 谁执行任务 | 插件本身 | 你指定的**值班会话**（`/msgbox-duty`），只转交，不跑模型、不耗额度 | 不接任务，只能被叫醒 |
-| 列 / 读 / 发消息 / 改标题 | ✅ | ✅ | 用命令操作其他宿主 |
-| 新建会话 | ✅ | ❌（桌面端不允许插件新建会话） | — |
-| 列模型、指定模型 | ✅ | ✅ | — |
-| 切换权限模式 | ✅ `build` / `guarded` / `yolo`（限插件项目里的会话） | ❌ | — |
-| 打断 / 打开 / 归档 / 置顶 | ✅ | ❌ | — |
-| 逐条上报审批、替你回答 | ✅（限插件项目里的会话） | 只报“在等审批 / 提问” | — |
-| 系统通知 | ✅ | ❌ | — |
-| 上报你在哪亲手输入 | ✅（不带内容） | ✅（不带内容） | 执行命令时带 `--user-active` |
+| | ZCode | Claude Code | DeepSeek Harness | Antigravity | webhook 接入（兜底） |
+|---|---|---|---|---|---|
+| 适用 | ZCode 桌面端 4.0+ | Claude 桌面端（Code） | dsh 桌面端 0.2.x | Antigravity 桌面 App | 不能装插件、或插件不兼容的宿主 |
+| 运行位置 | ZCode 进程里，一份 | 每个打开的 Claude 会话各一份，由**值班会话**转交任务 | dsh 桌面端进程里，一份 | App 托管的 sidecar，一份 | 宿主自己；hub 推 webhook 叫醒它，它在本机执行 `msgbox` 命令 |
+| 列 / 读 / 发消息 / 改标题 | ✅ | ✅ | ✅ | ✅（只读摘要和忙闲） | 用命令操作其他宿主 |
+| 新建会话 | ✅ | ❌ | ✅ | ✅ | — |
+| 插进对方正在跑的这一轮 | ❌ 只能排队 | ❌ 只能排队 | ✅ | 由 App 设置决定 | — |
+| 切权限模式 | ✅ 限插件项目里的会话 | ❌ | ✅ 本机有的档位 | ❌ | — |
+| 打断 | ✅ | ❌ | ✅ | ❌ | — |
+| 上报等审批 / 提问 | ✅ | ✅ 只报类别 | ✅ | ❌ | — |
+| 替你回答审批 | ✅ 限插件项目里的会话 | ❌ | ❌ | ❌ | — |
+| 上报你在哪亲手输入 | ✅ | ✅ | ✅ | ❌ | 执行命令时带 `--user-active` |
+| 说明 | [zcode-bridge](zcode-bridge/README.md) | [claude-bridge](claude-bridge/README.md) | [dsh-bridge](dsh-bridge/README.md) | [antigravity-bridge](antigravity-bridge/README.md) | [docs/webhook](docs/webhook/README.md) |
 
-各宿主实际能做什么以 `msgbox hosts` 为准：插件握手时声明自己支持的动作，不支持的动作 hub 当场拒绝。
-
-DeepSeek Harness 使用 [dsh 插件](dsh-bridge/README.md)，支持列出会话和项目、列模型、读消息、新建、发消息（可选排队或插进对方正在跑的这一轮）、改名、切权限模式、打断和等待完成，会上报一轮停下、等审批或提问、你亲手输入。替你回答审批、打开 / 归档 / 置顶和系统通知暂未接入。每个 dsh 会话里多出 `msgbox_send` 等工具，dsh 会话里用这些工具，不用命令行。
-
-Antigravity 使用 [sidecar 插件](antigravity-bridge/README.md)，支持列出会话、读摘要与忙闲、新建、发消息、改名、归档、置顶和等待完成。读消息正文、替用户回答审批、打断、切权限模式、改已有会话模型、聚焦会话和系统通知暂未接入。完成提醒依据桥声明的事件能力。
+各宿主实际能做什么以 `msgbox hosts` 为准：插件握手时声明自己支持的动作，不支持的动作 hub 当场拒绝。每个接入方的完整能力、接入步骤和局限见上表最后一行的说明。
 
 ---
 
@@ -89,7 +85,7 @@ Antigravity 使用 [sidecar 插件](antigravity-bridge/README.md)，支持列出
 - Windows 10/11
 - [Node.js](https://nodejs.org/) 24 或更新（用到内置的 `node:sqlite`）
 - 至少一个宿主：ZCode 桌面端 4.0+（插件接口 1.4）、Claude 桌面端（Code）、DeepSeek Harness 桌面端 0.2.x 或 Antigravity
-- Antigravity 用户需运行带 ConversationService 的桌面 App，并在使用桥期间保持 App 打开。
+- 用 Antigravity 时，桌面 App 要一直开着。
 - 可选：一个能收 HTTPS webhook、并能在这台电脑上执行命令的接入方
 
 下面的 `<仓库目录>` 换成你 clone 的位置。
@@ -116,60 +112,22 @@ hub 要在用 msgbox 时一直开着。它**不会开机自启**，需要时手�
 powershell -ExecutionPolicy Bypass -File <仓库目录>\tools\add-to-path.ps1
 ```
 
-### 2. 装 ZCode 插件
+### 2. 装插件
 
-1. 在 ZCode 插件市场里添加本地市场目录 `<仓库目录>\zcode-bridge`。
-2. 安装 **msgbox-bridge**，在授权框里同意。“完全访问”（`yolo` 模式需要）和“系统通知”都要勾上。
-3. 重启 ZCode。
+用哪个宿主就装哪个，各自的步骤在对应的 README 里：
 
-更新：在市场里刷新 `msgbox-local`，再更新插件。ZCode 安装时会复制一份，只改仓库里的源文件不会生效。
+| 宿主 | 怎么装 | 说明 |
+|---|---|---|
+| ZCode | 插件市场添加本地市场目录 `<仓库目录>\zcode-bridge`，安装 msgbox-bridge | [zcode-bridge/README.md](zcode-bridge/README.md) |
+| Claude Code | `claude plugin` 命令安装，再开一个会话输入 `/msgbox-duty` 当值班会话 | [claude-bridge/README.md](claude-bridge/README.md) |
+| DeepSeek Harness | 退出桌面端后 `dsh plugin --profile desktop add <仓库目录>\dsh-bridge` | [dsh-bridge/README.md](dsh-bridge/README.md) |
+| Antigravity | 把 `antigravity-bridge` 目录复制进 App 的插件目录，确认 sidecar 在运行 | [antigravity-bridge/README.md](antigravity-bridge/README.md) |
 
-### 3. 装 Claude Code 插件并指定值班会话
+### 3. 配置 webhook 接入（可选）
 
-```powershell
-claude plugin marketplace add <仓库目录>\claude-bridge
-claude plugin install msgbox-claude-bridge@msgbox-claude --scope user
-```
+给不能装插件的宿主用。运行 `msgbox ui` 打开管理页，在「接入」页签按向导做完，见 [docs/webhook/README.md](docs/webhook/README.md)。
 
-然后：
-
-1. 已开的会话执行 `/reload-plugins`（新开的会话自动加载）。
-2. 单独开一个会话，起个明确的名字（例如“msgbox 值班”），在里面输入 `/msgbox-duty`，保持它开着。它只转交任务、不跑模型，选哪个模型都行。app 重开后值班会话没起来时，其他开着的 Claude 会话会自动唤醒它。
-3. 在 `~/.claude/settings.json` 的 `permissions.allow` 里加入 `mcp__ccd_session_mgmt__get_session`（只读）。不加的话，处在“每步都问”或计划模式的会话认不出自己，回报里不带会话引用。
-
-详见 [claude-bridge/README.md](claude-bridge/README.md)。
-
-### 4. 装 DeepSeek Harness 插件（使用该宿主时）
-
-1. 先完全退出 dsh 桌面端（关窗口只会进托盘，要从托盘退出）。
-2. 运行：
-
-   ```powershell
-   dsh plugin --profile desktop add <仓库目录>\dsh-bridge
-   ```
-
-3. 重新打开桌面端，`msgbox hosts` 里应出现在线的 `dsh-bridge`。
-
-这是链接安装，仓库更新后重启桌面端即可生效。详见 [dsh-bridge/README.md](dsh-bridge/README.md)。
-
-### 5. 装 Antigravity 插件（使用该宿主时）
-
-把仓库的 `antigravity-bridge` 目录复制到 `%USERPROFILE%\.gemini\config\plugins\msgbox-bridge`。本机 2.38.0 会自动发现插件并启动 sidecar。在 **Plugins → Installed → Msgbox → Automations → Msgbox bridge** 检查状态为 **Running**，仅在 sidecar 已停用时开启。插件的 Skills 和 Rules 也会自动加载。详情见 [antigravity-bridge/README.md](antigravity-bridge/README.md)。
-
-插件随 App 运行。App 关闭后桥离线，再打开后自动恢复。运行 `msgbox hosts` 确认 `antigravity` 在线，运行 `msgbox list --host antigravity` 查看会话。Antigravity 会话里的 CLI 通过 `ANTIGRAVITY_CONVERSATION_ID` 自动识别发送方。
-
-### 6. 配置 webhook 接入（可选）
-
-运行 `msgbox ui` 打开管理页，进入「接入」页签，按向导做完：
-
-1. 了解接入方要具备什么：能收 HTTPS webhook、能在这台电脑上执行命令。
-2. 一键复制常驻指令和 msgbox 技能交给接入方；页面同时给出接入方需要放行的那条命令。
-3. 填入接入方给的 webhook 地址和密钥。hub 把它们写进你的用户环境变量（页面只写不读回），一分钟内生效，不用重启 hub。
-4. 点“发测试推送”，页面会显示对方是否收到，接入方会回一句“收到 msgbox 测试”。
-
-不用管理页的手动做法见 [docs/webhook/setup.md](docs/webhook/setup.md)。
-
-### 7. 检查
+### 4. 检查
 
 ```powershell
 node <仓库目录>\bin\msgbox.mjs status
@@ -191,7 +149,7 @@ node <仓库目录>\bin\msgbox.mjs status
 | “把‘前端’指到这个会话” | `msgbox identity 前端 --target 我` |
 | “看看给我的消息” | `msgbox inbox`（管理页“给你的”） |
 | “它俩聊了什么” | `msgbox talks`（每条带第几跳、送没送到、扣没扣下） |
-| “停下那个会话” | `msgbox interrupt <会话>`（仅 ZCode） |
+| “停下那个会话” | `msgbox interrupt <会话>`（ZCode、DeepSeek Harness） |
 | “订阅这个会话，做完叫我” / “别再通知了” | `watch --on done --once` / `unwatch` |
 
 完整命令见 [docs/reference.md](docs/reference.md)，给 webhook 接入方的速查见 [docs/webhook/quickref.md](docs/webhook/quickref.md)。也可以运行 `msgbox ui` 在管理页里看会话、消息记录、收件箱和身份。
@@ -225,7 +183,7 @@ hub 看每个会话这一轮是被什么叫起来的：被别的会话发来的�
 
 ## 更新插件
 
-改了插件之后：Claude 插件运行 `claude plugin marketplace update msgbox-claude` 再 `/reload-plugins`；ZCode 插件在市场里刷新后更新；dsh 插件重启桌面端即可；Antigravity 插件重新复制目录后在插件页点 Restart。
+各插件的更新方法写在各自 README 的「接入方法」里。
 
 ## 目录
 
@@ -269,8 +227,7 @@ claude plugin validate <仓库目录>\claude-bridge\plugins\msgbox-claude-bridge
 
 - 只支持 Windows。
 - hub 停着时，宿主报来的事件会丢失（任务不受影响，会排队）。
-- Claude Code：不能新建会话（需要时在桌面端手动建，再用 `msgbox send` 派活），不能切权限模式，不能打断。
-- ZCode：切模式、逐条审批、替你回答只对插件项目里的会话有效；会话用 ZCode 自带会话工具互发的消息 hub 拦不住，只能在来回过多时提醒你。
+- 各宿主做不到的事见各插件 README 的「局限」，例如 Claude Code 不能新建会话、ZCode 发进去的消息只能排队。
 - Codex 暂未接入。
 
 ## 许可证

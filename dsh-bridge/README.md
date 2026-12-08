@@ -1,41 +1,74 @@
-# dsh-msgbox 0.2.1
+# msgbox DeepSeek Harness 插件（dsh-msgbox）
 
-把 DeepSeek Harness（dsh）桌面端的会话接进本机 msgbox hub（按 0.4.0 的接口写，0.3.x hub 也能连）。
-插件跑在 dsh 桌面端进程里，读 `%USERPROFILE%\.msgbox\hub.json` 主动连 hub，宿主名 `dsh`，会话地址 `dsh:<sessionId>`。
-日志在 `%USERPROFILE%\.msgbox\logs\dsh-bridge.log`（只记动作、错误码和耗时，超过 1 MB 轮转）。
+把 DeepSeek Harness（dsh）桌面端的会话接进本机 msgbox hub。插件跑在 dsh 桌面端进程里，主动连 hub，不开端口。会话地址是 `dsh:<会话 id>`。
 
-命名：dsh 插件包按官方文档和社区惯例用 `dsh-` 前缀，包名、Cordis 插件名都是 `dsh-msgbox`。
-hub 里这座桥的 id 仍叫 `dsh-bridge`，和 `zcode-bridge`、`claude-bridge` 一致。
+适用 dsh 桌面端 0.2.x，已在 0.2.3-alpha.2 上使用。包名按 dsh 社区惯例叫 `dsh-msgbox`；在 `msgbox hosts` 里这座桥叫 `dsh-bridge`。
 
-## 安装（桌面端）
+## 接入方法
 
-1. 先完全退出 dsh 桌面端（关窗口只会进托盘，要从托盘退出，或结束整个进程树）。
-2. `dsh plugin --profile desktop add <本目录的绝对路径>`
-3. 重新打开桌面端。`msgbox hosts` 里应出现在线的 `dsh-bridge 0.2.1`。
+前提：hub 已启动（见主 README「[启动 hub](../README.md#1-启动-hub)」）；装了 dsh 桌面端和 `dsh` 命令行。
 
-升级：本目录 `git pull` 后重启桌面端即可（link 安装，不用重新 add）。
-从旧名 `msgbox-dsh-bridge` 升上来的：退出桌面端后先 `dsh plugin --profile desktop remove msgbox-dsh-bridge`，再按上面装一次。
-卸载：退出桌面端后 `dsh plugin --profile desktop remove dsh-msgbox`。
+1. 先完全退出 dsh 桌面端。关窗口只会进托盘，要从托盘退出。
+2. 安装（链接安装，直接用仓库里的这个目录）：
 
-## hub 能派给 dsh 的动作
+   ```powershell
+   dsh plugin --profile desktop add <仓库目录>\dsh-bridge
+   ```
 
-`list` `projects` `models` `read`（`summary` 缺省 / `messages` / `activity` / `interactions`）`create` `send` `wait`
-`mode` `rename` `interrupt`。握手按本机实际情况声明：`mode` 只声明 `permissionPresets` 里真有的档位
-（build → workspace-write，guarded → auto，要装 Auto 评审插件；yolo → danger-full-access），没有的档位回 `mode-unavailable`。
+3. 重新打开桌面端，运行 `msgbox hosts`，`dsh-bridge` 应为在线。
 
-注意：dsh 没有“每次变更前确认”这一档。build 在工作区内写文件不问，只有写工作区外才弹审批。
+更新：仓库更新后重启桌面端即可，不用重新安装。
 
-## 上报的事件
+卸载：退出桌面端后运行 `dsh plugin --profile desktop remove dsh-msgbox`。
 
-- `session.idle`：一轮停下，带 `background`（子代理 + 后台任务数）。
-- `session.needs_attention`：等审批（带审批 id、工具名、理由摘要）或提问。
-- `user.input`：用户在桌面端亲手输入（msgbox 送进去的、远程访问者的不算），hub 用它决定给用户的消息由哪个会话转告。
-- `peer.message`：dsh 自带的 `session_send_message` 互发，hub 只记下来算进来回次数。
+日志在 `%USERPROFILE%\.msgbox\logs\dsh-bridge.log`，只记动作、错误码和耗时，超过 1 MB 轮转。
 
-## 给模型的工具
+## 使用方法
 
-每个 dsh 会话里多出 `msgbox_send` `msgbox_notify` `msgbox_ask` `msgbox_list` `msgbox_watch` `msgbox_ack` `msgbox_hosts`，
-系统提示词里多一节共用沟通纪律（`discipline.md`，两行标记之间与 `docs/prompts/hub-discipline.md` 逐字一致）。
-发送方一律是调用工具的会话（子代理算到它的主会话），模型不能自己填。
+每个 dsh 会话里多出 7 个工具，系统提示词里多一节各方共用的[沟通纪律](../docs/prompts/hub-discipline.md)。在会话里用自然语言说即可，例如“发给 ZCode 那个会话让它改，改完回报”“做完告诉我”。写操作 agent 会先问你。
 
-dsh 会话里不要用 msgbox 命令行：命令行认不出 dsh 会话。
+| 工具 | 用途 |
+|---|---|
+| `msgbox_send` | 给别的会话发消息，对方的回报送回本会话；可选排队或插进对方正在跑的这一轮 |
+| `msgbox_list` | 列出某个宿主的会话，找要发给谁 |
+| `msgbox_notify` / `msgbox_ask` | 回报 / 提问，缺省回给最近给本会话发消息的一方，没有来处就进你的收件箱 |
+| `msgbox_watch` | 订阅某个会话做完或等审批时提醒谁 |
+| `msgbox_ack` | 把 hub 转来给你的消息原话转告后确认 |
+| `msgbox_hosts` | 看各宿主在不在线、能做什么 |
+
+在 dsh 会话里用这些工具，不要用 `msgbox` 命令行。发送方一律是调用工具的会话（子代理算到它的主会话），模型不能自己填。
+
+别的会话或 webhook 接入方能对 dsh 会话做的事：
+
+| 动作 | 说明 |
+|---|---|
+| 列会话、列项目、列模型 | |
+| 读 | 摘要、消息、活动、待处理的审批和提问 |
+| 新建会话 | 不限项目，可指定模型和权限模式 |
+| 发消息 | 缺省排队；`--delivery steer` 插进对方正在跑的这一轮，让它不停下就改方向 |
+| 切权限模式 | 见下表 |
+| 改标题、打断、等完成 | |
+
+| msgbox 档位 | dsh 档位 |
+|---|---|
+| `build` | workspace-write |
+| `guarded` | auto（要装 dsh 的 Auto 评审插件） |
+| `yolo` | danger-full-access |
+
+插件会上报：一轮停下（带子代理和后台任务数）、等审批（带工具名和理由摘要）或提问、你在桌面端亲手输入（不带内容，msgbox 送进去的不算）、会话之间用 dsh 自带工具互发的消息（只记数，不带内容）。
+
+## 局限
+
+- **不能替你回答审批或提问**：dsh 没有给插件回答审批的公开入口。
+- 不能打开、归档、置顶会话，没有系统通知。
+- 切权限模式只认本机 dsh 实际有的档位，没有的回 `mode-unavailable`（例如没装 Auto 评审插件时没有 `guarded`）。
+- dsh 没有“每次变更前确认”这一档：`build` 在工作区内写文件不问，只有写工作区外才弹审批。
+- 会话之间用 dsh 自带的会话互发工具发的消息，hub 拦不住，只能在来回太多时提醒你。
+- dsh 本身还是预览版，接口可能变，升级 dsh 后如果插件不在线，先看日志。
+
+## 测试
+
+```powershell
+cd <仓库目录>\dsh-bridge
+node --test "test/*.test.js"
+```
