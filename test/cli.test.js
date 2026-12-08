@@ -821,6 +821,30 @@ test('02.2 watch / unwatch / events / ask 输出契约正确', async () => {
     evs = env.ctx.hub.listEvents();
     assert.equal(evs[evs.length - 1].sessionRef, 'dsh:d-42');
 
+    // 通用：任何宿主的插件设 MSGBOX_SESSION=<宿主>:<id>（新宿主不用改 CLI）；优先于宿主自带变量，非法值忽略。
+    const gn = await runCli(['notify', 'GN-MARKER'],
+      { dataDir: env.dataDir, extraEnv: { MSGBOX_SESSION: 'codex:t-9', ZCODE_SESSION_ID: 'sess_abc-123' } });
+    assert.equal(gn.code, 0);
+    evs = env.ctx.hub.listEvents();
+    assert.equal(evs[evs.length - 1].sessionRef, 'codex:t-9');
+    await runCli(['notify', 'GN-MARKER2'], { dataDir: env.dataDir, extraEnv: { MSGBOX_SESSION: 'no colon' } });
+    evs = env.ctx.hub.listEvents();
+    assert.equal(evs[evs.length - 1].sessionRef, null);
+
+    const agyEnv = { ANTIGRAVITY_CONVERSATION_ID: 'conv-42' };
+    const an = await runCli(['notify', 'AN-MARKER'], { dataDir: env.dataDir, extraEnv: agyEnv });
+    assert.equal(an.code, 0);
+    evs = env.ctx.hub.listEvents();
+    assert.equal(evs[evs.length - 1].sessionRef, 'antigravity:conv-42');
+    const agyBad = await runCli(['notify', 'AN-BAD'], {
+      dataDir: env.dataDir, extraEnv: { ANTIGRAVITY_CONVERSATION_ID: '../evil' },
+    });
+    assert.equal(agyBad.code, 0);
+    evs = env.ctx.hub.listEvents();
+    assert.equal(evs[evs.length - 1].sessionRef, null);
+    const agyWhoami = parseSingleJson(await runCli(['whoami'], { dataDir: env.dataDir, extraEnv: agyEnv }));
+    assert.equal(agyWhoami.you.address, 'antigravity:conv-42');
+
     // Claude Code 桌面端里跑：会话取 CLAUDE_CODE_HOST_SESSION_ID（local_…）；--to 写 webhook。
     const claudeEnv = { CLAUDECODE: '1', CLAUDE_CODE_HOST_SESSION_ID: 'local_abc-1' };
     const cn = await runCli(['notify', 'CN-MARKER', '--to', 'webhook'], { dataDir: env.dataDir, extraEnv: claudeEnv });
@@ -837,6 +861,11 @@ test('02.2 watch / unwatch / events / ask 输出契约正确', async () => {
     const fwd = env.ctx.hub.store.recentForwards({ limit: 1 })[0];
     assert.equal(fwd.fromRole, 'pm');
     assert.equal(fwd.fromSession, 'claude:local_abc-1');
+    const agySend = await runCli(['send', 'zcode:s7', '--prompt', 'FROM-AGY'], {
+      dataDir: env.dataDir, extraEnv: agyEnv,
+    });
+    assert.equal(agySend.code, 0);
+    assert.equal(env.ctx.hub.store.recentForwards({ limit: 10 }).find((f) => f.fromSession === 'antigravity:conv-42').fromSession, 'antigravity:conv-42');
 
     const uw = await runCli(['unwatch', 'zcode:s1'], { dataDir: env.dataDir });
     assert.equal(uw.code, 0);

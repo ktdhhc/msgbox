@@ -8,7 +8,7 @@ msgbox 在单台 Windows 机器上提供：
 
 零第三方依赖（Node ≥ 24 内置 `node:http` / `node:sqlite` / `node:test`），ESM 纯 JS。
 
-正式的 ZCode 宿主桥插件在 **`msgbox/zcode-bridge/`**（票03 交付）。安装、授权、重启 ZCode 与真机联调步骤由主管提供、用户执行；本 README 只覆盖 hub 与 CLI。
+各宿主插件在 `zcode-bridge/`、`claude-bridge/`、`dsh-bridge/`、`antigravity-bridge/`，安装步骤见仓库根目录 README；本文只覆盖 hub 与 CLI。
 
 ---
 
@@ -53,7 +53,7 @@ msgbox create --host <h> (--prompt <t> | --prompt-file <p> | --prompt -)
             [--notify-on <done,attention>] [--from <webhook|用户>] [--chain <链>] [--no-identity]
             新建会话并提交首条 prompt；--mode 与 --project 互斥
 msgbox send <session> (--prompt <t> | --prompt-file <p> | --prompt -)
-            [--model <id>] [--notify-on <done,attention>] [--from <webhook|用户>] [--chain <链>] [--no-identity]
+            [--model <id>] [--delivery <queue|steer>] [--notify-on <done,attention>] [--from <webhook|用户>] [--chain <链>] [--no-identity]
             续发到已有会话（正文末尾由 hub 附说明，见 §5½）；发送方会话按运行环境自动带上
 msgbox mode <session> <build|guarded|yolo>          切换插件项目会话的权限模式
 msgbox rename <session> --title <新名字>             改会话标题（ZCode 桥 0.3.8+、Claude 桥 0.3.2+）
@@ -83,7 +83,7 @@ msgbox talks [--session <session>] [--limit <n>]  各方之间的消息记录（
 msgbox ui                                          用默认浏览器打开管理页（链接带令牌，不打印令牌）
 ```
 
-`ask`/`notify` 未给 `--session` 时，若环境变量 `ZCODE_SESSION_ID`（ZCode 给 agent 运行的命令设置）是 `sess_…`，自动补 `--session zcode:<id>`；在 Claude Code 桌面端里跑（`CLAUDECODE=1`）则用 `CLAUDE_CODE_HOST_SESSION_ID`（`local_…`）补 `claude:<id>`。hub 靠它去重，也靠它决定回报送给谁（见 §5½“各方直接沟通”）。
+`ask`/`notify` 未给 `--session` 时，若环境变量 `ZCODE_SESSION_ID`（ZCode 给 agent 运行的命令设置）是 `sess_…`，自动补 `--session zcode:<id>`；DeepSeek Harness 用 `DSH_SESSION_ID` 补 `dsh:<id>`；Antigravity 用 `ANTIGRAVITY_CONVERSATION_ID` 补 `antigravity:<id>`；在 Claude Code 桌面端里跑（`CLAUDECODE=1`）则用 `CLAUDE_CODE_HOST_SESSION_ID`（`local_…`）补 `claude:<id>`。hub 靠它去重，也靠它决定回报送给谁（见 §5½“各方直接沟通”）。
 
 `ask` 与 `notify` 送给谁见 §5½（0.4.0 起不再总是叫醒 webhook 接入方），区别是：`ask` 提问等 webhook 接入方决定，摘要为受控短语；`notify` 汇报状态/定时回调，摘要取调用方内容（先去 Unicode 控制字符，再按码点截前 200 字），内容必填但不会写入日志。两者的 `suggestedAction` 都能用 `msgbox events --since <id-1>` 取回本事件。
 
@@ -111,6 +111,8 @@ msgbox send zcode:s1 --prompt "again" --model vendor/glm-4.5-air
 ```
 
 Claude 宿主（桥 0.2.0 起）同样支持 `models --host claude` 与 `send --model <id>`：id 是桌面端模型选择器里的名字（如 `claude-sonnet-5-5`），没有 `/`；`send --model` 先切目标会话的模型（从下一轮起生效）再发消息，切换被拒或 id 无效时不发，回执 `reason` 为 `model-denied` / `model-invalid`。Claude 不支持 `create`，也不支持 `mode`。
+
+**投递方式**（`send --delivery`，API 为 `input.delivery`）：`queue`（缺省）＝对方正忙就排在它当前这一轮后面，各宿主原有行为；`steer`（引导）＝插进对方正在跑的这一轮，不打断它。`steer` 要宿主在握手 `actions` 里声明 `steer`（目前只有 dsh 桥 0.2.1 起），没声明的 hub 当场回 `unsupported-by-host`，不会悄悄改成排队；其他值回 `invalid-input`。对方空闲时两种方式一样，都是立刻开跑。
 
 **权限模式**（`create --mode` 与 `mode` 命令）：三档文案与宿主权限菜单一致——
 
@@ -192,12 +194,15 @@ msgbox wait zcode:s1 --command <commandId> --timeout 30000
 
 ### 地址、宿主表与身份
 
-- 每一方只是一个地址，不默认区分模型或角色：`zcode:sess_…`、`claude:local_…`、`dsh:…`（会话）、`webhook`（webhook 接入方：不能装插件或插件不兼容的宿主走的兜底通用接入，经 webhook 叫醒，没有会话）、`user`（用户收件箱，命令里写“用户”）。宿主表在 `src/hosts.js`：名字、别名、接入方式（bridge / webhook）。0.3.x 的角色名（调度员 / 产品经理 / 施工方）不再默认解析，只在读旧消息、旧记录时认。
+- 每一方只是一个地址，不默认区分模型或角色：`zcode:sess_…`、`claude:local_…`、`dsh:…`、`antigravity:…`（会话）、`webhook`（webhook 接入方：不能装插件或插件不兼容的宿主走的兜底通用接入，经 webhook 叫醒，没有会话）、`user`（用户收件箱，命令里写“用户”）。宿主表在 `src/hosts.js`：名字、别名、接入方式（bridge / webhook）。0.3.x 的角色名（调度员 / 产品经理 / 施工方）不再默认解析，只在读旧消息、旧记录时认。
 - **用户自定义身份**（`identities` 表）：名字、别名、指向（地址、宿主或另一个身份，最多 4 层）、说明。`msgbox identity 前端 --target zcode:sess_x --alias 页面`、`--target 我`（调用方会话）、`--remove`；`GET /api/identities`、`POST /api/identity`。身份优先于宿主表，所以把“前端”指到某个会话后，`--to 前端` 就送那个会话；删掉后这个名字就认不出了。
 - `msgbox whoami`（`GET /api/whoami?host=&session=`）：`you`（地址、宿主、显示名、身份名）、宿主表、身份、`user.lastInput`（用户最近亲手输入的地方）、`cli`。`msgbox hosts`（`GET /api/hosts`）：各桥（含声明的 `actions` / `events`）与宿主表 `table`。
 - **能力声明**：桥在 `/bridge/hello` 带 `actions`（能做的动作）和 `events`（会上报的事件）。没带的旧桥按宿主默认（zcode：projects、models、list、read、create、send、mode、rename、wait；claude：projects、models、list、read、send、rename）。`/api/call` 对宿主没声明的动作当场回 `unsupported-by-host`（400），不再排队后失败；不认识的宿主不拦。`role` 字段 0.4.0 起不再使用（hub 记为 null）。
+- **接新宿主**（如以后的 antigravity、codex）：hub、CLI 和各插件都不写死宿主名单。新宿主的桥用自己的宿主名（短名，字母数字和 `._-`）在 `/bridge/hello` 声明 `actions` / `events`，会话地址写成 `<宿主>:<会话 id>`，就能被列出、发消息、订阅，`msgbox hosts` 里自动出现。可选：`send` 支持插进正在跑的那一轮就在 actions 里加 `steer`；`read` 支持 `activity` 视图（带整数 `background`）hub 会用它复查“暂停等后台”。宿主给 agent 的命令设环境变量 `MSGBOX_SESSION=<宿主>:<会话 id>`，CLI 就能认出发送方会话（ZCode、dsh、Claude 各有自带的变量，也都认）。宿主表里的显示名和别名在 `src/hosts.js` 的默认表里加一行即可，不加时显示宿主名本身。
 
 ### 转发说明 v2
+
+Antigravity 的宿主名是 `antigravity`，显示名 **Antigravity**，别名 `agy`，会话地址为 `antigravity:<conversationId>`。CLI 从 `ANTIGRAVITY_CONVERSATION_ID` 识别本会话的发送方地址。插件安装和 sidecar 启用见 §9。
 
 hub 转发进会话的每条正文（create / send，以及代送的回报、提问、订阅提醒、给用户的转告）末尾附：
 
@@ -214,7 +219,7 @@ msgbox := node "<本机 CLI 路径>"
 
 ### 发送方与回报送给谁（从哪来回哪去）
 
-- 发送方：会话里运行的 CLI 按 `ZCODE_SESSION_ID` / `CLAUDE_CODE_HOST_SESSION_ID` 自动带上发送方会话（`fromSession`），不能冒充别的会话；`--from` 只收 `webhook` / `用户` 这类名字，认不出报 `invalid-input`；都没有按 `webhook`。
+- 发送方：会话里运行的 CLI 按 `ZCODE_SESSION_ID` / `DSH_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID` / `CLAUDE_CODE_HOST_SESSION_ID` 自动带上发送方会话（`fromSession`），不能冒充别的会话；`--from` 只收 `webhook` / `用户` 这类名字，认不出报 `invalid-input`；都没有按 `webhook`。
 - `notify` / `ask` 写了 `--to`：照写的送（会话地址、webhook、用户或身份名；只说宿主没有会话的如“zcode”报 `invalid-input`；不能送给自己）。
 - 没写 `--to`：看送进这个会话的最近一条转发（24 小时内）是谁发的。是会话 → 作为一条转发送进那个会话（`peerKind` = notify / ask，回执带 `to`、`routedTo`、`taskId`）；是 webhook → 叫醒 webhook 接入方（`agent.notify` / `agent.ask`）；是用户、或没有来处（用户直接在会话里交代的、没带会话的）→ 送“给用户”（回执 `to:"user"`、`noticeId`）。
 
@@ -311,7 +316,13 @@ node --test "test/*.test.js"
 
 ## 9. 联调入口（正式桥）
 
-正式 ZCode 桥插件位于 `msgbox/zcode-bridge/`（票03）：读 `%USERPROFILE%\.msgbox\hub.json` 连 hub，`hello` 后长轮询领取任务，事件订阅 `ctx.sessions.onDidChangeList`。插件清单声明 `sessions.read`/`sessions.write`/`sessions.fullAccess`（0.2.1 起；`fullAccess` 为 yolo 所需且需用户重新授权；hosts 报告的是清单声明而非已授权状态）。安装目录、插件市场位置、重启 ZCode 与 SELFTEST 会话的操作步骤由主管提供，用户执行。
+正式 ZCode 桥插件位于 `msgbox/zcode-bridge/`：读 `%USERPROFILE%\.msgbox\hub.json` 连 hub，`hello` 后长轮询领取任务，事件订阅 `ctx.sessions.onDidChangeList`。插件清单声明 `sessions.read`/`sessions.write`/`sessions.fullAccess`（0.2.1 起；`fullAccess` 为 yolo 所需且需用户重新授权；hosts 报告的是清单声明而非已授权状态）。安装步骤见仓库根目录 README。
+
+Antigravity 插件位于 `antigravity-bridge/`。复制到 `%USERPROFILE%\.gemini\config\plugins\msgbox-bridge` 后，本机 2.38.0 会自动发现插件、加载 Skills 和 Rules，并启动 sidecar。在 **Plugins → Installed → Msgbox → Automations → Msgbox bridge** 确认 **Running**；仅在已停用时开启，该页面也提供 **Restart**。配置和日志位置见 [插件说明](../antigravity-bridge/README.md)。桥随 App 运行，App 必须保持打开。`msgbox hosts` 应显示 `antigravity` 在线。
+
+Antigravity 支持 `list`、摘要和忙闲的 `read`、`create`、`send`、`rename`、`archive`、`pin`、`wait`、`models`。`create --project` 对应 `projectId`，`create --model` 透传。`read --messages`、审批回答、打断、切权限模式、修改已有会话模型、聚焦和系统通知均未接入，调用前查看握手声明的能力。消息发送后的完成提醒依赖运行状态变化，具体投递限制以插件说明和真机验收结论为准。
+
+桥通过 sidecar 的 `agentapi send-message --as-user` 发送，投递跟随 App 的 Queued messages 设置。完成事件通过轮询 `runState` 的运行到空闲变化上报。桥仅声明 `events.idle`，用户手动输入与其他会话消息的来源事件暂未接入。
 
 联调时常用的 hub 侧命令序列：
 
@@ -345,7 +356,7 @@ node <仓库目录>\bin\msgbox.mjs serve
 
 以查看为主的网页；“给你的”“已扣下”“身份”“接入”四处可以操作：
 
-- **各方（左侧栏）**：ZCode、Claude Code 的插件在不在线、版本、最后心跳、能做几种动作（悬停看全部），指到它们会话的名字；webhook 接入方（webhook 是否配置、最近一次叫醒）；你（最近在哪个会话输入，给你的消息现在由谁转告）。点一方，会话和事件都只看与它有关的；再点一次取消。窄屏时侧栏叠到上面。
+- **各方（左侧栏）**：各宿主（ZCode、Claude Code、dsh……）的插件在不在线、版本、最后心跳、能做几种动作（悬停看全部），指到它们会话的名字；webhook 接入方（webhook 是否配置、最近一次叫醒）；你（最近在哪个会话输入，给你的消息现在由谁转告）。点一方，会话和事件都只看与它有关的；再点一次取消。窄屏时侧栏叠到上面。
 - **会话**：每个会话现在是在跑、暂停等后台、已停下还是等你处理；订阅了什么；最近一次叫醒结论。点一行只看它的事件。“现在”取两者中较新的：hub 按事件推的阶段（最近一次停下之后又有你的输入、它自己的 notify/ask、或有 create/send/answer 送进去，就算在跑；`/api/session-state` 同样如此，在跑不算停稳），和每 15 秒向在线的桥问一次的实时状态（宿主重新开始跑时不报事件，比如在应用里点了批准，要靠它）。ZCode 的 `listSessions` 状态是上一轮的保存结果、永远不会是“在跑”，所以 ZCode 桥 0.4.3 起用 `onDidChangeList` 的实时状态覆盖它，每行带 `statusSource`（`live` / `saved`）；页面只信 `live`，`saved` 的“空闲”不作数。主 agent 空闲而读不到后台任务数时显示“已停下”，提示里写明后台可能还有任务，不再按更新时间猜。
 - **时间线**：新的在上，混排两类记录。**事件**写明 hub 的结论：叫醒了 webhook 接入方、交给了你，或为什么没叫醒（暂停、没订阅、已去重、合并、推送失败……）。**转发**是经 hub 送进某个会话的消息（create/send、回报、提问、转告）：谁 → 谁、第几跳、正文（不含 `<msgbox_reminder>`，长的可展开）、有没有送到（已送达 / 排队中 / 等回执 / 重试中 / 被扣下 / 已丢弃 / 被拒及原因 / 出错 / 过期）。
 - **给你的**：各方发给你的回报和提问，转告到了哪个会话、第几次；“标为已看到”等于 `msgbox ack`。下面的**已扣下**列出防死循环扣下的消息，可以放行或丢弃。

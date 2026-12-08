@@ -25,9 +25,10 @@ const COPIES = [
   'zcode-bridge/plugins/msgbox-bridge/skills/msgbox-callback/SKILL.md',
   'claude-bridge/plugins/msgbox-claude-bridge/skills/msgbox/SKILL.md',
   'docs/webhook/skill.md',
+  'antigravity-bridge/rules/AGENTS.md',
 ];
 
-test('共用纪律逐字出现在两个插件技能和 webhook 接入方技能里', () => {
+test('共用纪律逐字出现在插件规则、技能和 webhook 接入方技能里', () => {
   const want = block(SOURCE);
   assert.match(want, /## 纪律/);
   assert.match(want, /从哪来回哪去/);

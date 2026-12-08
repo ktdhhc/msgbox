@@ -9,8 +9,9 @@ Claude Code 桌面端插件（hooks 模块），把 Claude 会话接到本机 ms
 - **事件**：主线程每一轮结束报 `session.idle`；审批框或提问框弹出时报 `session.needs_attention`，`data.kind` 为 `approval` 或 `question`（以 `claude-events` 身份上报，会话引用为 `claude:local_…`）。这些事件只有在有人订阅了该会话时才会提醒订阅者（见 msgbox README「叫醒规则」）。
 - **给 agent 的工具**：
   - `msgbox_notify`（汇报）、`msgbox_ask`（提问，答复以后作为新消息回到本会话）：送回最近给本会话发消息的那一方；没有来处（用户直接在本会话里交代的）就进用户收件箱。参数 `to` 可以指定会话、`用户`、`webhook` 或用户起的名字。
-  - `msgbox_send`：直接给 ZCode 会话（`zcode:<id>`）或别的 Claude 会话发消息；对方的回报会送回本会话。
-  - `msgbox_list`（0.3.3+）：列出 zcode / claude 的会话，找 `msgbox_send` 要的会话 id。
+  - `msgbox_send`：直接给别的会话发消息（`<宿主>:<id>`，如 `zcode:…`、`claude:…`、`dsh:…`）；对方的回报会送回本会话。0.4.3 起可选 `delivery`：`queue`（缺省，对方正忙就排队）或 `steer`（插进对方正在跑的这一轮，宿主要声明 steer，目前只有 dsh）。
+  - `msgbox_list`（0.3.3+）：列出某个宿主的会话，找 `msgbox_send` 要的会话 id。
+  - 0.4.2 起这几个工具不再写死宿主名单：能发 / 能列哪些宿主按 hub 的 `/api/hosts`（即 `msgbox hosts`）判断，宿主表里有、且声明了 `send` / `list` 的都行；以后再接新宿主不用改插件。`msgbox_watch` 只校验会话地址格式，订阅交给 hub。
 - **skill**（0.3.3+）：`skills/msgbox/SKILL.md`，讲各方称呼、怎么找会话发消息、回报送到谁、不要找值班会话转发、工具不可用时的命令行写法。
 
 **值班会话**（在某个会话里输入 `/msgbox-duty` 指定，`/msgbox-duty off` 取消）额外以 `claude-bridge` 身份领取 hub 里 `host=claude` 的任务，用桌面端自带的会话工具执行：

@@ -38,6 +38,7 @@
 //  - 0.3.9：代码不变，回调技能补上“回报送到谁”（产品经理直接发来的送回产品经理）与 send。
 //  - 0.3.10：代码不变，回调技能讲清消息末尾 <msgbox_reminder> 的含义（hub 把身份说明缩成两行）。
 //  - 0.3.11：代码不变，回调技能加上订阅（watch --for，一个会话可被多方订阅）与 --kind done/attention 提醒。
+//  - 0.4.5：只改技能：send 的 --delivery queue|steer（引导只对声明了 steer 的宿主有效，目前是 dsh），list 可列 dsh。
 //  - 0.4.4：后台命令按任务 id 对上结束记录（回流轮、TaskStop、TaskOutput 终态），先剔超过 1 小时的；
 //    对不上又不是最近一轮启动的，可能已在会话忙时结束（ZCode 不留痕迹），记 backgroundUnsure、不算在跑。
 //    自动转后台的命令（输出里有任务 id）也计入。rowShapes 改为按 rowId 排序后取最后几行，读 output.display。
@@ -74,7 +75,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.4.4';
+const PLUGIN_VERSION = '0.4.5';
 const SESSION_NOT_FOUND = 'proto.sessionNotFound'; // 宿主冷会话拒收码（0.3.5 实测）
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。

@@ -2,9 +2,9 @@
 
 **让本机的多个 AI 编程助手会话互相发消息、派活、回报。**
 
-msgbox 是一个跑在你自己电脑上的小型消息 hub。装上插件后，ZCode 和 Claude Code（桌面端）里的会话可以直接给彼此发消息、交代任务、做完回报；不能装插件的宿主（例如云端的聊天机器人）可以经 webhook 接进来。hub 负责送达、排队、记录，并防止会话之间无休止地来回。
+msgbox 是一个跑在你自己电脑上的小型消息 hub。装上插件后，ZCode、Claude Code（桌面端）、DeepSeek Harness、Antigravity 等宿主里的会话可以直接给彼此发消息、交代任务、做完回报；不能装插件的宿主（例如云端的聊天机器人）可以经 webhook 接进来。hub 负责送达、排队、记录，并防止会话之间无休止地来回。
 
-> A local, zero-dependency message hub that lets AI coding sessions (ZCode, Claude Code desktop, or anything reachable by webhook) send tasks and reports to each other on one Windows machine. Every party is just an address; there are no fixed roles.
+> A local, zero-dependency message hub that lets AI coding sessions (ZCode, Claude Code desktop, DeepSeek Harness, Antigravity, or anything reachable by webhook) send tasks and reports to each other on one Windows machine. Every party is just an address; there are no fixed roles.
 
 - **不分角色**：hub 不默认区分模型或角色，每个会话只是一个地址。谁派活、谁干活、谁汇总，由你在对话里决定。
 - **从哪来回哪去**：会话回报时不用写收件人，自动回给给它派活的那一方；你直接交代的，就回给你。
@@ -26,9 +26,13 @@ flowchart LR
     cli["msgbox CLI"]
     z["ZCode 插件<br/>(zcode-bridge)"]
     c["Claude Code 插件<br/>(claude-bridge)"]
+    d["DeepSeek Harness 插件<br/>(dsh-bridge)"]
+    a["Antigravity 插件<br/>(antigravity-bridge)"]
     ui["管理页 /ui"]
     z <--> hub
     c <--> hub
+    d <--> hub
+    a <--> hub
     cli --> hub
     ui --> hub
   end
@@ -47,12 +51,14 @@ flowchart LR
 |---|---|
 | `zcode:sess_…` | ZCode 的一个会话 |
 | `claude:local_…` | Claude Code 的一个会话 |
+| `dsh:<id>` | DeepSeek Harness 的一个会话 |
+| `antigravity:<id>` | Antigravity 的一个会话 |
 | `webhook` | webhook 接入方（没有会话，经 webhook 叫醒） |
 | `用户`（`user`） | 你的收件箱 |
 
 可以给任何地址起名字、加别名：`msgbox identity 前端 --target zcode:sess_…`，或在管理页“身份”里改。之后在任何一方说“发给前端”，都指那个会话。
 
-### 三种接入方式
+### 接入方式
 
 | | ZCode 插件 | Claude Code 插件 | webhook 接入（兜底） |
 |---|---|---|---|
@@ -70,6 +76,10 @@ flowchart LR
 
 各宿主实际能做什么以 `msgbox hosts` 为准：插件握手时声明自己支持的动作，不支持的动作 hub 当场拒绝。
 
+DeepSeek Harness 使用 [dsh 插件](dsh-bridge/README.md)，支持列出会话和项目、列模型、读消息、新建、发消息（可选排队或插进对方正在跑的这一轮）、改名、切权限模式、打断和等待完成，会上报一轮停下、等审批或提问、你亲手输入。替你回答审批、打开 / 归档 / 置顶和系统通知暂未接入。每个 dsh 会话里多出 `msgbox_send` 等工具，dsh 会话里用这些工具，不用命令行。
+
+Antigravity 使用 [sidecar 插件](antigravity-bridge/README.md)，支持列出会话、读摘要与忙闲、新建、发消息、改名、归档、置顶和等待完成。读消息正文、替用户回答审批、打断、切权限模式、改已有会话模型、聚焦会话和系统通知暂未接入。完成提醒依据桥声明的事件能力。
+
 ---
 
 ## 安装
@@ -78,7 +88,8 @@ flowchart LR
 
 - Windows 10/11
 - [Node.js](https://nodejs.org/) 24 或更新（用到内置的 `node:sqlite`）
-- 至少一个宿主：ZCode 桌面端 4.0+（插件接口 1.4），或 Claude 桌面端（Code）
+- 至少一个宿主：ZCode 桌面端 4.0+（插件接口 1.4）、Claude 桌面端（Code）、DeepSeek Harness 桌面端 0.2.x 或 Antigravity
+- Antigravity 用户需运行带 ConversationService 的桌面 App，并在使用桥期间保持 App 打开。
 - 可选：一个能收 HTTPS webhook、并能在这台电脑上执行命令的接入方
 
 下面的 `<仓库目录>` 换成你 clone 的位置。
@@ -128,7 +139,26 @@ claude plugin install msgbox-claude-bridge@msgbox-claude --scope user
 
 详见 [claude-bridge/README.md](claude-bridge/README.md)。
 
-### 4. 配置 webhook 接入（可选）
+### 4. 装 DeepSeek Harness 插件（使用该宿主时）
+
+1. 先完全退出 dsh 桌面端（关窗口只会进托盘，要从托盘退出）。
+2. 运行：
+
+   ```powershell
+   dsh plugin --profile desktop add <仓库目录>\dsh-bridge
+   ```
+
+3. 重新打开桌面端，`msgbox hosts` 里应出现在线的 `dsh-bridge`。
+
+这是链接安装，仓库更新后重启桌面端即可生效。详见 [dsh-bridge/README.md](dsh-bridge/README.md)。
+
+### 5. 装 Antigravity 插件（使用该宿主时）
+
+把仓库的 `antigravity-bridge` 目录复制到 `%USERPROFILE%\.gemini\config\plugins\msgbox-bridge`。本机 2.38.0 会自动发现插件并启动 sidecar。在 **Plugins → Installed → Msgbox → Automations → Msgbox bridge** 检查状态为 **Running**，仅在 sidecar 已停用时开启。插件的 Skills 和 Rules 也会自动加载。详情见 [antigravity-bridge/README.md](antigravity-bridge/README.md)。
+
+插件随 App 运行。App 关闭后桥离线，再打开后自动恢复。运行 `msgbox hosts` 确认 `antigravity` 在线，运行 `msgbox list --host antigravity` 查看会话。Antigravity 会话里的 CLI 通过 `ANTIGRAVITY_CONVERSATION_ID` 自动识别发送方。
+
+### 6. 配置 webhook 接入（可选）
 
 运行 `msgbox ui` 打开管理页，进入「接入」页签，按向导做完：
 
@@ -139,13 +169,13 @@ claude plugin install msgbox-claude-bridge@msgbox-claude --scope user
 
 不用管理页的手动做法见 [docs/webhook/setup.md](docs/webhook/setup.md)。
 
-### 5. 检查
+### 7. 检查
 
 ```powershell
 node <仓库目录>\bin\msgbox.mjs status
 ```
 
-装了哪个插件，对应的 `zcode-bridge`，或 `claude-bridge` 和 `claude-events`，应为 `online:true`。
+装了哪个插件，对应的 `zcode-bridge`、`claude-bridge` 和 `claude-events`、`dsh-bridge` 或 `antigravity-bridge`，应为 `online:true`。
 
 ---
 
@@ -195,7 +225,7 @@ hub 看每个会话这一轮是被什么叫起来的：被别的会话发来的�
 
 ## 更新插件
 
-改了插件之后：Claude 插件运行 `claude plugin marketplace update msgbox-claude` 再 `/reload-plugins`；ZCode 插件在市场里刷新后更新。
+改了插件之后：Claude 插件运行 `claude plugin marketplace update msgbox-claude` 再 `/reload-plugins`；ZCode 插件在市场里刷新后更新；dsh 插件重启桌面端即可；Antigravity 插件重新复制目录后在插件页点 Restart。
 
 ## 目录
 
@@ -205,6 +235,8 @@ hub 看每个会话这一轮是被什么叫起来的：被别的会话发来的�
 | `src/ui/` | 管理页（`/ui`） |
 | [`zcode-bridge/`](zcode-bridge/) | ZCode 插件（本地市场目录） |
 | [`claude-bridge/`](claude-bridge/) | Claude Code 插件（本地市场目录） |
+| [`dsh-bridge/`](dsh-bridge/) | DeepSeek Harness 插件 |
+| [`antigravity-bridge/`](antigravity-bridge/) | Antigravity sidecar 插件、共用纪律与技能 |
 | `test/` | hub 和 CLI 的测试 |
 | [`docs/prompts/hub-discipline.md`](docs/prompts/hub-discipline.md) | 各方共用的沟通纪律 |
 | [`docs/reference.md`](docs/reference.md) | 完整命令、JSON 契约、叫醒规则、启动方式、测试 |
@@ -218,6 +250,8 @@ hub 看每个会话这一轮是被什么叫起来的：被别的会话发来的�
 cd <仓库目录>
 node --test "test/*.test.js"                  # hub + CLI
 cd zcode-bridge; node --test "test/*.test.js" # ZCode 插件
+cd ..\dsh-bridge; node --test "test/*.test.js" # dsh 插件
+cd ..; node --test antigravity-bridge/test/*.test.mjs # Antigravity 插件
 claude plugin validate <仓库目录>\claude-bridge\plugins\msgbox-claude-bridge
 ```
 

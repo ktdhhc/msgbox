@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Msgbox bridge",
+  "description": "Connect local Antigravity conversations to msgbox."
+}

@@ -37,6 +37,11 @@ import type { Register } from 'claude-code'
 //   - 0.4.1: no model or role is singled out by default. The party woken by webhook is just the
 //     address `webhook` (the fallback way in for hosts that can't load a plugin); tool texts name
 //     no model.
+//   - 0.4.2: msgbox_send / msgbox_list / msgbox_watch take any host, not just zcode / claude. Which
+//     hosts can send or list comes from the hub (/api/hosts), so a newly connected host (e.g. dsh)
+//     works without a plugin update.
+//   - 0.4.3: msgbox_send takes delivery: queue (default) or steer (into the running turn). Steer
+//     needs the target host to declare the `steer` action (dsh does); the hub refuses it otherwise.
 // The duty session (chosen with /msgbox-duty) also pulls hub tasks for host `claude` and runs them
 // with the desktop's own session tools: list / projects / read / send. Only one copy pulls, so a
 // host-level task never runs in a random session.
@@ -46,7 +51,7 @@ import type { Register } from 'claude-code'
 //
 // Never logs prompts, transcripts or the hub token.
 
-const VERSION = '0.4.1'
+const VERSION = '0.4.3'
 const HOST = 'claude'
 // What the duty session can do for the hub, and what every session reports (0.4.0 hello).
 const DUTY_ACTIONS = ['list', 'projects', 'read', 'send', 'models', 'rename']
@@ -404,25 +409,77 @@ async function askOrNotify($: any, kind: 'ask' | 'notify', text: string, toRaw: 
   }
 }
 
-/** msgbox_send: message another party's session (a ZCode session or another Claude session). */
-async function sendToSession($: any, target: string, text: string, notifyOn: string[] | null = null): Promise<string> {
-  const m = /^(zcode|claude):[A-Za-z0-9_.-]{1,120}$/.exec(target)
-  if (!m) return 'session must look like zcode:<id> or claude:<id>; find it with msgbox_list.'
+// A session address is <host>:<id> for any host the hub knows (same shape the hub accepts).
+// Which hosts exist and what they can do comes from the hub (/api/hosts), not a list here,
+// so a newly connected host works without a plugin update.
+const SESSION_RE = /^([A-Za-z0-9._-]{1,64}):[A-Za-z0-9._:-]{1,120}$/
+const SESSION_HINT = 'session must look like <host>:<id> (e.g. zcode:sess_…, claude:local_…, dsh:session-…); find it with msgbox_list.'
+
+type HostRow = { host: string; online: boolean; actions: string[] }
+
+/** Hosts the hub knows that can be reached through a bridge, with what they can do now. */
+async function hubHosts($: any): Promise<HostRow[]> {
+  const r = await hubPost($, '/api/hosts', undefined)
+  if (Array.isArray(r?.table)) {
+    return (r.table as any[])
+      .filter(h => h && typeof h.host === 'string' && h.via !== 'webhook')
+      .map(h => ({ host: h.host, online: h.online === true, actions: Array.isArray(h.actions) ? h.actions : [] }))
+  }
+  // Hubs before 0.4.0 only answer the bridge list.
+  const byHost = new Map<string, HostRow>()
+  for (const b of (r?.hosts ?? []) as any[]) {
+    if (!b || typeof b.host !== 'string') continue
+    const row = byHost.get(b.host) ?? { host: b.host, online: false, actions: [] }
+    if (b.online) row.online = true
+    for (const a of Array.isArray(b.actions) ? b.actions : []) if (!row.actions.includes(a)) row.actions.push(a)
+    byHost.set(b.host, row)
+  }
+  return [...byHost.values()]
+}
+
+/**
+ * Check that the hub has a host that can run `action`. Returns the host row, or a message for the
+ * model naming the hosts that can.
+ */
+async function hostFor($: any, host: string, action: string): Promise<HostRow | string> {
+  const rows = await hubHosts($)
+  const can = rows.filter(h => h.actions.includes(action))
+  const names = can.map(h => `${h.host}${h.online ? '' : ' (offline)'}`).join(', ') || 'none'
+  const row = rows.find(h => h.host === host)
+  if (!row) return `The hub has no host "${host}". Hosts that can ${action}: ${names}.`
+  if (!row.actions.includes(action)) return `Host "${host}" cannot ${action} through msgbox${row.online ? '' : ' (it is offline)'}. Hosts that can: ${names}.`
+  return row
+}
+
+/** msgbox_send: message another party's session (any host the hub can send to). */
+async function sendToSession($: any, target: string, text: string, notifyOn: string[] | null = null, delivery: string | null = null): Promise<string> {
+  const m = SESSION_RE.exec(target)
+  if (!m) return SESSION_HINT
   if (!text) return 'message is empty.'
   const id = await myLocalId($)
   if (target === `${HOST}:${id}`) return 'That is this session itself.'
   try {
+    const h = await hostFor($, m[1], 'send')
+    if (typeof h === 'string') return h
+    if (delivery === 'steer' && !h.actions.includes('steer')) {
+      return `Host "${m[1]}" cannot steer (put a message into the turn it is running); send without delivery to queue it after that turn.`
+    }
     const r = await hubPost($, '/api/call', {
-      host: m[1], action: 'send', input: { session: target, prompt: text },
+      host: m[1], action: 'send', input: { session: target, prompt: text, ...(delivery ? { delivery } : {}) },
       fromSession: id ? `${HOST}:${id}` : undefined, waitMs: 15000,
       ...(notifyOn ? { notifyOn } : {}),
     })
     const res = r?.result ?? {}
     if (r?.status === 'held') return `Held by the hub's loop guard (${r.heldReason}, hop ${r.hop}); not sent. The user was told and decides (msgbox release / drop ${r.taskId}). Wrap up and report to the user instead of retrying.`
-    if (r?.status === 'pending') return `Queued for ${target} (task ${r.taskId}); the host has not confirmed yet.`
-    if (r?.status === 'done' && (res.status === 'accepted' || res.admission === 'accepted')) {
+    if (r?.status === 'pending') return `Queued for ${target} (task ${r.taskId}); the host has not confirmed yet${h.online ? '' : ` (${m[1]} is offline; the hub sends it when it is back)`}.`
+    // Receipt statuses from the hub protocol (RECEIPT): ZCode / Claude answer accepted; other
+    // bridges (dsh) answer start_now or queued; { accepted: '…' } also counts.
+    const accepted = ['accepted', 'start_now', 'queued'].includes(res.status) || res.admission === 'accepted' || typeof res.accepted === 'string'
+    if (r?.status === 'done' && accepted) {
+      // dsh answers status queued when the session was busy; with steer that means it went into the running turn.
+      const how = res.status !== 'queued' ? '' : res.delivery === 'steer' ? ' into the turn it is running (steer)' : ' (it is busy; queued after its current turn)'
       const sub = notifyOn ? ` This session is subscribed (once) to its ${notifyOn.join(' + ')}.` : ''
-      return `Delivered to ${target}${r?.hop ? ` (hop ${r.hop})` : ''}. Its reply (msgbox notify/ask) comes back to this session as a new message.${sub}`
+      return `Delivered to ${target}${how}${r?.hop ? ` (hop ${r.hop})` : ''}. Its reply (msgbox notify/ask) comes back to this session as a new message.${sub}`
     }
     return `Not delivered to ${target}: ${res.reason ?? r?.errorCode ?? r?.status ?? 'unknown'}.`
   } catch (e) {
@@ -432,14 +489,17 @@ async function sendToSession($: any, target: string, text: string, notifyOn: str
 
 /** msgbox_list: sessions of a host, to find the id msgbox_send needs. */
 async function listSessions($: any, host: string, query: string): Promise<string> {
-  if (host !== 'zcode' && host !== 'claude') return 'host must be zcode (ZCode) or claude (Claude Code).'
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(host)) return 'host must be a host name the hub lists, e.g. zcode, claude or dsh (see `msgbox hosts`).'
   try {
+    const h = await hostFor($, host, 'list')
+    if (typeof h === 'string') return h
+    if (!h.online) return `${host} is offline right now, so its sessions cannot be listed.`
     const input: Record<string, unknown> = { limit: 20 }
     if (query) input.query = query
     const r = await hubPost($, '/api/call', { host, action: 'list', input, waitMs: 15000 })
     if (r?.status !== 'done') return `Could not list ${host} sessions: ${r?.errorCode ?? r?.status ?? 'unknown'}.`
-    // Claude's duty session answers { sessions: [{ session: 'claude:…', … }] }; ZCode passes the
-    // host's own list through.
+    // Claude's duty session and dsh answer { sessions: [{ session: '<host>:…', … }] }; ZCode passes
+    // the host's own list through.
     const res = r.result
     const rows = (Array.isArray(res) ? res : res?.sessions ?? res?.items ?? []) as any[]
     if (rows.length === 0) return `No ${host} sessions${query ? ` matching "${query}"` : ''}.`
@@ -467,13 +527,14 @@ function watchKinds(v: unknown): string[] | null {
   return [...new Set(list)]
 }
 
-const SESSION_RE = /^(zcode|claude):[A-Za-z0-9_.-]{1,120}$/
 const KIND_NAMES: Record<string, string> = { done: '做完', attention: '等审批/提问' }
 
 /** msgbox_watch: subscribe / cancel / list who is reminded when a session stops or waits. */
 async function watch($: any, x: { session?: unknown; action?: unknown; on?: unknown; once?: unknown; for?: unknown }): Promise<string> {
   const session = cleanText(x.session)
-  if (!SESSION_RE.test(session)) return 'session must look like zcode:<id> or claude:<id>; find it with msgbox_list.'
+  // No host check here: a subscription only needs the session's events, which the hub takes from
+  // any host; an offline host's session can still be watched.
+  if (!SESSION_RE.test(session)) return SESSION_HINT
   const action = cleanText(x.action) || 'watch'
   const id = await myLocalId($)
   const me = id ? `${HOST}:${id}` : null
@@ -548,13 +609,14 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'msgbox_send',
       description:
-        'Message another session directly through the local msgbox hub: a ZCode session (zcode:<id>) or another Claude Code session (claude:<id>). Use when the user asks you to send something to a session (by id, or by a name the user defined; check msgbox_list or `msgbox identities`). Their reports (msgbox notify/ask) come back to this session as new messages. The hub counts hops on a back-and-forth chain and holds a message when it runs too long; then stop and report to the user. To reach the webhook party or the user, use msgbox_notify with to.',
+        'Message another session directly through the local msgbox hub: any host the hub can send to, e.g. a ZCode session (zcode:<id>), a DeepSeek Harness session (dsh:<id>) or another Claude Code session (claude:<id>); `msgbox hosts` lists the hosts. Use when the user asks you to send something to a session (by id, or by a name the user defined; check msgbox_list or `msgbox identities`). Their reports (msgbox notify/ask) come back to this session as new messages. The hub counts hops on a back-and-forth chain and holds a message when it runs too long; then stop and report to the user. To reach the webhook party or the user, use msgbox_notify with to.',
       inputSchema: {
         type: 'object',
         properties: {
-          session: { type: 'string', description: 'Target session, e.g. zcode:sess_… (from msgbox_list).' },
+          session: { type: 'string', description: 'Target session, e.g. zcode:sess_… or dsh:session-… (from msgbox_list).' },
           message: { type: 'string', description: 'The full message to put in that session.' },
           notify_on: { type: 'string', description: 'Optional: "done", "attention" or "done,attention" — remind this session (once) when that session finishes its turn / waits for approval. Use it when you hand off work and need to know it finished even if they forget to report.' },
+          delivery: { type: 'string', enum: ['queue', 'steer'], description: 'Optional. "queue" (default): if that session is busy, the message waits until its current turn ends. "steer": put the message into the turn it is running now, so it changes course without stopping. Only hosts that declare steer (currently dsh) accept it; others answer that they cannot. Use steer only when the user asks to redirect or correct running work.' },
         },
         required: ['session', 'message'],
       },
@@ -563,10 +625,10 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'msgbox_list',
       description:
-        'List sessions of ZCode (host "zcode") or Claude Code (host "claude") through the local msgbox hub, to find the session id msgbox_send needs. Optional query filters by title.',
+        'List sessions of a host through the local msgbox hub, to find the session id msgbox_send needs: e.g. host "zcode" (ZCode), "claude" (Claude Code) or "dsh" (DeepSeek Harness), or any other host the hub lists as able to list (`msgbox hosts`); an unknown host gets the list of hosts that can. Optional query filters by title.',
       inputSchema: {
         type: 'object',
-        properties: { host: { type: 'string', enum: ['zcode', 'claude'] }, query: { type: 'string' } },
+        properties: { host: { type: 'string', description: 'Host name, e.g. zcode, claude or dsh.' }, query: { type: 'string' } },
         required: ['host'],
       },
       isDeferred: false,
@@ -574,7 +636,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'msgbox_watch',
       description:
-        'Subscribe to a ZCode (zcode:…) or Claude Code (claude:…) session through the local msgbox hub, so someone is reminded when it finishes a turn (on "done") or waits for approval/an answer (on "attention"). A session can have several subscribers; each is reminded separately: the webhook party by webhook, the user through their inbox, a session by a new message. for: "me" (default, this session), "webhook", "用户", another session id, or a name the user defined — so you can subscribe or cancel on someone else\'s behalf when the user asks. action "unwatch" cancels (for: "all" cancels everyone\'s); "list" shows who is subscribed.',
+        'Subscribe to a session of any host (zcode:…, claude:…, dsh:…) through the local msgbox hub, so someone is reminded when it finishes a turn (on "done") or waits for approval/an answer (on "attention"). A session can have several subscribers; each is reminded separately: the webhook party by webhook, the user through their inbox, a session by a new message. for: "me" (default, this session), "webhook", "用户", another session id, or a name the user defined — so you can subscribe or cancel on someone else\'s behalf when the user asks. action "unwatch" cancels (for: "all" cancels everyone\'s); "list" shows who is subscribed.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -651,13 +713,15 @@ export const register: Register = on => {
   }))
 
   on('tool.call', { tool: 'mcp__msgbox-claude-bridge__msgbox_send' }, async ($, e) => {
-    const x = e as { session?: unknown; message?: unknown; notify_on?: unknown }
+    const x = e as { session?: unknown; message?: unknown; notify_on?: unknown; delivery?: unknown }
     let notifyOn: string[] | null = null
     if (x.notify_on !== undefined && x.notify_on !== null && x.notify_on !== '') {
       notifyOn = watchKinds(x.notify_on)
       if (!notifyOn) return { result: 'notify_on must be done, attention, or done,attention.' }
     }
-    return { result: await sendToSession($, cleanText(x.session), cleanText(x.message).slice(0, 60000), notifyOn) }
+    const delivery = cleanText(x.delivery) || null
+    if (delivery && delivery !== 'queue' && delivery !== 'steer') return { result: 'delivery must be queue or steer.' }
+    return { result: await sendToSession($, cleanText(x.session), cleanText(x.message).slice(0, 60000), notifyOn, delivery) }
   })
 
   on('tool.call', { tool: 'mcp__msgbox-claude-bridge__msgbox_watch' }, async ($, e) => ({

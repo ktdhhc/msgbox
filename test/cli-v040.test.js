@@ -111,12 +111,17 @@ test('会话级动作：旧桥没声明 interrupt 当场拒绝；answer 参数�
     const i = await cli(['interrupt', 'zcode:s1'], e.dir);
     assert.notEqual(i.code, 0);
     assert.equal(i.json.error.code, 'unsupported-by-host');
+    // 旧 ZCode 桥没声明 steer：send --delivery steer 当场拒绝。
+    const s = await cli(['send', 'zcode:s1', '--prompt', 'x', '--delivery', 'steer'], e.dir);
+    assert.equal(s.json.error.code, 'unsupported-by-host');
     for (const args of [
       ['answer', 'zcode:s1'],
       ['answer', 'zcode:s1', '--interaction', 'i1'],
       ['answer', 'zcode:s1', '--interaction', 'i1', '--option', 'a', '--decline'],
       ['interrupt', 'zcode:s1', '--undo'],
       ['open', 'bad session'],
+      ['send', 'zcode:s1', '--prompt', 'x', '--delivery', 'now'],
+      ['create', '--host', 'zcode', '--prompt', 'x', '--delivery', 'steer'],
     ]) {
       const r = await cli(args, e.dir);
       assert.equal(r.json.error.code, 'invalid-input', args.join(' '));

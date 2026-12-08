@@ -109,7 +109,7 @@ function describe(ev) {
     case 'chain.held': return [`一条消息被扣下：${HELD_REASON[d.reason] ?? d.reason ?? ''}（连续第 ${d.hop ?? '?'} 条）`, 'red'];
     case 'bridge.online': return ['桥上线', ''];
     case 'bridge.offline': return ['桥离线', 'red'];
-    case 'host.stuck': return [`${d.host === 'claude' ? 'Claude 值班会话' : d.host === 'zcode' ? 'ZCode 桥' : d.host ?? '宿主'}离线，${d.queued ?? '?'} 条任务排队送不出去`, 'red'];
+    case 'host.stuck': return [`${d.host === 'claude' ? 'Claude 值班会话' : d.host ? hostName(d.host, last || {}) : '宿主'}离线，${d.queued ?? '?'} 条任务排队送不出去`, 'red'];
     default: return [ev.type, ''];
   }
 }
@@ -174,7 +174,7 @@ function hostTag(host) {
   if (!host) return null;
   // 悬停显示用户给这个宿主起的身份名（如果有）。
   const names = (last?.table || []).find((h) => h.host === host)?.identities || [];
-  return el('span', { class: `host ${host}`, title: names.join('、') }, HOST_LABEL[host] || host);
+  return el('span', { class: `host ${host}`, title: names.join('、') }, HOST_LABEL[host] || (last?.table || []).find((h) => h.host === host)?.name || host);
 }
 /** 事件的宿主：有会话按前缀；桥上下线等无会话事件按 data.host。 */
 const eventHost = (e) => hostOf(e.sessionRef) || e.data?.host || null;
@@ -617,7 +617,7 @@ function targetGroups(data) {
 
 function targetHint(value, data) {
   if (!value) return '只是一个称呼，不能用它发消息';
-  if (value === MANUAL) return '填会话地址（如 zcode:sess_…、claude:local_…）、宿主名，或另一个已有的名字';
+  if (value === MANUAL) return '填会话地址（<宿主>:<会话 id>，如 zcode:sess_…、claude:local_…、dsh:session-…）、宿主名，或另一个已有的名字';
   if (value === 'webhook') return data.webhookConfigured ? '发给这个名字 = 交给 webhook 接入方' : '发给这个名字 = 交给 webhook 接入方（现在没接入，只记录）';
   if (value === 'user') return '发给这个名字 = 放进“给你的”，由你最近输入的会话转告';
   if (value.includes(':')) return '发给这个名字 = 送进这个会话';

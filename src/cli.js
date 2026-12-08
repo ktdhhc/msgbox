@@ -27,8 +27,9 @@ import {
   isValidMode,
   isValidTitle,
   parseWatchKinds,
+  SEND_DELIVERIES,
 } from './protocol.js';
-import { resolveName } from './hosts.js';
+import { resolveName, isSessionAddress } from './hosts.js';
 
 const USAGE =
   'msgbox serve | status | hosts | projects --host <h> [--query <q>] | ' +
@@ -36,7 +37,7 @@ const USAGE =
   'list --host <h> [--query <q>] [--project <id>] [--limit <n>] | ' +
   'read <session> [--messages | --activity [--debug]] [--limit <n>] | brief <session> | ' +
   'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] [--notify-on <done,attention>] [--from <地址|身份>] [--no-identity] | ' +
-  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--notify-on <done,attention>] [--from <地址|身份>] [--chain <链>] [--no-identity] | ' +
+  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--delivery <queue|steer>] [--notify-on <done,attention>] [--from <地址|身份>] [--chain <链>] [--no-identity] | ' +
   'mode <session> <build|guarded|yolo> | rename <session> --title <新名字> | ' +
   'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | ' +
   'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
@@ -54,7 +55,7 @@ const FLAG_WITH_VALUE = new Set([
   'port', 'host', 'query', 'project', 'limit', 'model',
   'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session', 'command',
   'on', 'notify-on', 'from', 'title', 'to', 'for',
-  'chain', 'target', 'alias', 'desc', 'interaction', 'option', 'text',
+  'chain', 'target', 'alias', 'desc', 'interaction', 'option', 'text', 'delivery',
 ]);
 const BOOL_FLAGS = new Set([
   'messages', 'once', 'all', 'activity', 'debug', 'no-identity', 'interactions',
@@ -72,11 +73,17 @@ const COMMANDS = Object.freeze([
  * ZCODE_SESSION_ID（sess_…），据此补 `zcode:<id>`，hub 才能与该会话的订阅去重。
  */
 function defaultAgentSession() {
+  // 通用写法：任何宿主的插件都可以给 agent 的命令设 MSGBOX_SESSION=<宿主>:<会话 id>，
+  // 新接的宿主不用再改 CLI。下面几种是已有宿主自带的环境变量。
+  const g = process.env.MSGBOX_SESSION;
+  if (typeof g === 'string' && isSessionAddress(g)) return g;
   const z = process.env.ZCODE_SESSION_ID;
   if (typeof z === 'string' && /^sess_[A-Za-z0-9-]{1,100}$/.test(z)) return `zcode:${z}`;
   // DeepSeek Harness（dsh 插件）给 agent 的命令设 DSH_SESSION_ID。
   const d = process.env.DSH_SESSION_ID;
   if (typeof d === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(d)) return `dsh:${d}`;
+  const a = process.env.ANTIGRAVITY_CONVERSATION_ID;
+  if (typeof a === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(a)) return `antigravity:${a}`;
   return undefined;
 }
 
@@ -512,6 +519,11 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
     // 不按斜杠拆 id；hub/桥负责送宿主 sendToSession.model。
     input.model = flags.model;
   }
+  if (flags.delivery !== undefined) {
+    // 投递方式：queue（缺省）排在对方当前这一轮后面；steer 插进正在跑的这一轮（宿主要声明 steer）。
+    if (action !== 'send' || !SEND_DELIVERIES.includes(flags.delivery)) return emitError(ERRORS.INVALID_INPUT);
+    input.delivery = flags.delivery;
+  }
   if (action === 'models' && flags.query !== undefined) {
     // query 只作为 CLI 侧过滤条件传入，桥仍调用无参 ctx.models.list()。
     input.query = flags.query;
@@ -625,7 +637,8 @@ async function cmdBrief(conn, positional) {
     callHub(conn, {
       method: 'GET', route: `/api/session-state?session=${encodeURIComponent(session)}`, timeoutMs: 10_000,
     }),
-    host === 'zcode' ? read({ view: 'activity', limit: 200 }) : Promise.resolve(null),
+    // activity 视图（后台数、最后一段文字）：不按宿主名判断，谁的桥给出来就用；Claude 没有这个视图，不问。
+    host === 'claude' ? Promise.resolve(null) : read({ view: 'activity', limit: 200 }),
   ]);
   const summaryRes = resultOf(summaryR);
   if (!summaryRes) {
@@ -634,12 +647,14 @@ async function cmdBrief(conn, positional) {
   }
   const summary = summaryRes.summary ?? {};
   const state = stateR.ok ? stateR.body : null;
-  const activity = activityR ? resultOf(activityR) : null;
+  // 桥不认 activity 时可能回别的视图：只有真带 view: 'activity' 的才算。
+  const activityRes = activityR ? resultOf(activityR) : null;
+  const activity = activityRes && activityRes.view === 'activity' ? activityRes : null;
 
   let lastText = activity?.lastText ?? null;
-  if (!activity) {
-    // 旧桥或 Claude：从最近消息里取最后一段有文字的内容。
-    const m = resultOf(await read({ view: 'messages', limit: host === 'zcode' ? 50 : 15 }));
+  if (!lastText) {
+    // activity 没给最后一段文字（旧桥、Claude、dsh 等）：从最近消息里取。
+    const m = resultOf(await read({ view: 'messages', limit: host === 'claude' ? 15 : 50 }));
     if (Array.isArray(m?.messages)) {
       const last = [...m.messages].reverse().find((x) => x && x.role === 'assistant' && String(x.text ?? '').trim());
       if (last) lastText = { text: clipText(last.text, 600), at: null };

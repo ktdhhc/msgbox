@@ -78,8 +78,8 @@ hub 找不到用户最近亲手输入过的会话时，会叫醒你转告。请�
 ## 查
 - hub 和各宿主：`msgbox status`、`msgbox hosts`（每个宿主能做的动作）、`msgbox whoami`（各方、身份、用户最近在哪）
 - 会话现在到哪了（查进展先用它）：`msgbox brief <会话>`；`phase`：`running` 在跑 / `waiting-you` 在等审批或回答 / `paused` 停下等后台任务，不算做完 / `stopped` 真停下了；最后一段文字可能很旧，以 `phase` 和时间为准。
-- 找会话：`msgbox list --host <zcode|claude> [--query <标题关键词>] [--project <项目>]`；读最近消息：`msgbox read <会话> --messages --limit <n>`；ZCode 会话动态：`--activity`；在等什么审批：`--interactions`
-- 列项目 / 模型：`msgbox projects|models --host <zcode|claude> [--query <关键词>]`
+- 找会话：`msgbox list --host <宿主，如 zcode|claude|dsh，见 msgbox hosts> [--query <标题关键词>] [--project <项目>]`；读最近消息：`msgbox read <会话> --messages --limit <n>`；ZCode 会话动态：`--activity`；在等什么审批：`--interactions`
+- 列项目 / 模型：`msgbox projects|models --host <宿主> [--query <关键词>]`
 - 各方之间说了什么：`msgbox talks [--session <会话>]`（`hop` 是第几跳，`delivery` 是送没送到，`held` 是被扣下了）
 - 最近事件：`msgbox events [--since <id>]`；派单回执：`msgbox task <taskId>`；订阅：`msgbox watches`
 -用户想自己看：请用户运行 `msgbox ui` 打开管理页（“给你的”“已扣下”“身份”都在里面）。不要自己转贴页面链接（带令牌）。

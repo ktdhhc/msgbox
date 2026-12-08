@@ -1,6 +1,6 @@
 ---
 name: msgbox
-description: 用 msgbox 和其他各方沟通：给别的 ZCode / Claude 会话直接发消息（msgbox_send，先用 msgbox_list 找会话 id），向发消息的一方或用户回报、提问（msgbox_notify / msgbox_ask），订阅某个会话“做完 / 等审批”时提醒谁（msgbox_watch），把 hub 转来给用户的消息原话转告并确认（msgbox_ack）。消息末尾有 <msgbox_reminder>、用户说“发给某个会话 / 告诉某个名字 / 做完回报 / 盯着它做完告诉我”时用。
+description: 用 msgbox 和其他各方沟通：给别的会话（ZCode、DeepSeek Harness、别的 Claude 会话等，hub 接了哪个宿主都行）直接发消息（msgbox_send，先用 msgbox_list 找会话 id），向发消息的一方或用户回报、提问（msgbox_notify / msgbox_ask），订阅某个会话“做完 / 等审批”时提醒谁（msgbox_watch），把 hub 转来给用户的消息原话转告并确认（msgbox_ack）。消息末尾有 <msgbox_reminder>、用户说“发给某个会话 / 告诉某个名字 / 做完回报 / 盯着它做完告诉我”时用。
 ---
 
 # msgbox（Claude Code）
@@ -54,7 +54,7 @@ msgbox := node "<本机 msgbox CLI 的路径>"
 用插件工具，不用管路径；工具返回的文字会写明实际送到了谁。
 
 - **回报 / 提问**：`msgbox_notify`（汇报，不要求决定）、`msgbox_ask`（等对方决定）。不写 `to` 就回给发消息的一方；`to` 可以写会话 id、`用户`、`webhook`，或用户起的名字。
-- **给会话发消息**：先 `msgbox_list`（`host` 填 `zcode` 或 `claude`，`query` 填标题关键词）找 id。正好一个就用它；好几个列出来请用户选；一个都没有就告诉用户，不要猜。再 `msgbox_send`，`message` 写全，对方看不到你这边的对话。要知道它做完，加 `notify_on: "done"`。
+- **给会话发消息**：先 `msgbox_list`（`host` 填宿主名，如 `zcode`、`claude`、`dsh`，以 `msgbox hosts` 为准；`query` 填标题关键词）找 id。正好一个就用它；好几个列出来请用户选；一个都没有就告诉用户，不要猜。再 `msgbox_send`，`message` 写全，对方看不到你这边的对话。要知道它做完，加 `notify_on: "done"`。用户要你纠正或改变对方正在做的事时，可以加 `delivery: "steer"`，把消息插进它正在跑的这一轮（只有声明了 steer 的宿主能用，目前是 dsh）；缺省 `queue` 是等它这一轮做完再处理。
 - **订阅**：`msgbox_watch`，`for` 可以是 `me`（缺省）、`用户`、`webhook`、会话 id 或用户起的名字；`action` 为 `watch` / `unwatch` / `list`。
 - **转告给用户**：收到 `【给用户的…】` 开头、`--kind user-notice` 的消息，下一次回复用户时原话转告，然后 `msgbox_ack`（`id` 填消息里 `msgbox ack` 后的数字）。
 - 回执 `Held by the hub's loop guard`：消息被扣下了，不要重发，按纪律 5 收口。
