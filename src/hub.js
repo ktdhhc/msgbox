@@ -1985,8 +1985,6 @@ export function createHub(options = {}) {
       if (options.companions) {
         companion = startCodexCompanion({
           repoRoot: REPO_ROOT, dataDir, fileConfig: fileConfig(dataDir), log,
-          alreadyOnline: () => store.listBridges({ now: config.now() })
-            .some((b) => b.bridgeId === 'codex-bridge' && b.online),
           ...(options.companionOptions ?? {}),
         });
       }

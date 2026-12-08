@@ -22,6 +22,23 @@ export function codexHome(env = process.env) {
   return env.CODEX_HOME || path.join(env.USERPROFILE || os.homedir(), '.codex');
 }
 
+/** 数据目录 codex-bridge.pid 记的那份桥还活着吗（桥启动时写、退出时删）。 */
+export function bridgeProcessAlive(dataDir) {
+  let pid;
+  try {
+    pid = Number(fs.readFileSync(path.join(dataDir, 'codex-bridge.pid'), 'utf8').trim());
+  } catch {
+    return false;
+  }
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
 /** 开关取值：auto / on / off。 */
 export function companionMode(fileConfig) {
   const v = fileConfig?.companions?.codex;
@@ -46,8 +63,9 @@ export function codexInstalled(env = process.env) {
 export function startCodexCompanion({
   repoRoot, dataDir, fileConfig = {}, log = () => {}, spawnFn = spawn, env = process.env,
   setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now, node = process.execPath,
-  // 别处已有一份桥连着 hub（例如旧版没有 pid 文件、用户手动起的）就不再起；firstDelayMs 给它重连的时间。
-  alreadyOnline = () => false, firstDelayMs = 20000,
+  // 已有一份桥在跑（pid 文件里的进程还活着）就不再起。不看 hub 里的心跳：hub 刚重启时库里还留着
+  // 上一个 hub 时期的心跳，看着“在线”，其实那份桥已经跟着旧 hub 退出了（2026-12-08 因此每次重启离线 80 秒）。
+  alreadyRunning = () => bridgeProcessAlive(dataDir), firstDelayMs = 2000,
 } = {}) {
   const mode = companionMode(fileConfig);
   const script = path.join(repoRoot, 'codex-bridge', 'bridge', 'main.mjs');
@@ -73,7 +91,7 @@ export function startCodexCompanion({
 
   function launch() {
     if (stopped) return;
-    if (alreadyOnline()) {
+    if (alreadyRunning()) {
       state.external = true;
       state.reason = 'external';
       return schedule(EXTERNAL_RECHECK_MS);

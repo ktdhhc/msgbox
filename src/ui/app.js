@@ -1379,7 +1379,7 @@ function companionRow(c) {
   if (c.running) return checkRow('ok', '桥由 hub 顺带拉起，hub 停它也停' + (c.restarts ? `（已自动重启 ${c.restarts} 次）` : '') + '。');
   if (c.external) return checkRow('info', '已有一份桥在跑（不是 hub 拉起的），hub 不再起第二份；它停了 hub 会接手。');
   if (c.reason === 'restarting') return checkRow('warn', '桥退出了，hub 稍后自动重启。');
-  return checkRow('info', 'hub 启动后约 20 秒拉起桥。');
+  return checkRow('info', 'hub 启动后几秒内拉起桥。');
 }
 
 function renderConnectStatus(h, now) {

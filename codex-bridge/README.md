@@ -23,7 +23,7 @@
 
    它经 app-server 官方的写配置接口，在 Codex 的 `config.toml` 里加一段 `[mcp_servers.msgbox]`（工具设为免审批），再把技能复制到 `CODEX_HOME\skills\msgbox`。不会改别的配置项。
 2. 【要你做】完全退出 Codex 桌面端（托盘图标也退掉）再打开，新配置和技能才会加载。
-3. 【要你做】重启 hub。`msgbox serve` 启动约 20 秒后会顺带拉起桥，hub 停它也停；桥崩了 hub 会自动重启（10 分钟内超过 5 次就不再重启）。不用另开窗口，也不设开机自启。
+3. 【要你做】重启 hub。`msgbox serve` 启动几秒后会顺带拉起桥，hub 停它也停；桥崩了 hub 会自动重启（10 分钟内超过 5 次就不再重启）。不用另开窗口，也不设开机自启。
 
    开关在数据目录的 `config.json`（`%USERPROFILE%\.msgbox\config.json`，没有就新建）：
 

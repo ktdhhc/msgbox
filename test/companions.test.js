@@ -1,17 +1,17 @@
 // companions.test.js — msgbox serve 顺带拉起 Codex 桥：开关、崩溃有限重启、已有一份在跑不起第二份。
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { startCodexCompanion, companionMode, ALREADY_RUNNING_EXIT } from '../src/companions.js';
+import { startCodexCompanion, companionMode, bridgeProcessAlive, ALREADY_RUNNING_EXIT } from '../src/companions.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-function harness({ installed = true, fileConfig = {}, online = () => false } = {}) {
+function harness({ installed = true, fileConfig = {}, running = () => false } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cxh-'));
   if (installed) {
     fs.mkdirSync(path.join(home, 'skills', 'msgbox'), { recursive: true });
@@ -34,7 +34,7 @@ function harness({ installed = true, fileConfig = {}, online = () => false } = {
     setTimer: (fn, ms) => { const h = { fn, ms }; timers.push(h); return h; },
     clearTimer: (h) => { h.cleared = true; },
     now: () => t,
-    alreadyOnline: online,
+    alreadyRunning: running,
   });
   const fire = () => { const h = timers.shift(); assert.ok(h, '应有一个定时器'); if (!h.cleared) h.fn(); return h; };
   return { c, children, timers, fire, advance: (ms) => { t += ms; } };
@@ -57,7 +57,7 @@ test('auto 且没装 Codex 插件：不拉起；关掉时也不拉起', () => {
 
 test('装了就延时拉起；崩了退避重启，10 分钟内超过 5 次就放弃；stop 杀掉子进程', () => {
   const h = harness();
-  assert.equal(h.fire().ms, 20000);
+  assert.equal(h.fire().ms, 2000);
   assert.equal(h.children.length, 1);
   assert.match(h.children[0].args[0], /codex-bridge[\\/]bridge[\\/]main\.mjs$/);
   assert.equal(h.children[0].opts.env.MSGBOX_PARENT_PID, String(process.pid));
@@ -81,7 +81,7 @@ test('装了就延时拉起；崩了退避重启，10 分钟内超过 5 次就�
   assert.equal(g.c.status().running, false);
 });
 
-test('已有一份桥在跑：退出码 3 或 hub 上已在线都不算崩溃，一分钟后再看', () => {
+test('已有一份桥在跑：退出码 3 或 pid 文件里的进程还活着都不算崩溃，一分钟后再看', () => {
   const h = harness();
   h.fire();
   h.children[0].emit('exit', ALREADY_RUNNING_EXIT);
@@ -90,13 +90,27 @@ test('已有一份桥在跑：退出码 3 或 hub 上已在线都不算崩溃，
   assert.equal(h.timers[0].ms, 60000);
 
   let online = true;
-  const o = harness({ online: () => online });
+  const o = harness({ running: () => online });
   o.fire();
   assert.equal(o.children.length, 0);
   assert.equal(o.c.status().reason, 'external');
   online = false;
   o.fire();
   assert.equal(o.children.length, 1);
+});
+
+test('pid 文件：进程活着才算有桥在跑；文件缺失、坏、指向已退出的进程都不算', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cxa-'));
+  assert.equal(bridgeProcessAlive(dir), false);
+  fs.writeFileSync(path.join(dir, 'codex-bridge.pid'), 'junk');
+  assert.equal(bridgeProcessAlive(dir), false);
+  const dead = spawnSync(process.execPath, ['-e', 'process.exit(0)']).pid;
+  fs.writeFileSync(path.join(dir, 'codex-bridge.pid'), String(dead));
+  assert.equal(bridgeProcessAlive(dir), false);
+  const live = spawn(process.execPath, ['-e', 'setTimeout(()=>{},5000)']);
+  fs.writeFileSync(path.join(dir, 'codex-bridge.pid'), String(live.pid));
+  assert.equal(bridgeProcessAlive(dir), true);
+  live.kill();
 });
 
 test('桥防重复：pid 文件里的进程还活着就以退出码 3 退出', () => {
