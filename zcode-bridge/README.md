@@ -8,14 +8,16 @@
 
 前提：hub 已启动，见主 README「[启动 hub](../README.md#1-启动-hub)」。
 
-1. 在 ZCode 插件市场里添加本地市场目录 `<仓库目录>\zcode-bridge`。
-2. 安装 **msgbox-bridge**，在授权框里勾上“完全访问”（切到 `yolo` 模式需要）和“系统通知”。
-3. 重启 ZCode。
+标了【要你做】的步骤要你在界面里操作，其他步骤可以交给能在这台电脑上执行命令的 agent（管理页「接入」页能复制现成的提示词）。
+
+1. 【要你做】在 ZCode 插件市场里添加本地市场目录 `<仓库目录>\zcode-bridge`。
+2. 【要你做】安装 **msgbox-bridge**，在授权框里勾上“完全访问”（切到 `yolo` 模式需要）和“系统通知”。
+3. 【要你做】重启 ZCode。
 4. 运行 `msgbox hosts`，`zcode-bridge` 应为在线。
 
-更新：在市场里刷新 `msgbox-local`，再更新插件。ZCode 安装时会复制一份，只改仓库里的文件不会生效。
+更新：【要你做】在市场里刷新 `msgbox-local`，再更新插件。ZCode 安装时会复制一份，只改仓库里的文件不会生效。
 
-卸载：在 ZCode 插件页卸载 msgbox-bridge。
+卸载：【要你做】在 ZCode 插件页卸载 msgbox-bridge。
 
 ## 使用方法
 

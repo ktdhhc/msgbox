@@ -20,6 +20,7 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; background: var(--bg); color: var(--text);
     font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
   header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px;
@@ -135,7 +136,7 @@
   .alias { display: inline-block; font-size: 12px; padding: 0 6px; border-radius: 4px; background: var(--gray-bg); color: var(--muted); margin: 2px 4px 0 0; }
   button.link { background: none; border: 0; padding: 0 4px; color: var(--blue); font-size: 12px; }
   button.link:hover { text-decoration: underline; }
-  .dot.idle { background: var(--muted); }
+  .dot.idle { background: var(--muted); } .dot.warn { background: var(--amber); }
   .textlink { color: var(--blue); cursor: pointer; }
   .textlink:hover { text-decoration: underline; }
   .host.dsh { color: #2a6fb8; }
@@ -169,6 +170,45 @@
   .pwd { display: flex; gap: 6px; }
   .pwd input { flex: 1; min-width: 0; }
   @media (max-width: 600px) { .step-body { padding-left: 14px; } }
+  /* 接入页：左边各接入方，右边详情；窄屏上下叠 */
+  .connect { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start; }
+  .clist { flex: 1 1 230px; max-width: 290px; display: grid; gap: 8px; }
+  .cdetail { flex: 999 1 520px; min-width: 0; display: grid; gap: 12px; }
+  @media (max-width: 860px) { .clist { max-width: none; } }
+  .citem { text-align: left; display: grid; gap: 2px; width: 100%; padding: 8px 10px; border-radius: 8px; background: var(--panel); }
+  .citem[aria-pressed="true"] { border-color: var(--blue); background: var(--blue-bg); }
+  .citem.planned { border-style: dashed; }
+  .citem .name { font-weight: 600; display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .citem .sub { color: var(--muted); font-size: 12px; }
+  .cbox { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; background: var(--bg); min-width: 0; }
+  .cbox h3 { font-size: 14px; margin: 0 0 8px; }
+  .chead { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+  .chead .big { font-size: 16px; font-weight: 600; }
+  .chead .spacer, .cbar .spacer { flex: 1; }
+  .cbar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 4px; }
+  .cbar h3 { margin: 0; }
+  .seg { display: inline-flex; gap: 4px; }
+  .seg button[aria-pressed="true"] { background: var(--blue); border-color: var(--blue); color: #fff; }
+  @media (prefers-color-scheme: dark) { .seg button[aria-pressed="true"] { color: #10131a; } }
+  .brow { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; padding: 6px 10px; background: var(--panel); border-radius: 6px; margin-bottom: 6px; font-size: 13px; }
+  ul.checks { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; font-size: 13.5px; }
+  ul.checks li { display: flex; gap: 8px; align-items: flex-start; }
+  ul.checks li > span:nth-child(2) { flex: 1; min-width: 0; }
+  .mark { flex: none; width: 20px; height: 20px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 12px; font-weight: 700; }
+  .mark.ok { background: var(--green-bg); color: var(--green); } .mark.warn { background: var(--amber-bg); color: var(--amber); }
+  .mark.bad { background: var(--red-bg); color: var(--red); } .mark.info { background: var(--blue-bg); color: var(--blue); } .mark.off { background: var(--gray-bg); color: var(--muted); }
+  .caps { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px; }
+  .cap { border: 1px solid var(--line); border-radius: 6px; padding: 5px 9px; background: var(--panel); display: grid; gap: 1px; }
+  .cap > span:first-child { display: flex; justify-content: space-between; gap: 8px; align-items: center; font-size: 13px; }
+  .cap .why { font-size: 12px; }
+  .md { font-size: 13.5px; }
+  .md p { margin: 6px 0; } .md ol, .md ul { margin: 6px 0; padding-left: 22px; } .md li { margin: 4px 0; }
+  .md pre { position: relative; background: var(--gray-bg); padding: 8px 10px; border-radius: 6px; font-size: 12.5px; overflow: auto; white-space: pre-wrap; word-break: break-all; margin: 6px 0; }
+  .md pre button { position: absolute; top: 4px; right: 4px; font-size: 12px; padding: 0 8px; }
+  .md code { font-size: 12.5px; background: var(--gray-bg); padding: 1px 5px; border-radius: 4px; word-break: break-all; }
+  .md pre code { background: none; padding: 0; }
+  .host.antigravity { color: #b0476e; } .host.codex { color: var(--muted); }
+  @media (prefers-color-scheme: dark) { .host.antigravity { color: #f29bbd; } }
 </style>
 </head>
 <body>
@@ -281,8 +321,30 @@
   </section>
 
   <section data-panel="connect" hidden>
-    <h2>Webhook 接入</h2>
-    <p class="hint">给不能装插件、或插件不兼容的宿主用的通用接入。按下面五步做完就能用，做完的步骤会打勾。不接也没关系，其他功能照常。</p>
+    <h2>接入</h2>
+    <p class="hint">每个宿主怎么接进 hub、现在连没连上、能做什么、做不到什么。没用的宿主不用管，灰色就是没接。</p>
+    <div class="connect">
+      <div class="clist" id="connectList" role="list"></div>
+      <div class="cdetail">
+        <div class="cbox chead" id="cHead"></div>
+        <div class="cbox"><h3>状态和诊断</h3><div id="cStatus"></div></div>
+        <div class="cbox" id="cCapsBox"><h3>能做什么 <span class="why" id="cCapsSource"></span></h3><div id="cCaps" class="caps"></div></div>
+        <div class="cbox" id="cSetupBox">
+          <div class="cbar">
+            <h3>怎么接入</h3>
+            <span class="seg" id="cSetupTabs" role="group" aria-label="安装、更新、卸载">
+              <button type="button" data-setup="install" aria-pressed="true">安装</button>
+              <button type="button" data-setup="update" aria-pressed="false">更新</button>
+              <button type="button" data-setup="uninstall" aria-pressed="false">卸载</button>
+            </span>
+            <span class="spacer"></span>
+            <button type="button" class="primary" id="cCopyPrompt">复制提示词，让 agent 来装</button>
+          </div>
+          <p class="why" id="cSetupHint">把提示词贴给这台电脑上任意一个能执行命令的 agent，它照着做；标了<span class="chip amber">要你做</span>的步骤它做不了，会停下来告诉你。</p>
+          <span id="cCopyMsg" class="form-ok" role="status"></span>
+          <div id="cSetup" class="md"></div>
+          <div id="whWizard" hidden>
+    <p class="why">按下面五步做完就能用，做完的步骤会打勾。不接也没关系，其他功能照常。</p>
     <div id="connectState" class="statebar"></div>
     <div id="connectUnavailable" class="notice" hidden>这个 hub 没有开启 webhook 管线（只有测试环境会这样），下面的保存和测试用不了。</div>
     <ol class="steps">
@@ -369,6 +431,12 @@
         </div>
       </details></li>
     </ol>
+          </div>
+        </div>
+        <div class="cbox" id="cLimitsBox"><h3>局限</h3><div id="cLimits" class="md"></div>
+          <p class="why" id="cDocNote"></p></div>
+      </div>
+    </div>
   </section>
 
   </div>

@@ -114,7 +114,7 @@ powershell -ExecutionPolicy Bypass -File <仓库目录>\tools\add-to-path.ps1
 
 ### 2. 装插件
 
-用哪个宿主就装哪个，各自的步骤在对应的 README 里：
+用哪个宿主就装哪个，各自的步骤在对应的 README 里。也可以运行 `msgbox ui`，在管理页「接入」页看每个插件的状态、能力和装法，点“复制提示词”交给这台电脑上能执行命令的 agent 去装；标了【要你做】的步骤要你自己在界面里操作。
 
 | 宿主 | 怎么装 | 说明 |
 |---|---|---|
@@ -122,6 +122,37 @@ powershell -ExecutionPolicy Bypass -File <仓库目录>\tools\add-to-path.ps1
 | Claude Code | `claude plugin` 命令安装，再开一个会话输入 `/msgbox-duty` 当值班会话 | [claude-bridge/README.md](claude-bridge/README.md) |
 | DeepSeek Harness | 退出桌面端后 `dsh plugin --profile desktop add <仓库目录>\dsh-bridge` | [dsh-bridge/README.md](dsh-bridge/README.md) |
 | Antigravity | 把 `antigravity-bridge` 目录复制进 App 的插件目录，确认 sidecar 在运行 | [antigravity-bridge/README.md](antigravity-bridge/README.md) |
+
+#### ZCode
+
+1. 在 ZCode 插件市场里添加本地市场目录 `<仓库目录>\zcode-bridge`。
+2. 安装 **msgbox-bridge**，在授权框里勾上“完全访问”（`yolo` 模式需要）和“系统通知”。
+3. 重启 ZCode。
+
+#### Claude Code
+
+```powershell
+claude plugin marketplace add <仓库目录>\claude-bridge
+claude plugin install msgbox-claude-bridge@msgbox-claude --scope user
+```
+
+然后：
+
+1. 已开的会话执行 `/reload-plugins`（新开的会话自动加载）。
+2. 单独开一个会话，起个明确的名字（例如“msgbox 值班”），在里面输入 `/msgbox-duty`，保持它开着。它只转交任务、不跑模型，选哪个模型都行。
+3. 在 `~/.claude/settings.json` 的 `permissions.allow` 里加入 `mcp__ccd_session_mgmt__get_session`（只读）。
+
+#### DeepSeek Harness
+
+先完全退出 dsh 桌面端（关窗口只会进托盘，要从托盘退出），然后运行下面的命令，再重新打开桌面端：
+
+```powershell
+dsh plugin --profile desktop add <仓库目录>\dsh-bridge
+```
+
+#### Antigravity
+
+把仓库的 `antigravity-bridge` 目录复制到 `%USERPROFILE%\.gemini\config\plugins\msgbox-bridge`。App 会自动发现插件并启动 sidecar。在 **Plugins → Installed → Msgbox → Automations → Msgbox bridge** 确认状态是 **Running**，停用时在这里打开。App 要一直开着。
 
 ### 3. 配置 webhook 接入（可选）
 

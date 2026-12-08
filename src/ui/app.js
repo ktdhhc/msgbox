@@ -36,7 +36,44 @@ const BRIDGE_NAMES = {
   'zcode-bridge': ['ZCode 桥', '派活、读会话、报停下事件'],
   'claude-bridge': ['Claude 值班会话', '替 hub 在 Claude 桌面端派活'],
   'claude-events': ['Claude 事件', '所有 Claude 会话停下/等审批时上报'],
+  'dsh-bridge': ['dsh 桥', '派活、读会话、报停下事件'],
+  'antigravity-bridge': ['Antigravity 桥', '派活、读会话、报停下事件'],
 };
+
+/** 比较版本号（0.4.10 > 0.4.9）；认不出的当相等。 */
+function cmpVer(a, b) {
+  const pa = String(a || '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  const pb = String(b || '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  if (!pa.length || !pb.length) return 0;
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+/** 只在有事时连一下的事件桥（Claude 的 claude-events）：没连上是常态，不算离线。 */
+const isEventsBridge = (b) => b.eventsOnly === true || b.kind === 'events';
+
+/**
+ * 一个插件宿主现在的状态（侧栏和接入页共用）：
+ * tone ok / warn（有新版）/ bad（离线）/ off（没接过）；chip 短标签；line 一句话。
+ */
+function bridgeHostState(bridges, latest, now) {
+  const mains = (bridges || []).filter((b) => !isEventsBridge(b));
+  if (!(bridges || []).length) return { tone: 'off', chip: '未接入', line: '还没连上过' };
+  if (!mains.length) return { tone: 'off', chip: '未接入', line: '只收到过事件上报，派活的桥还没连上过' };
+  const on = mains.filter((b) => b.online);
+  if (!on.length) {
+    const seen = Math.max(...mains.map((b) => b.lastSeen || 0));
+    return { tone: 'bad', chip: '离线', line: seen ? '最后心跳 ' + ago(seen, now) : '离线' };
+  }
+  const v = on[0].version;
+  if (latest && v && cmpVer(v, latest) < 0) return { tone: 'warn', chip: '有新版', line: `在线 · 装的 ${v}，仓库 ${latest}` };
+  return { tone: 'ok', chip: '在线', line: '在线' + (v ? ' · v' + v : '') };
+}
+const TONE_CHIP = { ok: 'green', warn: 'amber', bad: 'red', off: '' };
+const TONE_DOT = { ok: 'on', warn: 'warn', bad: 'off', off: 'idle' };
 
 // 叫醒结论：[短标签, 颜色, 解释]
 const WAKE = {
@@ -167,7 +204,7 @@ async function loadTitles(hosts) {
     } catch { /* 桥离线时只显示会话 id */ }
   }
 }
-const HOST_LABEL = { zcode: 'ZCode', claude: 'Claude', dsh: 'DSH', webhook: 'Webhook', user: '用户' };
+const HOST_LABEL = { zcode: 'ZCode', claude: 'Claude', dsh: 'DSH', antigravity: 'AGY', codex: 'Codex', webhook: 'Webhook', user: '用户' };
 const HELD_REASON = { auto: '没有你参与，连续自动来回到上限', hop: '同一条对话链跳数到上限', pair: '两个会话短时间来回太多', rate: '一个会话短时间发得太多' };
 const hostOf = (ref) => (ref ? ref.split(':')[0] : null);
 function hostTag(host) {
@@ -210,7 +247,7 @@ function showTab(name) {
   try { sessionStorage.setItem('msgbox.tab', name); } catch { /* 忽略 */ }
   for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.tab === name);
   for (const p of document.querySelectorAll('[data-panel]')) p.hidden = p.dataset.panel !== name;
-  if (name === 'connect' && token) loadConnect();
+  if (name === 'connect' && token) { loadConnect(); loadConnectHosts(); }
 }
 
 function setParty(next) {
@@ -334,22 +371,26 @@ function renderParties(data) {
         el('div', { class: 'sub' }, st.off ? '给不能装插件的宿主用，需要时再配' : st.woke ? '最近叫醒 ' + ago(st.woke.at, data.now) + '（#' + st.woke.id + '）' : '最近没有叫醒过'),
         el('div', { class: 'sub' }, el('span', {
           class: 'textlink', role: 'link', tabindex: '0',
-          onclick: (e) => { e.stopPropagation(); showTab('connect'); },
+          onclick: (e) => { e.stopPropagation(); openConnect('webhook'); },
         }, st.off ? '去接入 →' : '接入设置 →')),
         el('div', { class: 'sub' }, partyCounts(data, h.host))));
       continue;
     }
     const bridges = h.bridges || [];
-    const allOn = bridges.length > 0 && bridges.every((x) => x.online);
+    const st = bridgeHostState(bridges, h.latest, data.now);
     box.append(partyButton(h.host, '',
-      el('div', { class: 'name' }, el('span', { class: 'dot ' + (allOn ? 'on' : 'off') }), hostTag(h.host), h.name,
-        chip(bridges.length ? (allOn ? '在线' : '有桥离线') : '没连上', allOn ? 'green' : 'red')),
+      el('div', { class: 'name' }, el('span', { class: 'dot ' + TONE_DOT[st.tone] }), hostTag(h.host), h.name,
+        chip(st.chip, TONE_CHIP[st.tone], st.tone === 'off' ? '没用这个宿主就不用管' : st.line)),
       named,
       ...bridges.map((x) => {
         const [name] = BRIDGE_NAMES[x.bridgeId] || [x.bridgeId];
+        if (isEventsBridge(x)) return el('div', { class: 'sub' }, '◇ ' + name + ' · 有事才连 · 最近 ' + ago(x.lastSeen, data.now));
         return el('div', { class: 'sub' }, (x.online ? '● ' : '○ ') + name + ' · v' + (x.version || '?') + ' · 心跳 ' + ago(x.lastSeen, data.now));
       }),
-      h.actions ? el('div', { class: 'sub', title: h.actions.join(', ') }, '能做：' + h.actions.length + ' 种动作') : null,
+      el('div', { class: 'sub' }, el('span', {
+        class: 'textlink', role: 'link', tabindex: '0',
+        onclick: (e) => { e.stopPropagation(); openConnect(h.host); },
+      }, st.tone === 'off' ? '去接入 →' : '接入详情 →')),
       el('div', { class: 'sub' }, partyCounts(data, h.host))));
   }
   const u = data.user || {};
@@ -928,7 +969,6 @@ function renderConnect() {
     el('span', {}, '最近测试 ', testLine(s.lastTest, now)),
     el('span', {}, '最近叫醒 ', woke ? `${ago(woke.at, now)}（#${woke.id}）` : '没有'),
   );
-  $('countConnect').textContent = saved ? '✓' : '';
 
   setStepDone(1, saved);
   setStepDone(2, saved);
@@ -1067,6 +1107,433 @@ for (const b of document.querySelectorAll('[data-copy-el]')) {
 $('nameWebhook').addEventListener('click', () => startIdentity({ target: 'webhook' }));
 for (const id of ['whUrl', 'whKey']) $(id).addEventListener('input', () => { $(id).removeAttribute('aria-invalid'); if (!$('whOk').hidden) showWh(null); });
 
+// ---- 接入页：各接入方的状态、能力、装法、局限 -------------------------------------
+// 数据从 /api/connect 读（装法和局限是 hub 现读的插件 README）；webhook 的向导沿用上面那套。
+// 定时刷新只在内容变了时重画，不打断正在看的人（焦点、展开的段落、复制提示）。
+
+let connect = null; // /api/connect 的结果
+let connectSel = '';
+let setupKind = 'install';
+const testResults = {}; // host → { at, tone, text }
+try { connectSel = sessionStorage.getItem('msgbox.connectSel') || ''; } catch { /* 忽略 */ }
+
+const CAP_GROUPS = [
+  ['会话', [['list', '列出会话'], ['read', '读会话'], ['send', '发消息'], ['steer', '插进正在跑的这一轮'], ['create', '新建会话'],
+    ['rename', '改标题'], ['archive', '归档'], ['pin', '置顶'], ['open', '打开会话'], ['wait', '等它停下']]],
+  ['控制', [['projects', '列项目'], ['models', '列模型、切模型'], ['mode', '切权限模式'], ['interrupt', '打断'],
+    ['answer', '替你回答审批'], ['toast', '系统通知']]],
+  ['上报', [['events.idle', '上报停下'], ['events.attention', '上报等审批、提问'], ['events.interactions', '上报审批详情'],
+    ['events.userInput', '上报你在哪输入'], ['events.peer', '上报会话互发']]],
+];
+// 声明了、但有条件的能力（取自各插件 README 的「局限」）。
+const CAP_NOTE = {
+  zcode: { send: '只能排队，对方忙时等这一轮做完', mode: '只对插件项目里的会话', answer: '只对插件项目里的会话', 'events.peer': '能看到，但拦不住' },
+  claude: { send: '只能排队', rename: '你自己起的标题要你批准', models: '列模型靠报错取，桌面端改格式会失效', 'events.attention': '只报类别' },
+  dsh: { mode: '只认本机有的档位', 'events.peer': '能看到，但拦不住' },
+  antigravity: { read: '只读摘要和忙闲', send: '排队还是插话由 App 设置决定', models: '只能新建时选', 'events.idle': '定时检查，晚几秒' },
+};
+const OFFLINE_HINT = {
+  zcode: 'ZCode 开着吗？开着的话去插件页看 msgbox-bridge 是不是启用了。',
+  claude: '值班会话开着吗？没有的话开一个会话，输入 /msgbox-duty。',
+  dsh: 'dsh 桌面端开着吗？刚升级过 dsh 的话先看日志。',
+  antigravity: 'Antigravity App 开着吗？在 Plugins → Installed → Msgbox → Automations 里看 sidecar 是不是 Running。',
+};
+const SETUP_LABEL = { install: '安装', update: '更新', uninstall: '卸载' };
+
+/** 有变化才重画：sig 是这块内容的签名。 */
+function paint(node, sig, build) {
+  if (node._sig === sig) return;
+  node._sig = sig;
+  node.replaceChildren(...[].concat(build()).filter((x) => x != null && x !== false));
+}
+
+// —— 一小段 Markdown（插件 README 的写法）：有序/无序列表、代码块、`代码`、**粗体**、[链接](…)、【要你做】 ——
+function mdInline(text) {
+  const out = [];
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\)|【要你做】)/g;
+  let i = 0;
+  for (const m of text.matchAll(re)) {
+    if (m.index > i) out.push(text.slice(i, m.index));
+    const t = m[0];
+    if (t === '【要你做】') out.push(chip('要你做', 'amber', 'agent 做不了，要你在界面里操作'), ' ');
+    else if (t.startsWith('`')) out.push(el('code', {}, t.slice(1, -1)));
+    else if (t.startsWith('**')) out.push(el('b', {}, t.slice(2, -2)));
+    else out.push(t.slice(1, t.indexOf('](')));
+    i = m.index + t.length;
+  }
+  if (i < text.length) out.push(text.slice(i));
+  return out;
+}
+function mdBlock(code) {
+  const pre = el('pre', {}, el('code', {}, code));
+  const b = el('button', { type: 'button' }, '复制');
+  b.addEventListener('click', async () => {
+    const ok = await copyText(code);
+    b.textContent = ok ? '已复制' : '复制失败';
+    setTimeout(() => { b.textContent = '复制'; }, 1500);
+  });
+  pre.append(b);
+  return pre;
+}
+function mdRender(text) {
+  const frag = [];
+  let list = null; // { node, item }
+  let para = null;
+  let fence = null; // { indent, lines, into }
+  const closePara = () => { para = null; };
+  for (const raw of String(text || '').split('\n')) {
+    if (fence) {
+      if (/^\s*```/.test(raw)) { fence.into.append(mdBlock(fence.lines.join('\n'))); fence = null; continue; }
+      fence.lines.push(raw.slice(Math.min(fence.indent, raw.length - raw.trimStart().length)));
+      continue;
+    }
+    const indent = raw.length - raw.trimStart().length;
+    const line = raw.trim();
+    if (!line) { closePara(); continue; }
+    if (line.startsWith('```')) {
+      const into = indent > 0 && list?.item ? list.item : null;
+      const holder = into || el('div');
+      if (!into) { list = null; frag.push(holder); }
+      fence = { indent, lines: [], into: holder };
+      closePara();
+      continue;
+    }
+    const ol = /^(\d+)\.\s+(.*)$/.exec(line);
+    const ul = /^[-*]\s+(.*)$/.exec(line);
+    if (indent === 0 && (ol || ul)) {
+      const tag = ol ? 'ol' : 'ul';
+      if (!list || list.node.tagName.toLowerCase() !== tag) { list = { node: el(tag, ol ? { start: ol[1] } : {}) }; frag.push(list.node); }
+      list.item = el('li', {}, mdInline(ol ? ol[2] : ul[1]));
+      list.node.append(list.item);
+      para = list.item;
+      continue;
+    }
+    if (indent > 0 && list?.item) {
+      if (para === list.item || para) para.append(' ', ...mdInline(line));
+      else { para = el('p', {}, mdInline(line)); list.item.append(para); }
+      continue;
+    }
+    list = null;
+    if (para && para.tagName === 'P') { para.append(' ', ...mdInline(line)); continue; }
+    para = el('p', {}, mdInline(line));
+    frag.push(para);
+  }
+  if (fence) fence.into.append(mdBlock(fence.lines.join('\n')));
+  return frag;
+}
+
+// —— 状态 ——
+function connectState(h) {
+  const now = connect?.now ?? Date.now();
+  if (h.via === 'planned') return { tone: 'off', chip: '设计中', line: '接入方式还在设计' };
+  if (h.via === 'webhook') {
+    const on = setup ? Boolean(setup.configured) : Boolean(last?.webhookConfigured);
+    return on ? { tone: 'ok', chip: '已接入', line: '地址和密钥已设' } : { tone: 'off', chip: '未接入', line: '给不能装插件的宿主用，需要时再配' };
+  }
+  return bridgeHostState(h.bridges, h.repoVersion, now);
+}
+const TONE_ORDER = { bad: 0, warn: 1, ok: 2, off: 3 };
+
+/** 接入页签上的数字：要处理的（离线、有新版）。用 overview 的宿主表，每次刷新都有。 */
+function renderConnectCount(data) {
+  let n = 0;
+  for (const h of data.table || []) {
+    if (h.via !== 'bridge') continue;
+    const t = bridgeHostState(h.bridges, h.latest, data.now).tone;
+    if (t === 'bad' || t === 'warn') n++;
+  }
+  $('countConnect').textContent = n ? `${n} 个要处理` : '';
+}
+
+function openConnect(host) {
+  connectSel = host;
+  try { sessionStorage.setItem('msgbox.connectSel', host); } catch { /* 忽略 */ }
+  setupKind = 'install';
+  showTab('connect');
+}
+
+async function loadConnectHosts() {
+  try {
+    connect = await api('/api/connect');
+    renderConnectPage();
+  } catch (err) {
+    paint($('connectList'), 'err:' + err.message, () => el('p', { class: 'form-error' }, '读不到接入状态（' + err.message + '）'));
+  }
+}
+
+function connectHosts() {
+  const hosts = (connect?.hosts || []).map((h) => ({ ...h, state: connectState(h) }));
+  // 要处理的在前，然后在线的，没接的、设计中的在后；同档按 hub 宿主表的顺序。
+  return hosts.map((h, i) => ({ h, i })).sort((a, b) => (TONE_ORDER[a.h.state.tone] - TONE_ORDER[b.h.state.tone])
+    || ((a.h.via === 'planned') - (b.h.via === 'planned')) || a.i - b.i).map((x) => x.h);
+}
+
+function renderConnectPage() {
+  if (!connect) return;
+  const hosts = connectHosts();
+  if (!hosts.some((h) => h.host === connectSel)) connectSel = hosts[0]?.host || '';
+  const now = connect.now;
+  paint($('connectList'), JSON.stringify([connectSel, hosts.map((h) => [h.host, h.state, h.identities])]), () => hosts.map((h) => {
+    const b = el('button', { type: 'button', class: 'citem' + (h.via === 'planned' ? ' planned' : ''), 'aria-pressed': String(h.host === connectSel), role: 'listitem' },
+      el('span', { class: 'name' }, el('span', { class: 'dot ' + TONE_DOT[h.state.tone] }), hostTag(h.host), h.name, chip(h.state.chip, TONE_CHIP[h.state.tone])),
+      el('span', { class: 'sub' }, h.state.line),
+      h.identities?.length ? el('span', { class: 'sub' }, '名字：' + h.identities.join('、')) : null);
+    b.addEventListener('click', () => {
+      connectSel = h.host;
+      setupKind = 'install';
+      try { sessionStorage.setItem('msgbox.connectSel', h.host); } catch { /* 忽略 */ }
+      renderConnectPage();
+      if (h.via === 'webhook') loadConnect();
+    });
+    return b;
+  }));
+  const h = hosts.find((x) => x.host === connectSel);
+  if (!h) return;
+  renderConnectHead(h, now);
+  renderConnectStatus(h, now);
+  renderConnectCaps(h);
+  renderConnectSetup(h);
+  renderConnectLimits(h);
+}
+
+function canTest(h) {
+  if (h.via === 'webhook') return Boolean(setup?.configured);
+  if (h.via !== 'bridge') return false;
+  return h.bridges.some((b) => b.online && !isEventsBridge(b)) && (!h.actions || h.actions.includes('list'));
+}
+
+function renderConnectHead(h, now) {
+  const tr = testResults[h.host];
+  const sig = JSON.stringify([h.host, h.state, h.summary, h.pluginName, canTest(h), tr]);
+  paint($('cHead'), sig, () => {
+    const summary = h.via === 'webhook' ? '给不能装插件、或插件不兼容的宿主用的兜底接入 · 地址 webhook'
+      : h.pluginName ? `插件 ${h.pluginName} · ${h.summary}` : h.summary;
+    const test = canTest(h) ? el('button', { type: 'button', class: 'primary' }, '测一下') : null;
+    if (test) test.addEventListener('click', () => runConnectTest(h, test));
+    return [
+      hostTag(h.host), el('span', { class: 'big' }, h.name), chip(h.state.chip, TONE_CHIP[h.state.tone]),
+      el('span', { class: 'why' }, summary || ''), el('span', { class: 'spacer' }), test,
+      tr ? el('span', { class: tr.tone === 'ok' ? 'form-ok' : 'form-error', style: 'flex-basis:100%', role: 'status' }, tr.text + '（' + ago(tr.at, Date.now()) + '）') : null,
+    ];
+  });
+}
+
+const TEST_TEXT = {
+  offline: '桥不在线，没测。',
+  unsupported: '这个插件不支持列会话，没法这样测。',
+  busy: '上一次还没测完，稍等。',
+};
+async function runConnectTest(h, btn) {
+  btn.disabled = true;
+  btn.textContent = '测试中…';
+  let res;
+  try {
+    if (h.via === 'webhook') {
+      const r = await api('/api/webhook/test', { method: 'POST', body: '{}' });
+      if (setup) setup.lastTest = r.result;
+      res = r.result?.ok ? { tone: 'ok', text: `推送送到了（HTTP ${r.result.httpStatus}）。接入方应该会回你一句“收到 msgbox 测试”。` }
+        : { tone: 'bad', text: '没送到：' + (TEST_FAILURE[r.result?.failure] || '失败') };
+    } else {
+      const r = await api('/api/connect/test', { method: 'POST', body: JSON.stringify({ host: h.host }) });
+      if (TEST_TEXT[r.status]) res = { tone: 'bad', text: TEST_TEXT[r.status] };
+      else if (r.status === 'timeout') res = { tone: 'bad', text: r.claimed ? '桥领走了，但 15 秒内没回来：宿主可能卡住了。' : '15 秒内桥没来领，这次测试已作废：桥可能刚掉线。' };
+      else if (r.status === 'done') {
+        res = { tone: 'ok', text: `回来了：用时 ${(r.ms / 1000).toFixed(1)} 秒` + (r.count != null ? `，列出 ${r.count} 个会话。` : '。') };
+      } else res = { tone: 'bad', text: '桥回了错误：' + (r.errorCode || r.status) };
+    }
+  } catch (err) {
+    res = { tone: 'bad', text: err.message === 'rate-limited' ? '一分钟最多测 5 次，稍等再试。' : '没测成：' + err.message };
+  }
+  testResults[h.host] = { ...res, at: Date.now() };
+  renderConnectPage();
+}
+
+function checkRow(tone, text, action) {
+  const mark = { ok: '✓', warn: '!', bad: '×', info: 'i', off: '–' }[tone];
+  return el('li', {}, el('span', { class: 'mark ' + tone, 'aria-hidden': 'true' }, mark), el('span', {}, text), action || null);
+}
+function smallButton(text, onclick) {
+  const b = el('button', { type: 'button', style: 'font-size:12.5px;padding:2px 10px' }, text);
+  b.addEventListener('click', onclick);
+  return b;
+}
+function copyButton(text, label = '复制路径') {
+  const b = smallButton(label, async () => {
+    const ok = await copyText(text);
+    b.textContent = ok ? '已复制' : '复制失败';
+    setTimeout(() => { b.textContent = label; }, 1500);
+  });
+  return b;
+}
+
+function renderConnectStatus(h, now) {
+  const sig = JSON.stringify([h, h.via === 'webhook' ? setup && [setup.urlSet, setup.keySet, setup.urlOrigin, setup.urlHttps, setup.lastTest] : null, Math.floor(Date.now() / 30000)]);
+  paint($('cStatus'), sig, () => {
+    if (h.via === 'planned') return el('ul', { class: 'checks' }, checkRow('info', h.summary + ' 做好后这里会显示状态和装法。'));
+    if (h.via === 'webhook') {
+      const s = setup;
+      if (!s) return el('p', { class: 'why' }, '读取中…');
+      const woke = (last?.events || []).find((e) => e.wake === 'woke' || e.wake === 'woke-retry' || e.wake === 'stale-woke');
+      return el('ul', { class: 'checks' },
+        s.urlSet && s.keySet ? checkRow(s.urlHttps ? 'ok' : 'warn', `地址 ${s.urlOrigin ? s.urlOrigin + '/…' : '已设置'}，密钥已设。` + (s.urlHttps ? '' : '地址不是 https。'))
+          : checkRow('off', s.urlSet ? '地址已设，还差密钥。' : s.keySet ? '密钥已设，还差地址。' : '还没接。没有需要它的宿主就不用管。'),
+        s.lastTest ? checkRow(s.lastTest.ok ? 'ok' : 'bad', '最近一次测试推送：' + (s.lastTest.ok ? '成功' : TEST_FAILURE[s.lastTest.failure] || '失败') + (s.lastTest.at ? '（' + ago(s.lastTest.at, now) + '）' : '')) : null,
+        woke ? checkRow('ok', '最近叫醒：' + ago(woke.at, now) + '（#' + woke.id + '）') : null,
+        checkRow('info', '页面只能写、读不回地址和密钥。'));
+    }
+    const rows = [];
+    const seen = new Set(h.bridges.map((b) => b.bridgeId));
+    for (const b of h.bridges) {
+      const events = isEventsBridge(b);
+      const parts = events
+        ? ['有事才连，不常驻', '最近一次上报 ' + ago(b.lastSeen, now)]
+        : [b.online ? '在线' : '离线', '心跳 ' + ago(b.lastSeen, now), 'v' + (b.version || '?')];
+      if (b.hostStartedAt) parts.push(h.name + ' ' + clock(b.hostStartedAt) + ' 启动');
+      if (b.modes?.length) parts.push('可切档位 ' + b.modes.join('、'));
+      rows.push(el('div', { class: 'brow' }, el('span', { class: 'dot ' + (events ? 'idle' : b.online ? 'on' : 'off') }),
+        el('b', {}, b.name), el('span', { class: 'ref' }, b.bridgeId), el('span', { class: 'why' }, parts.join(' · '))));
+    }
+    for (const x of h.expectedBridges) {
+      if (seen.has(x.bridgeId)) continue;
+      rows.push(el('div', { class: 'brow' }, el('span', { class: 'dot idle' }), el('b', {}, x.name), el('span', { class: 'ref' }, x.bridgeId), el('span', { class: 'why' }, '还没连上过')));
+    }
+    const checks = [];
+    const mains = h.bridges.filter((b) => !isEventsBridge(b));
+    const on = mains.find((b) => b.online);
+    if (!h.bridges.length) checks.push(checkRow('off', `还没连上过。没用 ${h.name} 就不用管；要用就按下面的步骤装。`));
+    else if (!mains.length) checks.push(checkRow('off', '派活的桥还没连上过，按下面的步骤装好。'));
+    else if (!on) checks.push(checkRow('bad', '桥离线，最后心跳 ' + ago(Math.max(...mains.map((b) => b.lastSeen || 0)), now) + '。' + (OFFLINE_HINT[h.host] || '')));
+    else checks.push(checkRow('ok', '桥在线，心跳正常。'));
+    if (on && h.repoVersion && on.version) {
+      const c = cmpVer(on.version, h.repoVersion);
+      if (c < 0) {
+        checks.push(checkRow('warn', `装的是 ${on.version}，仓库里是 ${h.repoVersion}。` + (h.copiesOnInstall ? '安装时复制了一份，只改仓库不会生效，要按“更新”步骤更新。' : '重启宿主就是最新。'),
+          smallButton('看更新步骤', () => { setupKind = 'update'; renderConnectPage(); $('cSetupBox').scrollIntoView({ behavior: 'smooth', block: 'start' }); })));
+      } else if (c > 0) checks.push(checkRow('info', `装的 ${on.version} 比仓库里的 ${h.repoVersion} 新：本机仓库可能不在最新的分支上。`));
+    }
+    const eventsBridge = h.expectedBridges.find((x) => x.kind === 'events');
+    if (eventsBridge) {
+      const eb = h.bridges.find((b) => b.bridgeId === eventsBridge.bridgeId);
+      checks.push(eb ? checkRow('ok', '事件上报正常。它只在某个会话停下或等审批时连一下，平时没连上是正常的。')
+        : checkRow('info', '还没收到过事件上报。在任一会话里做点事后会出现。'));
+    }
+    if (on) {
+      checks.push(h.declared ? checkRow('ok', `插件声明了 ${(h.actions || []).length} 种动作、${(h.events || []).length} 种上报。`)
+        : checkRow('info', '旧版插件没声明能力，按默认显示。'));
+    }
+    if (h.queued) checks.push(checkRow('warn', `有 ${h.queued} 条消息在排队等它` + (h.oldestQueuedAt ? '（最早的 ' + ago(h.oldestQueuedAt, now) + '）' : '') + '，桥连上后会补发。'));
+    if (h.logPath) checks.push(checkRow('info', '日志在 ' + h.logPath, copyButton(h.logPath)));
+    return [...rows, el('ul', { class: 'checks' }, checks)];
+  });
+}
+
+function renderConnectCaps(h) {
+  const box = $('cCapsBox');
+  box.hidden = h.via === 'planned';
+  if (box.hidden) return;
+  paint($('cCaps'), JSON.stringify([h.host, h.via, h.declared, h.actions, h.events, h.bridges.length]), () => {
+    const cap = (name, tone, note) => el('div', { class: 'cap' },
+      el('span', {}, el('span', {}, name), chip(tone === 'ok' ? '能' : tone === 'warn' ? '有限' : '不能', TONE_CHIP[tone] || '')),
+      note ? el('span', { class: 'why' }, note) : null);
+    if (h.via === 'webhook') {
+      $('cCapsSource').textContent = '它没有会话，只能被叫醒，醒来后在本机执行 msgbox 命令办事';
+      return [cap('被 hub 叫醒', 'ok', '回报、提问、订阅的会话停下等'), cap('自己的会话', 'off', '没有会话'),
+        cap('操作其他宿主', 'ok', '用 msgbox 命令'), cap('上报你在哪输入', 'warn', '执行命令时带 --user-active')];
+    }
+    if (!h.bridges.some((b) => !isEventsBridge(b))) {
+      $('cCapsSource').textContent = '';
+      return el('p', { class: 'why', style: 'grid-column:1/-1;margin:0' }, '还没连上过：连上后按插件自己声明的能力显示。各宿主能力对比见主 README 的「接入方式」表。');
+    }
+    $('cCapsSource').textContent = h.declared ? '按插件连接时自己声明的显示' : '旧版插件没声明，按默认显示';
+    const have = new Set([...(h.actions || []), ...(h.events || [])]);
+    const notes = CAP_NOTE[h.host] || {};
+    const known = new Set();
+    const out = [];
+    for (const [, items] of CAP_GROUPS) {
+      for (const [key, name] of items) {
+        known.add(key);
+        const yes = have.has(key);
+        out.push(cap(name, yes ? (notes[key] ? 'warn' : 'ok') : 'off', yes ? notes[key] : null));
+      }
+    }
+    for (const key of have) if (!known.has(key)) out.push(cap(key, 'ok'));
+    return out;
+  });
+}
+
+function agentPrompt(h, kind) {
+  const d = h.docs || {};
+  const label = SETUP_LABEL[kind];
+  const mains = h.expectedBridges.filter((b) => b.kind !== 'events').map((b) => b.bridgeId).join('、');
+  const lines = [
+    `请在这台电脑上帮我${label} msgbox 的 ${h.name} 插件（${h.pluginName}）。msgbox 是本机的消息 hub，让各个 AI 宿主的会话互相传消息。`,
+    '',
+    `- msgbox 仓库：${connect.repo}`,
+    `- hub：http://127.0.0.1:${connect.port}，已经在运行，不要启动或停止它。`,
+    connect.cli ? `- 下文的 msgbox 命令，在这台电脑上的写法是：${connect.cli}` : null,
+    d.readme ? `- 插件完整说明：${d.readme}` : null,
+    '',
+    '规则：',
+    '1. 按下面的步骤顺序做，一步做完再做下一步。',
+    '2. 标了【要你做】的步骤要在图形界面里操作，你做不了：做到这一步就停下，用一两句话告诉我要做什么，等我说“好了”再继续。',
+    `3. 如果你自己就运行在 ${h.name} 里，退出或重启 ${h.name} 的步骤一定交给我，不要自己关掉它。`,
+    '4. 只做下面写的事：不要改 msgbox 仓库里的文件，不要动别的插件和设置。命令失败就停下，把报错原文告诉我。',
+    kind === 'uninstall' ? `5. 最后运行 msgbox hosts，把结果告诉我（卸载后 ${mains} 显示离线是正常的）。`
+      : `5. 最后运行 msgbox hosts，确认 ${mains} 在线，把结果告诉我。`,
+    '',
+    kind === 'install' && d.prereq ? d.prereq : null,
+    kind === 'install' && d.prereq ? '' : null,
+    `${label}步骤：`,
+    '',
+    d[kind] || '（没有步骤）',
+  ];
+  return lines.filter((x) => x != null).join('\n');
+}
+
+function renderConnectSetup(h) {
+  const box = $('cSetupBox');
+  box.hidden = h.via === 'planned';
+  const webhook = h.via === 'webhook';
+  $('whWizard').hidden = !webhook;
+  for (const id of ['cSetupTabs', 'cCopyPrompt', 'cSetupHint', 'cSetup']) $(id).hidden = webhook;
+  if (box.hidden || webhook) return;
+  for (const b of document.querySelectorAll('#cSetupTabs button')) b.setAttribute('aria-pressed', String(b.dataset.setup === setupKind));
+  $('cCopyPrompt').textContent = `复制提示词，让 agent 来${SETUP_LABEL[setupKind]}`;
+  $('cCopyPrompt').disabled = !h.docs;
+  paint($('cSetup'), JSON.stringify([h.host, setupKind, h.docs]), () => {
+    const d = h.docs;
+    if (!d) return el('p', { class: 'form-error' }, `读不到仓库里 ${h.host} 插件的说明，仓库可能不完整。`);
+    const body = d[setupKind];
+    return [
+      setupKind === 'install' && d.prereq ? el('div', { class: 'why' }, mdRender(d.prereq)) : null,
+      ...(body ? mdRender(body) : [el('p', { class: 'why' }, '没有需要做的。')]),
+    ];
+  });
+}
+
+function renderConnectLimits(h) {
+  const box = $('cLimitsBox');
+  box.hidden = h.via === 'planned';
+  if (box.hidden) return;
+  paint($('cLimits'), JSON.stringify([h.host, h.docs?.limits]), () => {
+    if (h.via === 'webhook') return mdRender('- 没有会话，只能被叫醒。\n- 推送只带类型、会话地址、一句摘要和建议命令，不含会话全文。\n- 要能在这台电脑上执行命令，才能回话和操作其他宿主。');
+    return h.docs?.limits ? mdRender(h.docs.limits) : el('p', { class: 'why' }, '插件说明里没有写局限。');
+  });
+  paint($('cDocNote'), JSON.stringify([h.host, h.docs?.readme]), () => (h.docs?.readme
+    ? ['“怎么接入”和“局限”取自 ' + h.docs.readme + '，改 README 就是改这里。 ', copyButton(h.docs.readme)]
+    : h.via === 'webhook' ? '完整说明见仓库里的 docs/webhook/README.md。' : ''));
+}
+
+for (const b of document.querySelectorAll('#cSetupTabs button')) {
+  b.addEventListener('click', () => { setupKind = b.dataset.setup; renderConnectPage(); });
+}
+$('cCopyPrompt').addEventListener('click', async () => {
+  const h = (connect?.hosts || []).find((x) => x.host === connectSel);
+  if (!h?.docs) return;
+  const ok = await copyText(agentPrompt(h, setupKind));
+  flash('cCopyMsg', ok ? `已复制${SETUP_LABEL[setupKind]}提示词：里面有仓库路径、全部步骤、哪些步骤要你做、做完怎么确认。` : '复制失败：浏览器不让写剪贴板', !ok);
+});
+
 function render() {
   if (!last) return;
   renderParties(last);
@@ -1074,7 +1541,8 @@ function render() {
   renderEvents(last);
   renderInbox(last);
   renderIdentities(last);
-  if (tab === 'connect') renderConnect();
+  renderConnectCount(last);
+  if (tab === 'connect') { renderConnect(); renderConnectPage(); }
 }
 
 async function refresh() {
@@ -1085,6 +1553,7 @@ async function refresh() {
     $('hubState').replaceChildren(el('span', { class: 'dot on' }), `hub 运行中 · 端口 ${last.port}`);
     $('refreshed').textContent = `刷新于 ${clock(last.now)}`;
     render();
+    if (tab === 'connect') loadConnectHosts();
     loadTitles(last.hosts).then(render, () => {});
   } catch (err) {
     const msg = err.message === 'unauthorized'

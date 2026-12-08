@@ -8,18 +8,21 @@
 
 前提：hub 已启动（见主 README「[启动 hub](../README.md#1-启动-hub)」）；装了 dsh 桌面端和 `dsh` 命令行。
 
-1. 先完全退出 dsh 桌面端。关窗口只会进托盘，要从托盘退出。
+标了【要你做】的步骤要你在界面里操作，其他步骤可以交给能在这台电脑上执行命令的 agent（管理页「接入」页能复制现成的提示词）。
+
+1. 【要你做】先完全退出 dsh 桌面端。关窗口只会进托盘，要从托盘退出。
 2. 安装（链接安装，直接用仓库里的这个目录）：
 
    ```powershell
    dsh plugin --profile desktop add <仓库目录>\dsh-bridge
    ```
 
-3. 重新打开桌面端，运行 `msgbox hosts`，`dsh-bridge` 应为在线。
+3. 【要你做】重新打开桌面端。
+4. 运行 `msgbox hosts`，`dsh-bridge` 应为在线。
 
-更新：仓库更新后重启桌面端即可，不用重新安装。
+更新：仓库更新后【要你做】重启桌面端即可，不用重新安装。
 
-卸载：退出桌面端后运行 `dsh plugin --profile desktop remove dsh-msgbox`。
+卸载：【要你做】退出桌面端后运行 `dsh plugin --profile desktop remove dsh-msgbox`。
 
 日志在 `%USERPROFILE%\.msgbox\logs\dsh-bridge.log`，只记动作、错误码和耗时，超过 1 MB 轮转。
 
