@@ -147,6 +147,17 @@ export function startCodexCompanion({
 
   return {
     status: () => ({ ...state }),
+    /** auto 模式下之前没装插件：现在装上了就拉起桥，不用重启 hub（接入页一键安装后、管理页刷新时调）。 */
+    recheck() {
+      if (stopped || state.enabled || state.reason !== 'not-installed') return false;
+      if (!codexInstalled(env)) return false;
+      if (!fs.existsSync(script)) { state.reason = 'missing-script'; return false; }
+      state.enabled = true;
+      state.reason = null;
+      log('companion.enabled', { host: 'codex', status: 'ok' });
+      schedule(firstDelayMs);
+      return true;
+    },
     stop() {
       stopped = true;
       if (timer) { clearTimer(timer); timer = null; }

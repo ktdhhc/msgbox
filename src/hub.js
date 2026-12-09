@@ -23,6 +23,7 @@ import { createUserEnvWriter } from './userenv.js';
 import { createNotices, NOTICE_EVENT } from './notices.js';
 import { PLANNED, REPO_ROOT, pluginDocs, pluginOf, repoVersion } from './connect.js';
 import { startCodexCompanion } from './companions.js';
+import { installHost, INSTALLABLE } from './installer.js';
 import {
   DEFAULT_HOSTS, DEFAULT_ACTIONS, DEFAULT_EVENTS, WEBHOOK, USER, hostOf, hostEntry, isAddress, isSessionAddress,
   legacyRoleAddress, resolveName, displayName, splitFooter, withFooter,
@@ -407,10 +408,13 @@ export function createHub(options = {}) {
     webhookPumpIntervalMs: options.webhookPumpIntervalMs ?? 2_000,
     // 管理页「测一下」最多等多久（毫秒）。
     connectTestWaitMs: options.connectTestWaitMs ?? 15_000,
+    // 一键安装的执行函数（测试可注入，不真的跑命令）。
+    installHost: options.installHost ?? null,
   };
   // 插件文档和清单所在的仓库（测试可注入）。
   const repoRoot = options.repoRoot ?? REPO_ROOT;
   const connectTests = new Set(); // 正在“测一下”的宿主，同一宿主一次只测一个
+  const connectInstalls = new Set(); // 正在一键安装的宿主，同一宿主一次只装一个
 
   // webhook 选项（票02）：仅当 options.webhook 为对象时启用（serve 生产路径
   // 显式传入 {}）。缺省关闭——测试不读真实环境/注册表；webhook 测试注入
@@ -1340,6 +1344,7 @@ export function createHub(options = {}) {
     // 管理页「接入」：每个接入方的桥、版本（装的和仓库里的）、能力、排队、装法和局限（读插件 README）。
     if (pathname === '/api/connect') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect' });
+      companion?.recheck?.(); // 用户自己装好 Codex 插件后，不用重启 hub 就拉起桥
       const now = config.now();
       const all = store.listBridges({ now });
       const queued = new Map(store.queuedByHost({ now }).map((q) => [q.host, q]));
@@ -1354,6 +1359,7 @@ export function createHub(options = {}) {
           summary: plugin?.summary ?? null,
           pluginName: plugin?.pluginName ?? null,
           copiesOnInstall: plugin?.copiesOnInstall ?? null,
+          installable: INSTALLABLE.includes(h.host),
           repoVersion: plugin ? repoVersion(plugin, repoRoot) : null,
           expectedBridges: Object.entries(known).map(([bridgeId, v]) => ({ bridgeId, name: v.name, kind: v.kind })),
           bridges: mine.map((b) => ({
@@ -1387,6 +1393,28 @@ export function createHub(options = {}) {
         });
       }
       return sendJson(res, 200, { ok: true, now, port: actualPort, repo: repoRoot, cli: config.cli || null, hosts });
+    }
+
+    // 一键安装：hub 替用户执行插件 README 里 agent 能做的步骤（固定命令，页面只能选宿主）。
+    if (pathname === '/api/connect/install') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect-install' });
+      const hostName = typeof body.host === 'string' && INSTALLABLE.includes(body.host) ? body.host : null;
+      if (!hostName) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect-install' });
+      if (connectInstalls.has(hostName)) return sendJson(res, 200, { ok: true, status: 'busy' });
+      connectInstalls.add(hostName);
+      try {
+        const started = Date.now();
+        const result = await (config.installHost ?? installHost)(hostName, {
+          repoRoot,
+          onInstalled: () => companion?.recheck?.() ?? false,
+        });
+        log('api.connect.install', {
+          action: 'connect-install', host: hostName, status: result.ok ? 'ok' : 'failed', ms: Date.now() - started,
+        });
+        return sendJson(res, 200, { ok: true, status: result.ok ? 'done' : 'failed', steps: result.steps, next: result.next });
+      } finally {
+        connectInstalls.delete(hostName);
+      }
     }
 
     // 「测一下」：给这个宿主的常驻桥派一个只读的 list（limit 1），看多久回来。桥不在线不派；
@@ -1880,6 +1908,7 @@ export function createHub(options = {}) {
         pathname === '/api/webhook/setup' ||
         pathname === '/api/connect' ||
         pathname === '/api/connect/test' ||
+        pathname === '/api/connect/install' ||
         pathname === '/api/webhook/config' ||
         pathname === '/api/webhook/test' ||
         pathname === '/api/inbox' ||
@@ -1980,6 +2009,7 @@ export function createHub(options = {}) {
       pumpTimer = setInterval(() => {
         if (webhook) void webhook.pump();
         void notices.tick();
+        companion?.recheck?.(); // Codex 插件刚装上（auto 模式）：拉起桥，不用重启 hub
       }, config.webhookPumpIntervalMs);
       if (typeof pumpTimer.unref === 'function') pumpTimer.unref();
       if (options.companions) {

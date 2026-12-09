@@ -37,7 +37,7 @@ function harness({ installed = true, fileConfig = {}, running = () => false } = 
     alreadyRunning: running,
   });
   const fire = () => { const h = timers.shift(); assert.ok(h, '应有一个定时器'); if (!h.cleared) h.fn(); return h; };
-  return { c, children, timers, fire, advance: (ms) => { t += ms; } };
+  return { c, children, timers, fire, dir: home, advance: (ms) => { t += ms; } };
 }
 
 test('开关：缺省 auto，true / false / on / off', () => {
@@ -121,4 +121,19 @@ test('桥防重复：pid 文件里的进程还活着就以退出码 3 退出', (
   });
   assert.equal(r.status, ALREADY_RUNNING_EXIT);
   assert.match(r.stdout, /already-running/);
+});
+
+test('auto 且一开始没装：装上后 recheck 就拉起，不用重启 hub', () => {
+  const h = harness({ installed: false });
+  assert.equal(h.c.recheck(), false);
+  assert.equal(h.timers.length, 0);
+  // 模拟装上：harness 的 CODEX_HOME 是 dataDir
+  const codexHomeDir = h.dir;
+  fs.mkdirSync(path.join(codexHomeDir, 'skills', 'msgbox'), { recursive: true });
+  fs.writeFileSync(path.join(codexHomeDir, 'skills', 'msgbox', 'SKILL.md'), 'x');
+  assert.equal(h.c.recheck(), true);
+  assert.equal(h.c.status().enabled, true);
+  h.fire();
+  assert.equal(h.children.length, 1);
+  assert.equal(h.c.recheck(), false); // 已经在管了
 });

@@ -2,7 +2,9 @@
 
 // msgbox-hub.exe：双击启动 msgbox hub 的小启动器（Windows）。
 //
-// 放在 msgbox 仓库根目录（和 bin\、src\ 同级）。双击后：
+// 放在 msgbox 仓库根目录时用旁边的文件；单独一个 exe 时释放自带的程序文件到
+// %USERPROFILE%\.msgbox\app（见 payload.go）。
+//
 //  1. 找 PATH 上的 node，要求 24 或更新；没有就弹窗给出下载地址。
 //  2. hub 已经在跑（hub.json 里的端口和令牌能访问 /api/hosts）：不再起第二个，弹窗问
 //     打开管理页还是停止 hub。
@@ -14,6 +16,7 @@
 //
 //	--no-ui      不打开管理页；hub 已在跑时也不弹窗，直接退出
 //	--stop       停止正在跑的 hub（不弹确认；退出码 0 已停止、3 本来没在跑、1 失败）
+//	--no-path    单独一个 exe 首次释放时不改用户 PATH（测试用）
 //	--port N     传给 serve 的端口（默认 hub 自己的 47831）
 //
 // 数据目录与 hub 一致：MSGBOX_DATA_DIR，否则 %USERPROFILE%\.msgbox。
@@ -248,6 +251,8 @@ func main() {
 			noUI = true
 		case "--stop":
 			stop = true
+		case "--no-path":
+			noPath = true
 		case "--port":
 			if i+1 < len(args) {
 				port, _ = strconv.Atoi(args[i+1])
@@ -263,11 +268,7 @@ func main() {
 	if real, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = real
 	}
-	repo := filepath.Dir(exe)
-	script := filepath.Join(repo, "bin", "msgbox.mjs")
-	if _, err := os.Stat(script); err != nil {
-		fail("没找到 bin\\msgbox.mjs。\n\n请把 msgbox-hub.exe 放在 msgbox 仓库（或解压出的 msgbox 文件夹）的根目录再双击。\n\n当前位置：" + repo)
-	}
+	exeDir := filepath.Dir(exe)
 
 	node, ver := findNode()
 	if node == "" || nodeMajor(ver) < minNode {
@@ -294,6 +295,10 @@ func main() {
 		}
 		return
 	}
+
+	// 用 exe 旁边的仓库文件；只有一个 exe 时释放自带的文件（首次或升级）。
+	repo := resolveRepo(exeDir, dir, port)
+	script := filepath.Join(repo, "bin", "msgbox.mjs")
 	if hubRunning(dir, port) {
 		if noUI {
 			return

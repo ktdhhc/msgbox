@@ -192,6 +192,9 @@
   .seg button[aria-pressed="true"] { background: var(--blue); border-color: var(--blue); color: #fff; }
   @media (prefers-color-scheme: dark) { .seg button[aria-pressed="true"] { color: #10131a; } }
   .brow { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; padding: 6px 10px; background: var(--panel); border-radius: 6px; margin-bottom: 6px; font-size: 13px; }
+  .oneclick { border: 1px solid var(--line, #ddd); border-radius: 8px; padding: 10px 12px; margin: 8px 0 12px; }
+  .oneclick .cbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .oneclick ol { margin: 6px 0 0; padding-left: 20px; font-size: 13.5px; display: grid; gap: 4px; }
   ul.checks { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; font-size: 13.5px; }
   ul.checks li { display: flex; gap: 8px; align-items: flex-start; }
   ul.checks li > span:nth-child(2) { flex: 1; min-width: 0; }
@@ -343,6 +346,7 @@
           </div>
           <p class="why" id="cSetupHint">把提示词贴给这台电脑上任意一个能执行命令的 agent，它照着做；标了<span class="chip amber">要你做</span>的步骤它做不了，会停下来告诉你。</p>
           <span id="cCopyMsg" class="form-ok" role="status"></span>
+          <div id="cOneClick" class="oneclick" hidden></div>
           <div id="cSetup" class="md"></div>
           <div id="whWizard" hidden>
     <p class="why">按下面五步做完就能用，做完的步骤会打勾。不接也没关系，其他功能照常。</p>

@@ -1118,6 +1118,7 @@ let connect = null; // /api/connect 的结果
 let connectSel = '';
 let setupKind = 'install';
 const testResults = {}; // host → { at, tone, text }
+const installResults = {}; // host → { at, running, status, steps, next, error }
 try { connectSel = sessionStorage.getItem('msgbox.connectSel') || ''; } catch { /* 忽略 */ }
 
 const CAP_GROUPS = [
@@ -1373,7 +1374,7 @@ function copyButton(text, label = '复制路径') {
 function companionRow(c) {
   const sw = '开关在数据目录 config.json 的 companions.codex（"auto" / true / false），改完重启 hub。';
   if (c.reason === 'off') return checkRow('info', 'hub 不会顺带拉起桥（已关）。要用就自己运行桥，或把开关改成 true。' + sw);
-  if (c.reason === 'not-installed') return checkRow('info', '没检测到 Codex 插件（技能文件不在），hub 不拉起桥。装好后重启 hub 即可。');
+  if (c.reason === 'not-installed') return checkRow('info', '没检测到 Codex 插件（技能文件不在），hub 还没拉起桥。装好后几秒内自动拉起，不用重启 hub。');
   if (c.reason === 'missing-script') return checkRow('bad', '仓库里找不到 codex-bridge/bridge/main.mjs，没法拉起桥。');
   if (c.gaveUp) return checkRow('bad', '桥 10 分钟内连着崩了好几次，hub 不再重启它。看日志 codex-bridge.log，修好后重启 hub。');
   if (c.running) return checkRow('ok', '桥由 hub 顺带拉起，hub 停它也停' + (c.restarts ? `（已自动重启 ${c.restarts} 次）` : '') + '。');
@@ -1507,13 +1508,67 @@ function agentPrompt(h, kind) {
   return lines.filter((x) => x != null).join('\n');
 }
 
+// 一键安装：hub 替你执行 agent 能做的步骤，剩下要在界面里点的逐条列出来。
+const ONE_CLICK_WHAT = {
+  antigravity: '把插件目录复制到 Antigravity 的插件目录。',
+  codex: '运行 codex-bridge/install.mjs（在 Codex 配置里登记 msgbox 工具、复制技能），然后 hub 直接拉起 Codex 桥，不用重启 hub。',
+  claude: '运行 claude plugin 命令登记插件市场并安装插件，再在 ~/.claude/settings.json 里放行一个只读工具。',
+  dsh: '确认 dsh 桌面端已退出，再运行 dsh plugin --profile desktop add 链接安装。点之前先从托盘退出 dsh。',
+};
+const STEP_TONE = { done: 'ok', warn: 'warn', failed: 'bad' };
+function renderOneClick(h) {
+  const box = $('cOneClick');
+  if (h.host === 'zcode' && setupKind !== 'uninstall' && connect?.repo) {
+    box.hidden = false;
+    const dir = connect.repo + '\\zcode-bridge';
+    paint(box, JSON.stringify(['zcode', dir]), () => el('div', { class: 'cbar' },
+      el('span', { class: 'why' }, 'ZCode 只能在它自己的界面里装，hub 没法代劳。第 1 步要填的本地市场目录：'), el('code', {}, dir), copyButton(dir)));
+    return;
+  }
+  box.hidden = !(h.installable && (setupKind === 'install' || setupKind === 'update'));
+  if (box.hidden) return;
+  const r = installResults[h.host];
+  paint(box, JSON.stringify([h.host, setupKind, r]), () => {
+    const btn = el('button', { type: 'button', class: 'primary' }, r?.running ? '正在安装…' : setupKind === 'update' ? '一键更新' : '一键安装');
+    btn.disabled = Boolean(r?.running);
+    btn.addEventListener('click', () => runOneClick(h));
+    const out = [el('div', { class: 'cbar' }, btn, el('span', { class: 'why' }, 'hub 替你执行：' + ONE_CLICK_WHAT[h.host] + '已经装过时再点就是更新。'))];
+    if (r && !r.running) {
+      if (r.error) out.push(el('p', { class: 'form-error' }, '没装成：' + r.error));
+      if (r.steps?.length) out.push(el('ul', { class: 'checks' }, r.steps.map((s) => checkRow(STEP_TONE[s.status] || 'info', s.text + (s.detail ? '：' + s.detail : '')))));
+      if (r.status === 'done') {
+        out.push(r.next?.length
+          ? [el('p', { style: 'margin:10px 0 0' }, el('span', { class: 'chip amber' }, '要你做'), ' 还差这几步，做完后上面的状态会自己变成在线：'), el('ol', {}, r.next.map((t) => el('li', {}, t)))]
+          : el('p', { class: 'form-ok' }, '装好了，桥连上后上面的状态会自己变成在线。'));
+      }
+      out.push(el('p', { class: 'why', style: 'margin:6px 0 0' }, '（' + ago(r.at, Date.now()) + '）'));
+    }
+    return out.flat();
+  });
+}
+async function runOneClick(h) {
+  installResults[h.host] = { running: true, at: Date.now() };
+  renderConnectPage();
+  let r;
+  try {
+    const res = await api('/api/connect/install', { method: 'POST', body: JSON.stringify({ host: h.host }) });
+    r = res.status === 'busy' ? { error: '上一次还没装完，稍等。' } : { status: res.status, steps: res.steps, next: res.next };
+  } catch (err) {
+    r = { error: err.message };
+  }
+  installResults[h.host] = { ...r, at: Date.now() };
+  renderConnectPage();
+  loadConnectHosts();
+}
+
 function renderConnectSetup(h) {
   const box = $('cSetupBox');
   box.hidden = h.via === 'planned';
   const webhook = h.via === 'webhook';
   $('whWizard').hidden = !webhook;
   for (const id of ['cSetupTabs', 'cCopyPrompt', 'cSetupHint', 'cSetup']) $(id).hidden = webhook;
-  if (box.hidden || webhook) return;
+  if (box.hidden || webhook) { $('cOneClick').hidden = true; return; }
+  renderOneClick(h);
   for (const b of document.querySelectorAll('#cSetupTabs button')) b.setAttribute('aria-pressed', String(b.dataset.setup === setupKind));
   $('cCopyPrompt').textContent = `复制提示词，让 agent 来${SETUP_LABEL[setupKind]}`;
   $('cCopyPrompt').disabled = !h.docs;
