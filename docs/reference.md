@@ -365,6 +365,7 @@ node bin/msgbox.mjs serve
   - **状态和诊断**：每座桥在不在线、版本、心跳、宿主何时启动、可切的权限档位；自动检查装的插件是否比仓库里的旧（ZCode、Claude、Antigravity 安装时会复制一份，只改仓库不生效）、有没有消息在排队等它、日志在哪。“测一下”（`POST /api/connect/test`）给它的常驻桥派一个只读的 `list`（limit 1），15 秒内没被领走就作废，不留到以后执行。
   - **能做什么**：按插件握手声明逐项标能 / 有限 / 不能，有限的写明条件。
   - **怎么接入**：安装、更新、卸载三个页签，内容现读各插件 README 的「接入方法」，`<仓库目录>` 和 `$PWD` 换成本机仓库路径。“复制提示词”把步骤、仓库路径和规则打包，贴给这台电脑上能执行命令的 agent 去做；标了【要你做】的步骤要在界面里操作，agent 会停下来交给你。
+  - **一键安装**：Antigravity、Codex、Claude、dsh 的“安装 / 更新”页签上有按钮（`POST /api/connect/install {host}`），hub 只执行写死的那几步（复制插件目录、`codex-bridge/install.mjs`、`claude plugin …` 和放行一个只读工具、`dsh plugin --profile desktop add`），逐步显示结果，再列出要你在界面里做的步骤。ZCode 只能在它自己的界面里装，页面给出可复制的市场目录。Codex 插件装上后，hub 几秒内自动拉起桥，不用重启。
   - **局限**：现读各插件 README 的「局限」。
   - 数据来自 `GET /api/connect`。webhook 接入的“怎么接入”就是原来的五步向导，复制给接入方的常驻指令、被叫醒时的步骤和技能，现读 `docs/webhook/` 里的原文；填地址和密钥时由 hub 写进当前用户的环境变量（`POST /api/webhook/config`，值经 PowerShell 标准输入传，不进命令行、不进日志），页面只能写、读不回来，只显示地址的域名；“发测试推送”（`POST /api/webhook/test`，一分钟最多 5 次）发一条 `type:"webhook.test"`，不入重试队列、不记事件，页面显示状态码、耗时和失败原因（连不上 / 超时 / 证书 / 密钥不对 / 地址不对）。
 - **怎么读**：右上角按钮打开一张悬浮小卡片，列出所有结论的含义，可以一直开着对照，Esc 或 × 关闭。
@@ -383,7 +384,7 @@ Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.Comm
 
 ### 方式三：双击 msgbox-hub.exe
 
-仓库根目录的 `msgbox-hub.exe`（Release 压缩包里自带；源码和构建见 [tools/launcher](../tools/launcher/README.md)）做的就是方式二，再加两件事：hub 已在跑时不起第二个、只打开管理页；就绪后自动打开管理页。仍需本机装 Node.js 24+。
+`msgbox-hub.exe`（Release 里下载；源码和构建见 [tools/launcher](../tools/launcher/README.md)）做的就是方式二，再加几件事：就绪后自动打开管理页；hub 已在跑时不起第二个，弹窗问打开管理页还是停止 hub（`msgbox-hub.exe --stop` 直接停止）。放在仓库根目录时用仓库的文件；单独一个 exe 时释放自带的程序文件到 `%USERPROFILE%\.msgbox\app` 再启动，换新版 exe 就是升级。仍需本机装 Node.js 24+。
 
 ### 不开机自启
 
