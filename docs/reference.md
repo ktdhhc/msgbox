@@ -381,6 +381,10 @@ Start-Process node -ArgumentList 'bin\msgbox.mjs','serve' -WindowStyle Hidden   
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'msgbox\.mjs.+serve' } | ForEach-Object { Stop-Process -Id $_.ProcessId }
 ```
 
+### 方式三：双击 msgbox-hub.exe
+
+仓库根目录的 `msgbox-hub.exe`（Release 压缩包里自带；源码和构建见 [tools/launcher](../tools/launcher/README.md)）做的就是方式二，再加两件事：hub 已在跑时不起第二个、只打开管理页；就绪后自动打开管理页。仍需本机装 Node.js 24+。
+
 ### 不开机自启
 
 msgbox 不设开机自启（用户的要求）：需要时用方式一或方式二手动启动，例如做一个桌面快捷方式指向方式一的命令。以前按旧文档建过 `msgbox-hub` 计划任务的，可以用 `schtasks /delete /tn "msgbox-hub" /f` 删掉。
