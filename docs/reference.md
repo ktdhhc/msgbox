@@ -383,7 +383,7 @@ Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.Comm
 
 ### 方式三：双击 msgbox-hub.exe
 
-仓库根目录的 `msgbox-hub.exe`（Release 压缩包里自带；源码和构建见 [tools/launcher](../tools/launcher/README.md)）做的就是方式二，再加两件事：hub 已在跑时不起第二个、只打开管理页；就绪后自动打开管理页。仍需本机装 Node.js 24+。
+仓库根目录的 `msgbox-hub.exe`（Release 压缩包里自带；源码和构建见 [tools/launcher](../tools/launcher/README.md)）做的就是方式二，再加两件事：就绪后自动打开管理页；hub 已在跑时不起第二个，弹窗问打开管理页还是停止 hub（`msgbox-hub.exe --stop` 直接停止）。仍需本机装 Node.js 24+。
 
 ### 不开机自启
 
