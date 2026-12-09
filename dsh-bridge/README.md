@@ -11,10 +11,10 @@
 标了【要你做】的步骤要你在界面里操作，其他步骤可以交给能在这台电脑上执行命令的 agent（管理页「接入」页能复制现成的提示词）。
 
 1. 【要你做】先完全退出 dsh 桌面端。关窗口只会进托盘，要从托盘退出。
-2. 安装（链接安装，直接用仓库里的这个目录）：
+2. 在仓库根目录下安装（链接安装，直接用仓库里的这个目录）：
 
    ```powershell
-   dsh plugin --profile desktop add <仓库目录>\dsh-bridge
+   dsh plugin --profile desktop add "$PWD\dsh-bridge"
    ```
 
 3. 【要你做】重新打开桌面端。
@@ -72,6 +72,6 @@
 ## 测试
 
 ```powershell
-cd <仓库目录>\dsh-bridge
+cd dsh-bridge   # 从仓库根目录进入
 node --test "test/*.test.js"
 ```

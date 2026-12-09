@@ -296,7 +296,7 @@ Claude 这边只有值班会话连着 hub。桌面 app 退出时所有会话都�
 ## 7. 隔离测试
 
 ```
-cd <仓库根>
+# 在仓库根目录运行
 node --test "test/*.test.js"
 ```
 
@@ -336,7 +336,7 @@ msgbox hosts / list / read / events
 
 ## 启动与常驻（Windows）
 
-下面的 `<仓库目录>` 换成你 clone 的位置。用 msgbox 时 hub 要一直运行：它停着时，任务会排队等它，但宿主报来的“做完了”等事件会丢，webhook 接入方也就收不到通知。同一时间只能有一个 hub（占用 47831 端口，第二个会启动失败）。
+下面的命令都在仓库根目录（clone 下来的 `msgbox` 文件夹）里运行，新开终端时先 `cd` 过去。用 msgbox 时 hub 要一直运行：它停着时，任务会排队等它，但宿主报来的“做完了”等事件会丢，webhook 接入方也就收不到通知。同一时间只能有一个 hub（占用 47831 端口，第二个会启动失败）。
 
 **不要让 AI 助手在它自己的会话里启动 hub**：会话结束时后台进程会被一起停掉。请用下面任一种方式自己启动。
 
@@ -345,7 +345,7 @@ msgbox hosts / list / read / events
 打开普通终端（Windows Terminal / PowerShell）：
 
 ```powershell
-node <仓库目录>\bin\msgbox.mjs serve
+node bin/msgbox.mjs serve
 ```
 
 输出 `{"ok":true,"command":"serve","port":47831,"state":"listening"}` 即启动成功。窗口要一直开着，关窗或 Ctrl+C 即停止。
@@ -364,7 +364,7 @@ node <仓库目录>\bin\msgbox.mjs serve
 - **接入**：左边列出各接入方（要处理的在前，没接的灰色，Codex 先占一格），右边是选中那个的详情：
   - **状态和诊断**：每座桥在不在线、版本、心跳、宿主何时启动、可切的权限档位；自动检查装的插件是否比仓库里的旧（ZCode、Claude、Antigravity 安装时会复制一份，只改仓库不生效）、有没有消息在排队等它、日志在哪。“测一下”（`POST /api/connect/test`）给它的常驻桥派一个只读的 `list`（limit 1），15 秒内没被领走就作废，不留到以后执行。
   - **能做什么**：按插件握手声明逐项标能 / 有限 / 不能，有限的写明条件。
-  - **怎么接入**：安装、更新、卸载三个页签，内容现读各插件 README 的「接入方法」，`<仓库目录>` 换成本机路径。“复制提示词”把步骤、仓库路径和规则打包，贴给这台电脑上能执行命令的 agent 去做；标了【要你做】的步骤要在界面里操作，agent 会停下来交给你。
+  - **怎么接入**：安装、更新、卸载三个页签，内容现读各插件 README 的「接入方法」，`<仓库目录>` 和 `$PWD` 换成本机仓库路径。“复制提示词”把步骤、仓库路径和规则打包，贴给这台电脑上能执行命令的 agent 去做；标了【要你做】的步骤要在界面里操作，agent 会停下来交给你。
   - **局限**：现读各插件 README 的「局限」。
   - 数据来自 `GET /api/connect`。webhook 接入的“怎么接入”就是原来的五步向导，复制给接入方的常驻指令、被叫醒时的步骤和技能，现读 `docs/webhook/` 里的原文；填地址和密钥时由 hub 写进当前用户的环境变量（`POST /api/webhook/config`，值经 PowerShell 标准输入传，不进命令行、不进日志），页面只能写、读不回来，只显示地址的域名；“发测试推送”（`POST /api/webhook/test`，一分钟最多 5 次）发一条 `type:"webhook.test"`，不入重试队列、不记事件，页面显示状态码、耗时和失败原因（连不上 / 超时 / 证书 / 密钥不对 / 地址不对）。
 - **怎么读**：右上角按钮打开一张悬浮小卡片，列出所有结论的含义，可以一直开着对照，Esc 或 × 关闭。
@@ -375,7 +375,7 @@ node <仓库目录>\bin\msgbox.mjs serve
 
 ```powershell
 # 启动
-Start-Process node -ArgumentList '<仓库目录>\bin\msgbox.mjs','serve' -WindowStyle Hidden
+Start-Process node -ArgumentList 'bin\msgbox.mjs','serve' -WindowStyle Hidden   # 工作目录默认就是当前目录
 
 # 停止
 Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -match 'msgbox\.mjs.+serve' } | ForEach-Object { Stop-Process -Id $_.ProcessId }
@@ -388,7 +388,7 @@ msgbox 不设开机自启（用户的要求）：需要时用方式一或方式�
 ### 检查与重启
 
 ```powershell
-node <仓库目录>\bin\msgbox.mjs status   # hub 是否在跑、各桥是否在线
+node bin/msgbox.mjs status   # hub 是否在跑、各桥是否在线
 ```
 
 - 运行文件在 `%USERPROFILE%\.msgbox\`（`hub.json` 令牌、`msgbox.sqlite`、`cli.txt`、可选的 `config.json`、`logs\`）。

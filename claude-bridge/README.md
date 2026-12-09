@@ -10,10 +10,10 @@
 
 标了【要你做】的步骤要你在界面里操作，其他步骤可以交给能在这台电脑上执行命令的 agent（管理页「接入」页能复制现成的提示词）。
 
-1. 在终端里安装插件：
+1. 在终端里、仓库根目录下安装插件：
 
    ```powershell
-   claude plugin marketplace add <仓库目录>\claude-bridge
+   claude plugin marketplace add "$PWD\claude-bridge"
    claude plugin install msgbox-claude-bridge@msgbox-claude --scope user
    ```
 
@@ -71,5 +71,5 @@ claude plugin marketplace remove msgbox-claude
 ## 校验
 
 ```powershell
-claude plugin validate <仓库目录>\claude-bridge\plugins\msgbox-claude-bridge
+claude plugin validate claude-bridge/plugins/msgbox-claude-bridge
 ```

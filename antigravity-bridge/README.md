@@ -16,7 +16,7 @@
 
 App 要一直开着：关掉后桥离线，再打开会自动恢复。
 
-可选：装了 Antigravity 的 `agy` 命令行时，可以先用 `agy plugin validate <仓库目录>\antigravity-bridge` 校验插件。
+可选：装了 Antigravity 的 `agy` 命令行时，可以先用 在仓库根目录运行 `agy plugin validate antigravity-bridge` 校验插件。
 
 更新：重新复制目录，再【要你做】在上面那一页点 **Restart**。
 

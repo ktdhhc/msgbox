@@ -15,10 +15,10 @@
 
 标了【要你做】的步骤要你在界面里操作，其他步骤可以交给能在这台电脑上执行命令的 agent（管理页「接入」页能复制现成的提示词）。
 
-1. 登记 MCP 工具和技能：
+1. 在仓库根目录下登记 MCP 工具和技能：
 
    ```powershell
-   node <仓库目录>\codex-bridge\install.mjs
+   node codex-bridge/install.mjs
    ```
 
    它经 app-server 官方的写配置接口，在 Codex 的 `config.toml` 里加一段 `[mcp_servers.msgbox]`（工具设为免审批），再把技能复制到 `CODEX_HOME\skills\msgbox`。不会改别的配置项。
@@ -33,12 +33,12 @@
 
    `"auto"`（缺省）＝装过本插件（`CODEX_HOME\skills\msgbox` 在）才拉起；`true`＝总是拉起；`false`＝不拉起。改完重启 hub。管理页「接入」页的 Codex 详情里能看到桥是不是 hub 拉起的、重启过几次。
 
-   不经 hub、自己单独运行也行：`node <仓库目录>\codex-bridge\bridge\main.mjs`。同一时间只会跑一份（`.msgbox\codex-bridge.pid` 记着），已有一份在跑时，hub 不会再起第二份。不要让 AI 助手在它自己的会话里启动桥，会话结束时会被一起停掉。
+   不经 hub、自己单独运行也行：在仓库根目录运行 `node codex-bridge/bridge/main.mjs`。同一时间只会跑一份（`.msgbox\codex-bridge.pid` 记着），已有一份在跑时，hub 不会再起第二份。不要让 AI 助手在它自己的会话里启动桥，会话结束时会被一起停掉。
 4. 运行 `msgbox hosts`，`codex-bridge` 应为在线；`msgbox list --host codex` 能列出会话。在一个 Codex 会话里说“用 msgbox 看看我是谁”，应答出 `codex:<会话 id>`。
 
 更新：桥和 MCP 工具直接用仓库里的文件。【要你做】重启 hub（桥跟着重启）；MCP 工具在新开的 Codex 会话里生效。
 
-卸载：`node <仓库目录>\codex-bridge\install.mjs --uninstall` 去掉那段配置和技能；重启 hub 后就不会再拉起桥。
+卸载：在仓库根目录运行 `node codex-bridge/install.mjs --uninstall` 去掉那段配置和技能；重启 hub 后就不会再拉起桥。
 
 日志在 `%USERPROFILE%\.msgbox\logs\codex-bridge.log`，只记动作名和错误码。
 

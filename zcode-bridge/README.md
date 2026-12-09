@@ -55,6 +55,6 @@ agent 在 ZCode 里用 `msgbox` 命令行。ZCode 给命令设了本会话的 id
 ## 测试
 
 ```powershell
-cd <仓库目录>\zcode-bridge
+cd zcode-bridge   # 从仓库根目录进入
 node --test "test/*.test.js"
 ```
