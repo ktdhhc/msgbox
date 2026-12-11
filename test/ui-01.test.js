@@ -45,6 +45,7 @@ test('app.js：固定分区、共享函数清单、六个视图各自注册动�
     'function toast(', 'async function copy(', 'function ago(', 'function hhmm(',
     'function avatar(', 'function chip(', 'function onAction(', 'function dispatchAction(',
     'function getSessions(', 'function openSession(', 'function markEditing(',
+    'function setNavCount(',
   ]) assert.ok(js.includes(fn), `缺少共享函数：${fn}`);
 
   const viewStart = js.indexOf('视图 1/6 · 概览');
@@ -60,5 +61,10 @@ test('app.js：固定分区、共享函数清单、六个视图各自注册动�
   assert.match(js, /localStorage/);
   assert.match(js, /setInterval\(/);
   assert.match(js, /data-edit-region/);
+  assert.match(js, /NAV_COUNT_KEYS = new Set\(\['sessions', 'inbox', 'connect'\]\)/);
+  assert.match(js, /navCounts\.get\(n\.count\)/);
+  assert.match(js, /count: 'sessions'/);
+  assert.match(js, /count: 'inbox'/);
+  assert.match(js, /count: 'connect'/);
   assert.doesNotMatch(js, /sess_9f2a41|local_7773ced0|演示场景/);
 });

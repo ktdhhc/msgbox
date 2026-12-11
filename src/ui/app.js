@@ -11,6 +11,7 @@
 //   展示片段：hostOf、hostMeta、avatarOf、avatar、tagOf、chip、placeholderPanel
 //   动作：onAction、dispatchAction
 //   编辑保护：markEditing、unmarkEditing（容器写 data-edit-region 声明编辑区）
+//   导航计数：setNavCount(key, n)，key 只认 sessions / inbox / connect；0 或不设则不显示
 //   外壳：loadTheme、applyTheme、renderNav、renderView、renderAll、setHubStatus
 //   数据层：refresh、startPolling、stopPolling、getSessions、openSession、closeSession
 'use strict';
@@ -368,11 +369,31 @@ function applyTheme() {
 
 const NAV = [
   { id: 'overview', label: '概览', icon: 'grid' },
-  { id: 'sessions', label: '会话', icon: 'chat' },
-  { id: 'inbox', label: '给你的', icon: 'inbox' },
-  { id: 'connect', label: '接入', icon: 'plug' },
+  { id: 'sessions', label: '会话', icon: 'chat', count: 'sessions' },
+  { id: 'inbox', label: '给你的', icon: 'inbox', count: 'inbox', tone: 'alert' },
+  { id: 'connect', label: '接入', icon: 'plug', count: 'connect', tone: 'bad' },
   { id: 'identities', label: '身份', icon: 'tag' },
 ];
+
+// 导航右侧计数：由 02/04/06 在自己的视图区调用 setNavCount 写入，renderNav 只读。
+const NAV_COUNT_KEYS = new Set(['sessions', 'inbox', 'connect']);
+const navCounts = new Map();
+let uiReady = false;
+
+/**
+ * 设置导航计数徽标；key 只认 sessions / inbox / connect。
+ * n 为 0、负数或非数字时清除该项（不显示徽标）；页面启动后立即刷新导航。
+ */
+function setNavCount(key, n) {
+  if (!NAV_COUNT_KEYS.has(key)) {
+    console.warn(`[msgbox] setNavCount: 未知的计数键 ${key}`);
+    return;
+  }
+  const v = Number(n);
+  if (Number.isFinite(v) && v > 0) navCounts.set(key, Math.max(1, Math.trunc(v)));
+  else navCounts.delete(key);
+  if (uiReady) renderNav();
+}
 
 function renderNav() {
   const nav = $('#nav');
@@ -383,8 +404,15 @@ function renderNav() {
     return;
   }
   nav.hidden = false;
+  const countBadge = (n) => {
+    if (!n.count) return '';
+    const v = navCounts.get(n.count);
+    if (!v) return '';
+    return `<span class="count ${n.tone || ''}">${v}</span>`;
+  };
   const item = (n) => `<button class="nav-item" type="button" data-act="nav" data-view="${n.id}"` +
-    ` aria-current="${state.view === n.id ? 'page' : 'false'}">${I[n.icon]}<span>${esc(n.label)}</span></button>`;
+    ` aria-current="${state.view === n.id ? 'page' : 'false'}">${I[n.icon]}<span>${esc(n.label)}</span>` +
+    `${countBadge(n)}</button>`;
   nav.innerHTML = NAV.map(item).join('') +
     '<div class="nav-sep"></div><div class="nav-label">排错</div>' +
     `<button class="nav-item" type="button" data-act="nav" data-view="advanced"` +
@@ -728,6 +756,7 @@ window.addEventListener('scroll', () => {
 
 function boot() {
   applyTheme();
+  uiReady = true;
   if (!token) {
     state.gate = 'no-token';
     state.sessionRef = null;
