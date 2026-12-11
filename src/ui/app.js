@@ -1251,11 +1251,118 @@ onAction('identities.save', () => toast('身份保存尚未接线'));
  * 视图 6/6 · 高级与调试
  * ========================================================================== */
 
-function viewAdvanced() {
-  return placeholderPanel('高级与调试', '原始事件、叫醒结论和阶段列表会在接通后显示');
+// 叫醒结论：[短标签, 颜色, 解释]。键以 hub 真实写进事件 wake 的结论为准（webhook.js /
+// hub.js 的 setEventWake），共 18 种；文案沿用旧版前端。原型的 verdict 字段是假数据的叫法。
+const WAKE = {
+  woke: ['叫醒了', 'green', '已把事件推给 webhook 接入方'],
+  'woke-retry': ['补发后叫醒', 'green', '第一次推送失败，后来补发成功'],
+  'stale-woke': ['兜底叫醒', 'amber', '暂停等后台超过 60 分钟一直没继续，兜底叫醒一次'],
+  'stale-resolved': ['已停下', 'green', '暂停中的后台任务其实已经没了（hub 复查发现，或 ZCode 重启把它们结束了），补记了一条“停下”事件按做完处理'],
+  paused: ['暂停，没叫醒', 'amber', '停下时还有后台任务在跑，等它们回来、真做完再叫醒'],
+  'no-interest': ['没订阅', '', '这个会话没订阅这类事件，按规则不叫醒'],
+  absorbed: ['已去重', 'blue', '这一轮 agent 已主动 notify/ask 过，做完不再重复提醒'],
+  debounced: ['合并', 'blue', '60 秒内同会话同类事件已推过一次，合并'],
+  queued: ['推送失败，排队重试', 'red', '推给 webhook 接入方 失败，正在退避重试'],
+  'gave-up': ['推送放弃', 'red', '重试用尽或超过 24 小时，没送到 webhook 接入方'],
+  unconfigured: ['只记录', '', '没接入 webhook（它只是可选的一种接入方式），这条事件只记录、不推送'],
+  'no-session': ['无会话', '', '事件没带会话，无法匹配订阅'],
+  'type-not-wake': ['不叫醒类', '', '桥上下线这类事件从不叫醒'],
+  internal: ['内部错误', 'red', 'hub 决策时出错，看 hub 日志'],
+  peer: ['送进对方会话', 'violet', '回报/提问送回了发消息的会话，或把做完/等处理提醒送进了订阅它的会话，没有叫醒 webhook 接入方（msgbox talks 可查）'],
+  user: ['给你', 'violet', '没有来处（你直接在会话里交代的），放进“给你的”，由你最近输入的会话转告'],
+  held: ['被扣下', 'red', '防死循环：这条回报没有送出，等你在“给你的”里放行或丢弃'],
+  'stale-peer': ['兜底提醒订阅会话', 'amber', '暂停等后台超过 60 分钟一直没继续，兜底提醒了订阅它的会话'],
+};
+
+// 「提醒类」筛选与原型同一口径：真叫醒过的、送进对方会话的、给用户的都算。
+const WAKE_REMIND = new Set(['woke', 'woke-retry', 'stale-woke', 'stale-peer', 'peer', 'user']);
+
+/** 一条事件的结论：真实字段是 wake；旧事件还没记结论时按类型给说明。 */
+function advWake(e) {
+  const code = e.wake;
+  if (!code) {
+    if (e.type === 'bridge.online' || e.type === 'bridge.offline') return WAKE['type-not-wake'];
+    return ['—', '', '这条事件发生在 hub 开始记录结论之前'];
+  }
+  if (WAKE[code]) return WAKE[code];
+  // 兜底检查可能记下 18 种之外的 stale-*：按「兜底未叫醒」显示，并带上原结论。
+  if (code.startsWith('stale-')) {
+    const inner = WAKE[code.slice(6)];
+    return ['兜底未叫醒', '', `暂停兜底检查：${inner ? inner[0] : code}`];
+  }
+  return [code, '', ''];
 }
 
-// 01 预留：08 在本区替换占位并补齐筛选、事件表和术语表。
+/** 事件说明：一句话讲清这条事件是什么；回报/提问带上正文，扣下带上连续第几条。 */
+function advEventNote(e) {
+  const d = e.data || {};
+  const brief = eventBrief(e);
+  if ((e.type === 'agent.notify' || e.type === 'agent.ask')
+    && typeof d.message === 'string' && d.message) {
+    return `${brief}：${d.message.length > 40 ? `${d.message.slice(0, 40)}…` : d.message}`;
+  }
+  if (e.type === 'chain.held' && Number.isInteger(d.hop)) return `${brief}（连续第 ${d.hop} 条）`;
+  return brief;
+}
+
+function viewAdvanced() {
+  const all = ((state.overview && state.overview.events) || []).slice()
+    .sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0));
+  const sessions = getSessions();
+  const byRef = new Map(sessions.map((s) => [s.ref, s]));
+  const f = state.advFilter;
+  const shown = all.filter((e) => {
+    if (f === 'wake') return WAKE_REMIND.has(e.wake);
+    if (f === 'held') return e.wake === 'held';
+    if (f === 'bridge') return String(e.type || '').startsWith('bridge.');
+    return true;
+  });
+  const seg = (k, label) => '<button type="button" data-act="advanced.filter"' +
+    ` data-filter="${k}" aria-pressed="${f === k}">${label}</button>`;
+
+  const rows = shown.map((e) => {
+    const [label, tone, why] = advWake(e);
+    const s = e.sessionRef ? byRef.get(e.sessionRef) : null;
+    const name = e.sessionRef ? (s ? s.title : e.sessionRef) : '—';
+    return '<tr><td class="t">' + hhmm(e.at) +
+      `<br><span style="font-size:10.5px">${ago(e.at)}</span></td>` +
+      `<td class="n">${esc(e.id)}</td>` +
+      `<td>${esc(name)}</td>` +
+      `<td><span class="et">${esc(e.type)}</span><div class="ew">${esc(advEventNote(e))}</div></td>` +
+      `<td>${chip(label, tone, why)}</td></tr>`;
+  }).join('');
+
+  const gloss = Object.values(WAKE).map(([label, tone, why]) =>
+    `<div><span class="gw">${chip(label, tone)}</span><span class="gd">${esc(why)}</span></div>`).join('');
+
+  const phases = sessions.length ? sessions.map((s) => {
+    const p = phaseOf(s);
+    return '<div style="display:flex;gap:10px;align-items:center;padding:6px 0;' +
+      'border-bottom:1px solid var(--line);font-size:12.5px">' +
+      `<span style="flex:1">${esc(s.title)} <span class="faint mono">${esc(s.ref)}</span></span>` +
+      chip(p.label, p.tone, p.why) + '</div>';
+  }).join('') : '<div class="empty"><b>还没有会话记录</b></div>';
+
+  return '<div class="toolbar" style="margin-top:16px">' +
+    '<div class="segs" role="group" aria-label="筛选事件">' +
+    seg('all', '全部') + seg('wake', '提醒类') + seg('held', '被扣下') + seg('bridge', '桥上下线') +
+    '</div><span class="tb-spacer"></span>' +
+    `<span class="sec-note">${shown.length} / ${all.length} 条</span></div>` +
+
+    '<div class="panel" style="overflow-x:auto"><table class="etable">' +
+    '<thead><tr><th>时间</th><th>#</th><th>会话</th><th>事件（原始类型）</th><th>hub 的结论</th></tr></thead>' +
+    '<tbody>' + (rows
+      || '<tr><td colspan="5" style="padding:18px;text-align:center;color:var(--faint)">没有符合筛选的事件</td></tr>') +
+    '</tbody></table></div>' +
+
+    // 展开状态由共享的 captureFolds / restoreFolds 按 data-fold 还原，5 秒刷新不收起。
+    '<details class="fold" data-fold="advanced-terms" style="margin-top:20px"><summary>术语</summary>' +
+    `<div class="fold-body"><div class="gloss">${gloss}</div></div></details>` +
+
+    '<div class="block"><div class="block-head"><h2>会话现在的阶段</h2></div>' +
+    '<div class="panel"><div class="panel-body" style="padding:6px 15px">' + phases + '</div></div></div>';
+}
+
 onAction('advanced.filter', (el) => {
   state.advFilter = el.dataset.filter || 'all';
   renderView();
