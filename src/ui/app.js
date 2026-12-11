@@ -518,7 +518,8 @@ function renderDrawer() {
   const ov = state.overview;
   const s = sessionByRef(ref);
   const phase = phaseOf(s);
-  const msgs = (ov?.forwards || []).filter((x) => x.sessionRef === ref).slice(0, 5);
+  // 往来：送进这个会话的（sessionRef）和它发出去的（from）都算。
+  const msgs = (ov?.forwards || []).filter((x) => x.sessionRef === ref || x.from === ref).slice(0, 5);
   const evs = (ov?.events || []).filter((e) => e.sessionRef === ref).slice(0, 4);
   const subs = s.subs.length
     ? s.subs.map((w) => `${esc(w.who)}：${esc(w.on.join('、'))}${w.once ? '（一次性）' : ''}`).join('；')
@@ -679,7 +680,8 @@ async function loadBridgeSessions() {
         fresh.set(ref, {
           title: typeof s.title === 'string' ? s.title : '',
           status: typeof s.status === 'string' ? s.status : null,
-          source: s.statusSource === 'live' ? 'live' : 'saved',
+          // 'live' / 'saved' 用桥自己说的；桥没给 statusSource 时记 'unknown'，不冒充 saved。
+          source: s.statusSource === 'live' ? 'live' : s.statusSource === 'saved' ? 'saved' : 'unknown',
           at: Date.now(),
         });
       }
@@ -724,29 +726,52 @@ function isHostOnline(host) {
   return Boolean(row && row.online);
 }
 
+// Hub 里这些阶段不能因为一条更旧的桥状态丢掉：等审批要你处理、暂停要留后台说明、
+// 在跑是 Hub 按「停下后又动起来」推的。
+const HUB_PROTECTED_PHASE = new Set(['waiting-you', 'paused', 'running']);
+
 /**
- * 会话现在的阶段。宿主报的实时状态比 Hub 记录新才作数（saved 的 idle 是上一轮结果，
- * 不覆盖较新的 Hub 阶段）；宿主没连上就是离线，但「等你处理」「暂停」这类要你判断的
- * 状态照旧保留，不因桥掉线而丢掉暂停说明或待办。
+ * 会话现在的阶段。宿主自己的实时状态比 Hub 记录新才作数；宿主没连上时只按 Hub 记着的
+ * 阶段说（桥缓存是掉线前的旧状态，不参与覆盖），但「等你处理」「暂停」照旧保留，
+ * 不因桥掉线丢掉待办和暂停说明。
  */
 function sessionPhase(ref, { live, hostOnline, queued }) {
   const hub = state.overview?.phases?.[ref] || null;
+  const hubAt = Number(hub?.at) || 0;
   const bg = Number(hub?.background);
   const unsure = Number(hub?.unsure) > 0
     ? `；另有 ${hub.unsure} 个较早的后台任务没找到结束记录，没算进去` : '';
-  if (!hostOnline && hub?.phase !== 'waiting-you' && hub?.phase !== 'paused') {
-    return { key: 'offline', why: queued > 0 ? `宿主没连上，${queued} 条消息在排队` : '宿主没连上' };
-  }
-  const trusted = live && live.status && (live.source === 'live' || live.status !== 'idle');
-  if (trusted && live.at >= (hub?.at || 0)) {
-    if (live.status === 'running') return { key: 'running', why: '宿主报告主 agent 正在运行' };
-    if (live.status === 'needs_attention') return { key: 'waiting', why: '宿主报告会话在等审批/提问' };
-    if (live.status === 'idle') {
-      if (hub?.phase === 'paused' && bg > 0) {
-        return { key: 'paused', why: `主 agent 停下了，后台还有 ${bg} 个任务没回来${unsure}` };
-      }
-      return { key: 'stopped', why: '宿主报告主 agent 空闲' };
+
+  // 宿主没连上：Hub 记着要你处理的状态就保留，否则就是离线；桥里缓存的状态一概不用。
+  if (!hostOnline) {
+    const off = queued > 0 ? `宿主没连上，${queued} 条消息在排队` : '宿主没连上';
+    if (hub?.phase === 'waiting-you') return { key: 'waiting', why: `最近一次是等审批/提问；${off}` };
+    if (hub?.phase === 'paused') {
+      return { key: 'paused', why: `主 agent 停下了，后台还有 ${bg > 0 ? bg : '?'} 个任务没回来${unsure}；${off}` };
     }
+    return { key: 'offline', why: off };
+  }
+
+  const status = (live && live.status) || '';
+  const liveAt = Number(live && live.at) || 0;
+  // 桥列表的状态来源：'live' 是宿主实时报的，'saved' 是宿主上一轮保存的结果，
+  // 'unknown' 是桥没给 statusSource（dsh / claude / codex / antigravity 都不给）。
+  const source = (live && live.source) || 'unknown';
+  const hubProtected = HUB_PROTECTED_PHASE.has(hub?.phase);
+
+  // 在跑 / 等审批：桥报的比 Hub 记的新就用它（saved 的这类状态也比 Hub 旧阶段有信息）。
+  if (status && status !== 'idle' && liveAt >= hubAt) {
+    if (status === 'running') return { key: 'running', why: '宿主报告主 agent 正在运行' };
+    if (status === 'needs_attention') return { key: 'waiting', why: '宿主报告会话在等审批/提问' };
+  }
+  // 空闲：只有 Hub 没有要保留的阶段时才采用。显式 saved 的 idle 是上一轮结果，桥没给
+  // 来源的 idle 是它现在的看法——两者都不该盖掉等审批/暂停/在跑，但 Hub 什么都没记时
+  // 要采用它（否则不报 statusSource 的桥会让会话一直挂着「未知」）。
+  if (status === 'idle' && !hubProtected) {
+    return {
+      key: 'stopped',
+      why: source === 'saved' && hub ? '宿主上一轮报告主 agent 空闲' : '宿主报告主 agent 空闲',
+    };
   }
   if (hub?.phase === 'running') return { key: 'running', why: RESUME_WHY[hub.via] || '停下后又动起来了' };
   if (hub?.phase === 'waiting-you') return { key: 'waiting', why: '最近一次是等审批/提问' };
