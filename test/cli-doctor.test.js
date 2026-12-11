@@ -547,6 +547,86 @@ test('setup 不带 --host（hub 离线）：不验证连通，仍返回每宿主
   assert.deepEqual(json.manualSteps, ['手册：antigravity']);
 });
 
+test('setup 不带 --host：版本无法比较/高于仓库时跳过但不称「一致」', async (t) => {
+  tempDataDir(t);
+  const doctor = async () => fakeDoctorResult({
+    level: 'warn',
+    hosts: [
+      fakeHost('claude', {
+        detected: true,
+        installed: true,
+        installedVersion: 'unknown', // 非法版本：与仓库 0.4.3 无法比较
+        latestVersion: '0.4.3',
+        checks: [mkCheck('claude.plugin', 'warn', { label: '插件安装', detail: '已安装（版本 unknown 无法识别）' })],
+      }),
+      fakeHost('dsh', {
+        detected: true,
+        installed: true,
+        installedVersion: '0.5.0', // 高于仓库清单
+        latestVersion: '0.2.2',
+        checks: [mkCheck('dsh.plugin', 'ok', { label: '插件安装', detail: '已安装 0.5.0' })],
+      }),
+    ],
+  });
+  const installer = fakeInstaller();
+  const { outputs, deps } = makeDeps({ doctor, installer });
+  const code = await run(['setup'], deps);
+  assert.equal(code, 0);
+  const json = singleObject(outputs, 'setup version wording');
+  assert.deepEqual(installer.calls, [], '两个宿主都不应触发安装');
+  assert.equal(json.hosts[0].action, 'skip');
+  assert.equal(json.hosts[0].status, 'skipped');
+  assert.ok(json.hosts[0].message.includes('无法比较版本'), json.hosts[0].message);
+  assert.ok(!json.hosts[0].message.includes('一致'), json.hosts[0].message);
+  assert.equal(json.hosts[1].action, 'skip');
+  assert.ok(json.hosts[1].message.includes('无需更新'), json.hosts[1].message);
+  assert.ok(!json.hosts[1].message.includes('一致'), json.hosts[1].message);
+});
+
+test('setup 不带 --host：同版已安装宿主跳过时保留体检人工步骤（值班会话/ZCode 授权指引）', async (t) => {
+  tempDataDir(t);
+  const doctor = async () => fakeDoctorResult({
+    level: 'warn',
+    hosts: [
+      fakeHost('claude', {
+        detected: true,
+        installed: true,
+        installedVersion: '0.4.3', // 与仓库一致，但只有事件桥在线
+        latestVersion: '0.4.3',
+        checks: [mkCheck('claude.plugin', 'ok', { label: '插件安装', detail: '已安装 0.4.3' })],
+        manualSteps: ['单独开一个 Claude 会话，输入 /msgbox-duty 作为值班会话，保持开着'],
+      }),
+      fakeHost('zcode', {
+        detected: true,
+        installed: true,
+        installedVersion: '0.4.5',
+        latestVersion: '0.4.5',
+        canAutoInstall: false,
+        checks: [mkCheck('zcode.plugin', 'ok', { label: '插件安装', detail: '已安装 0.4.5' })],
+        manualSteps: ['在 ZCode 授权框勾选“完全访问”和“系统通知”后重启 ZCode'],
+      }),
+    ],
+  });
+  const installer = fakeInstaller();
+  const { outputs, deps } = makeDeps({ doctor, installer });
+  const code = await run(['setup'], deps);
+  assert.equal(code, 0);
+  const json = singleObject(outputs, 'setup skip manualSteps');
+  assert.deepEqual(installer.calls, [], '同版宿主不应触发安装');
+  assert.deepEqual(json.hosts.map((h) => [h.host, h.action, h.status]), [
+    ['claude', 'skip', 'skipped'],
+    ['zcode', 'skip', 'skipped'],
+  ]);
+  assert.deepEqual(json.hosts[0].manualSteps, ['单独开一个 Claude 会话，输入 /msgbox-duty 作为值班会话，保持开着']);
+  assert.deepEqual(json.hosts[1].manualSteps, ['在 ZCode 授权框勾选“完全访问”和“系统通知”后重启 ZCode']);
+  // 顶层汇总按去重保序汇入。
+  assert.deepEqual(json.manualSteps, [
+    '单独开一个 Claude 会话，输入 /msgbox-duty 作为值班会话，保持开着',
+    '在 ZCode 授权框勾选“完全访问”和“系统通知”后重启 ZCode',
+  ]);
+  assert.ok(json.summary.includes('人工步骤 2 条'), json.summary);
+});
+
 // ---- USAGE / COMMANDS / 错误契约（子进程，不触发探测）----------------------------
 
 test('USAGE 含 doctor/setup 两个新命令与 --fix/--json/--host 用法', async (t) => {
