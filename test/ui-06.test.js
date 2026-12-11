@@ -126,3 +126,133 @@ test('GET /api/connect：页面需要的宿主、版本、文档与日志字段'
     assert.equal(webhook.via, 'webhook');
   } finally { await ctx.stop(); }
 });
+
+// ---- 行为断言：把接入区抽出来在最小依赖桩上跑，验证跨宿主测试中的禁用与反馈 ----
+
+function loadConnectView() {
+  const a = js.indexOf('视图 4/6 · 接入');
+  const b = js.indexOf('视图 5/6 · 身份');
+  const section = js.slice(js.lastIndexOf('/*', a), js.lastIndexOf('/*', b));
+  const toasts = [];
+  const calls = [];
+  const actions = new Map();
+  const deps = {
+    console: { warn() {}, error() {} },
+    esc: (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c])),
+    hostMeta: (key) => ({ name: key, avatar: '?', color: 'codex' }),
+    avatar: (ref) => `<span class="avatar">${ref}</span>`,
+    chip: (text, tone) => `<span class="chip ${tone || ''}">${text}</span>`,
+    ago: () => '刚刚',
+    hhmm: () => '12:00',
+    state: {
+      hostSel: 'zcode', overview: { webhookConfigured: false }, port: 47906, view: 'connect', gate: null,
+    },
+    setNavCount() {},
+    toast: (text) => toasts.push(String(text)),
+    copy() {},
+    apiFull: async (path, init) => {
+      calls.push({ path, init });
+      return { httpStatus: 200, ok: true, body: {} };
+    },
+    renderView() {},
+    renderAll() {},
+    stopPolling() {},
+    setHubStatus() {},
+    onAction: (name, fn) => actions.set(name, fn),
+  };
+  const names = Object.keys(deps);
+  const factory = new Function(...names,
+    `${section}\nreturn { connectState, viewConnect, runConnectTest };`);
+  const api = factory(...names.map((name) => deps[name]));
+  return { api, deps, toasts, calls };
+}
+
+const connectCheck = (id, level, label, detail, fixable = false, fixHint = null) => ({
+  id, level, label, detail, fixable, fixHint,
+});
+
+/** 两个宿主的最小真实形状：zcode 离线、codex 在线且插件齐全。 */
+function connectFixture() {
+  const host = (key, name, extra = {}) => ({
+    host: key, name, via: 'bridge', repoVersion: '0.4.5', pluginName: `${key}-bridge`,
+    bridges: [], expectedBridges: [], declared: true, actions: ['list'], events: [],
+    docs: { install: '1. 安装' }, logPath: null, companion: null, ...extra,
+  });
+  return {
+    connect: {
+      ok: true,
+      now: 1,
+      port: 47906,
+      repo: 'D:\\repo',
+      hosts: [
+        host('zcode', 'ZCode'),
+        host('codex', 'Codex'),
+        { host: 'webhook', name: 'Webhook 接入', via: 'webhook', bridges: [], expectedBridges: [], actions: [], events: [] },
+      ],
+    },
+    doctor: {
+      ok: true,
+      level: 'warn',
+      generatedAt: '2026-12-11T08:00:00.000Z',
+      common: [],
+      webhook: { checks: [] },
+      hosts: [
+        {
+          host: 'zcode', detected: true, installed: true, online: false,
+          latestVersion: '0.4.5', installedVersion: '0.4.5', canAutoInstall: false,
+          checks: [connectCheck('zcode.bridge', 'warn', '桥在线', '桥未在线')], manualSteps: [],
+        },
+        {
+          host: 'codex', detected: true, installed: true, online: true,
+          latestVersion: '0.172.0', installedVersion: '0.172.0', canAutoInstall: true,
+          checks: [
+            connectCheck('codex.cli', 'ok', 'Codex CLI', 'codex-cli 0.172.0'),
+            connectCheck('codex.skill', 'ok', '技能文件', '已安装'),
+            connectCheck('codex.mcp', 'ok', 'MCP 登记', '已登记'),
+            connectCheck('codex.bridge', 'ok', '桥在线', '桥在线'),
+          ],
+          manualSteps: [],
+        },
+      ],
+    },
+  };
+}
+
+const testButtons = (html) => [...html.matchAll(/<button[^>]*data-act="connect\.test"[^>]*>/g)].map((m) => m[0]);
+
+test('跨宿主测试中：两个测试入口都禁用并提示，陈旧点击不再静默', async () => {
+  const { api, deps, toasts, calls } = loadConnectView();
+  const { connect, doctor } = connectFixture();
+  api.connectState.data = connect;
+  api.connectState.doctor = doctor;
+  api.connectState.loadedAt = Date.now();
+  api.connectState.doctorAt = Date.now();
+  deps.state.hostSel = 'zcode';
+
+  // 正在测 Codex，却切到 ZCode 详情：两个入口都应禁用并提示 Codex。
+  api.connectState.test = { host: 'codex', phase: 'running', result: null };
+  const pending = api.viewConnect();
+  const buttons = testButtons(pending);
+  assert.equal(buttons.length, 2, '详情头部和第 4 步各有一个测试按钮');
+  for (const tag of buttons) assert.match(tag, /disabled/, '任何宿主测试中，两个入口都要禁用');
+  assert.ok(pending.includes('正在测试 Codex，请稍候'), '要显示正在测哪个宿主');
+  assert.equal(pending.split('正在测试 Codex，请稍候').length - 1, 2, '两个入口各自提示');
+
+  // 陈旧点击（例如按钮刚被替换前的点击）也不能静默：不发 POST，但要有 Toast。
+  await api.runConnectTest('zcode');
+  assert.equal(calls.some((c) => c.path === '/api/connect/test'), false, '不应再发 POST');
+  assert.ok(toasts.some((t) => t.includes('正在测试 Codex，请稍候')), `要 Toast 反馈：${toasts.join(' | ')}`);
+
+  // 正在测的就是当前宿主：两个入口显示测试中，第 4 步有 spinner。
+  api.connectState.test = { host: 'zcode', phase: 'running', result: null };
+  const same = api.viewConnect();
+  assert.equal((same.match(/测试中…/g) || []).length, 2, '两个入口都显示测试中');
+  assert.ok(same.includes('正在让宿主回一句话'));
+
+  // 没有测试在跑：两个入口恢复可用。
+  api.connectState.test = null;
+  const idle = api.viewConnect();
+  for (const tag of testButtons(idle)) assert.doesNotMatch(tag, /disabled/);
+});

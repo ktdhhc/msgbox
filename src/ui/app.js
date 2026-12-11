@@ -1162,12 +1162,29 @@ function connectTestFailText(status, body, httpStatus) {
   return '测试没有成功（' + s + '）' + code + (httpStatus && httpStatus !== 200 ? ' · HTTP ' + httpStatus : '') + '。';
 }
 
+/** 全局串行：同一时间只测一个宿主（后端 /api/connect/test 也按宿主互斥）。 */
+function connectTestRunning() {
+  return connectState.test && connectState.test.phase === 'running' ? connectState.test : null;
+}
+
+/** 测试别的宿主时，详情头部和第 4 步两个入口都禁用，并给出同一句提示。 */
+function connectTestHint() {
+  const run = connectTestRunning();
+  if (!run) return '';
+  return '<span class="faint" style="font-size:11.5px">正在测试 ' +
+    esc(connectItemByHost(run.host).name) + '，请稍候</span>';
+}
+
 function connectTestStepHtml(item) {
-  const running = Boolean(connectState.test && connectState.test.phase === 'running'
-    && connectState.test.host === item.host);
-  let html = '<div style="margin-top:8px"><button class="btn sm" type="button" data-act="connect.test"' +
-    ` data-host="${esc(item.host)}"${running ? ' disabled' : ''}>` +
-    (running ? '测试中…' : '测试连通') + '</button></div>';  if (running) {
+  const run = connectTestRunning();
+  const sameHost = Boolean(run && run.host === item.host);
+  let html = '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+    '<button class="btn sm" type="button" data-act="connect.test"' +
+    ` data-host="${esc(item.host)}"${run ? ' disabled' : ''}>` +
+    (sameHost ? '测试中…' : '测试连通') + '</button>' +
+    (run && !sameHost ? connectTestHint() : '') +
+    '</div>';
+  if (sameHost) {
     return html + '<div class="testbox running"><span class="spinner"></span><span>正在让宿主回一句话…</span></div>';
   }
   const test = connectState.test && connectState.test.host === item.host ? connectState.test : null;
@@ -1354,8 +1371,8 @@ function connectDetailHtml(item) {
   const h = item.connect || {};
   const st = connectStateInfo(item);
   const main = connectMainBridge(item);
-  const testRunning = Boolean(connectState.test && connectState.test.phase === 'running'
-    && connectState.test.host === item.host);
+  const run = connectTestRunning();
+  const thisHostRunning = Boolean(run && run.host === item.host);
   const sub = [h.via === 'bridge' ? '桥插件' : '', h.pluginName || '',
     main && main.version ? `${main.name || main.bridgeId} v${main.version}` : '']
     .filter(Boolean).join(' · ');
@@ -1365,8 +1382,9 @@ function connectDetailHtml(item) {
     `<div><h2>${esc(item.name)}</h2><div class="dh-sub">${esc(sub || h.summary || '接入详情')}</div></div>` +
     '<div class="dh-actions">' +
     `<button class="btn primary sm" type="button" data-act="connect.test" data-host="${esc(item.host)}"` +
-    `${testRunning ? ' disabled' : ''}>${testRunning ? '测试中…' : '测试连通'}</button>` +
+    `${run ? ' disabled' : ''}>${thisHostRunning ? '测试中…' : '测试连通'}</button>` +
     `<button class="btn ghost sm" type="button" data-act="connect.copy-install" data-host="${esc(item.host)}">复制安装说明</button>` +
+    (run && !thisHostRunning ? connectTestHint() : '') +
     '</div></div>' +
     `<div class="state-strip ${tone}"><span class="dot ${st.dot}"></span>` +
     `<span style="min-width:0;overflow-wrap:anywhere">${esc(st.label)}${st.line ? ' · ' + esc(st.line) : ''}</span></div>` +
@@ -1481,7 +1499,12 @@ async function runConnectInstall(host, action) {
 }
 
 async function runConnectTest(host) {
-  if (!host || (connectState.test && connectState.test.phase === 'running')) return;
+  const busy = connectTestRunning();
+  if (busy) {
+    toast(`正在测试 ${connectItemByHost(busy.host).name}，请稍候`);
+    return;
+  }
+  if (!host) return;
   connectState.test = { host, phase: 'running', result: null };
   renderConnectIfActive();
   let result;
