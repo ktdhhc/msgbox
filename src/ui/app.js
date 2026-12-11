@@ -2091,16 +2091,498 @@ function connectDetailHtml(item) {
     '</div>' + connectFoldsHtml(item);
 }
 
+// ---- Webhook 接入（票 07）---------------------------------------------------
+//
+// 状态与要复制的原文都来自 /api/webhook/setup；地址和密钥只写不读，表单不回填，
+// 已保存时只改占位文字。5 秒刷新会重画整个接入页：地址、密钥靠
+// data-edit-region="webhook-form" 的共享编辑保护保留，折叠区靠 data-fold 保留。
+
+const WEBHOOK_REFRESH_MS = 5000;
+const WEBHOOK_CONFIG_ERROR = {
+  'invalid-input': '没存上：地址必须是 https 开头的完整网址，密钥不能有空格或换行',
+  unsupported: '没存上：这台电脑上 hub 不能代写环境变量，请按 docs/webhook/setup.md 手动设置',
+  'write-failed': '没存上：写环境变量失败了，再试一次；还不行就按 docs/webhook/setup.md 手动设置',
+};
+const WEBHOOK_TEST_FAILURE = {
+  unconfigured: '还没填地址和密钥',
+  unauthorized: '对方拒绝了：密钥不对',
+  'not-found': '地址不对：对方说没有这个入口',
+  http: '对方返回了错误',
+  timeout: '超时：对方没有及时响应',
+  dns: '找不到这个域名，检查地址有没有写错',
+  refused: '连接被拒绝，对方的服务可能没开',
+  tls: '证书有问题（过期、自签或域名不符）',
+  network: '连不上对方',
+};
+
+const webhookState = {
+  setup: null, // /api/webhook/setup 原样
+  loadedAt: 0, // 上次读取尝试时间（失败也记，避免渲染时连环重试）
+  loading: null, // 进行中的读取 Promise
+  error: null, // 读取失败的原因
+  action: null, // { kind: 'save' | 'clear', phase: 'running' }：保存/断开进行中
+  msg: null, // { tone: 'ok' | 'error', text }
+  test: null, // { phase: 'running' | 'done', result, error }
+  showKey: false,
+  clearPending: false, // 断开的两步确认
+};
+let webhookClearTimer = null;
+
+/** 统一读接口：保留 HTTP 状态、错误码和受控说明；网络异常由调用方 catch。 */
+async function webhookRequest(path, body) {
+  const init = body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) };
+  const r = await apiFull(path, init);
+  const b = r.body || {};
+  const err = b.error && typeof b.error === 'object' ? b.error : null;
+  return {
+    httpStatus: r.httpStatus,
+    ok: r.ok,
+    body: b,
+    errorCode: (err && err.code) || b.errorCode || (r.ok ? '' : `http-${r.httpStatus}`),
+    message: b.message || (err && err.message) || '',
+  };
+}
+
+/** 概览里的 webhookConfigured 也用于左侧列表；读到/改到真实状态时同步一次。 */
+function webhookSyncOverview(configured) {
+  if (state.overview && typeof state.overview === 'object') {
+    state.overview.webhookConfigured = Boolean(configured);
+  }
+}
+
+/** 只提交填了的那几项；两个都空、地址不是 https、密钥含空白都在本地拦下并说明原因。 */
+function webhookConfigBody(url, key) {
+  const u = String(url == null ? '' : url).trim();
+  const k = String(key == null ? '' : key).trim();
+  if (!u && !k) return { error: '先填地址和密钥' };
+  if (u && (!/^https:\/\/[^\s/]+/i.test(u) || /\s/.test(u))) return { error: '地址要以 https:// 开头' };
+  if (k && /\s/.test(k)) return { error: '密钥里不能有空格或换行' };
+  const body = {};
+  if (u) body.url = u;
+  if (k) body.key = k;
+  return { body };
+}
+
+/** 三段复制文本：和旧版管理页同一口径，原样来自 setup.texts。 */
+function webhookBundleText(texts) {
+  if (!texts || !texts.instructions || !texts.wake || !texts.skill) return null;
+  return [
+    '请把下面三段分别存好：第一段作为你的长期指令；第二段是你收到 msgbox webhook 时的例行步骤；第三段存成名为“msgbox”的技能（如果已有旧的“msgbox 调度”技能，用它替换）。',
+    '',
+    '===== 第一段：长期指令 =====',
+    '',
+    texts.instructions,
+    '',
+    '===== 第二段：收到 webhook 时 =====',
+    '',
+    texts.wake,
+    '',
+    '===== 第三段：msgbox 技能 =====',
+    '',
+    texts.skill,
+  ].join('\n');
+}
+
+function webhookCopyText(kind) {
+  const s = webhookState.setup;
+  const texts = s && s.texts;
+  if (kind === 'bundle') return webhookBundleText(texts);
+  if (kind === 'cli') return (s && s.cli) || '';
+  return (texts && texts[kind]) || '';
+}
+
+function webhookMsText(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '';
+  return ms < 1000 ? `${ms} 毫秒` : `${(ms / 1000).toFixed(1)} 秒`;
+}
+
+function webhookTestFailText(result) {
+  const why = WEBHOOK_TEST_FAILURE[result && result.failure] || '没收到';
+  return result && result.httpStatus ? `${why}（HTTP ${result.httpStatus}）` : why;
+}
+
+/** 测试结果/上次测试的一行文案；成功带 HTTP 状态与真实耗时。 */
+function webhookTestText(result) {
+  if (!result) return '还没测过';
+  const when = result.at ? `（${ago(result.at)}）` : '';
+  if (result.ok) {
+    const parts = [`收到 HTTP ${result.httpStatus}`];
+    if (typeof result.ms === 'number') parts.push(webhookMsText(result.ms));
+    return parts.join(' · ') + when;
+  }
+  return `没收到：${webhookTestFailText(result)}` + when;
+}
+
+function webhookConfigErrorText(res) {
+  const code = res && res.errorCode;
+  if (code && WEBHOOK_CONFIG_ERROR[code]) return WEBHOOK_CONFIG_ERROR[code];
+  if (res && res.httpStatus === 0) return '没存上：连不上 hub';
+  const msg = res && res.message;
+  return msg ? `没存上：${msg}` : `没存上：HTTP ${(res && res.httpStatus) || '—'}`;
+}
+
+async function loadWebhookSetup() {
+  if (webhookState.loading) return webhookState.loading;
+  webhookState.loading = (async () => {
+    try {
+      const r = await webhookRequest('/api/webhook/setup');
+      if (!r.ok) {
+        if (r.httpStatus === 401 || r.errorCode === 'unauthorized') {
+          connectSetUnauthorized();
+          return;
+        }
+        webhookState.error = r.message || `HTTP ${r.httpStatus}`;
+      } else {
+        webhookState.setup = r.body;
+        webhookState.error = null;
+        if (typeof r.body.configured === 'boolean') webhookSyncOverview(r.body.configured);
+      }
+    } catch (err) {
+      webhookState.error = (err && err.message) || '网络错误';
+    } finally {
+      webhookState.loading = null;
+      webhookState.loadedAt = Date.now();
+    }
+    renderConnectIfActive();
+  })();
+  return webhookState.loading;
+}
+
+function webhookWarnHtml(s) {
+  let html = '';
+  if (webhookState.error) {
+    html += '<div class="warnbar" style="margin-top:12px"><span>Webhook 状态刷新失败：' +
+      esc(webhookState.error) + '（显示的是上次结果）</span></div>';
+  }
+  if (s.available === false) {
+    return html + '<div class="warnbar" style="margin-top:12px"><span>这个 hub 没有开启 webhook 管线（只有测试环境会这样），下面的保存和测试用不了。</span></div>';
+  }
+  if (s.canSave === false) {
+    return html + '<div class="warnbar" style="margin-top:12px"><span>这台电脑上 hub 不能代写环境变量，请按 docs/webhook/setup.md 手动设置；已保存的配置仍可测试。</span></div>';
+  }
+  return html;
+}
+
+function webhookStatusHtml(s) {
+  const urlText = s.urlSet
+    ? (s.urlOrigin ? `${s.urlOrigin}/…` : '已设置')
+    : '未设置';
+  return '<div class="sec-note" style="margin-top:8px;display:flex;gap:12px;flex-wrap:wrap;align-items:center">' +
+    '<span>地址 ' + chip(urlText, s.urlSet ? (s.urlHttps ? 'green' : 'amber') : '',
+      s.urlSet && s.urlHttps === false ? '不是 https 地址' : '') + '</span>' +
+    '<span>密钥 ' + chip(s.keySet ? '已设置' : '未设置', s.keySet ? 'green' : '') + '</span></div>';
+}
+
+function webhookMsgHtml() {
+  const m = webhookState.msg;
+  if (!m) return '';
+  if (m.tone === 'error') return `<div class="form-err" role="alert" style="margin-top:8px">${esc(m.text)}</div>`;
+  return `<div class="sec-note" role="status" style="margin-top:8px;color:var(--ok)">${esc(m.text)}</div>`;
+}
+
+function webhookTestResultHtml(s) {
+  const run = webhookState.test;
+  if (run && run.phase === 'running') {
+    return '<div class="testbox running"><span class="spinner"></span><span>正在把测试推送发给接入方…</span></div>';
+  }
+  if (run && run.error) {
+    return '<div class="testbox fail"><span>✕ ' + esc(run.error) + '</span></div>';
+  }
+  const last = s.lastTest;
+  if (last) {
+    return last.ok
+      ? '<div class="testbox ok"><span>✓ ' + esc(webhookTestText(last)) + '</span></div>'
+      : '<div class="testbox fail"><span>✕ ' + esc(webhookTestText(last)) + '</span></div>';
+  }
+  return '<div class="sec-note" style="margin-top:10px">最近测试：还没测过</div>';
+}
+
+function webhookWizardHtml(s) {
+  const texts = (s && s.texts) || {};
+  const bundle = webhookBundleText(texts);
+  const cli = (s && s.cli) || '';
+  const dis = (v) => (v ? '' : ' disabled');
+  const copyBtn = (kind, label, cls) => `<button class="btn${cls ? ' ' + cls : ''} sm" type="button"` +
+    ` data-act="webhook.copy" data-kind="${kind}"${dis(webhookCopyText(kind))}>${esc(label)}</button>`;
+  return '<details class="fold" data-fold="webhook-wizard" style="margin-top:16px">' +
+    '<summary>完整的五步接入</summary><div class="fold-body">' +
+    '<ol class="install-list" style="margin-top:10px">' +
+    '<li><span class="num">1</span><div style="min-width:0;flex:1">确认接入方能接 HTTPS POST，并能在这台电脑上执行 msgbox 命令。</div></li>' +
+    '<li><span class="num">2</span><div style="min-width:0;flex:1">把三份说明（长期指令、被叫醒时做什么、msgbox 技能）一起复制给接入方。' +
+    '<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">' +
+    copyBtn('bundle', '复制三段（一起）', 'primary') +
+    copyBtn('instructions', '只复制长期指令') +
+    copyBtn('wake', '只复制被叫醒时') +
+    copyBtn('skill', '只复制技能') +
+    `<button class="btn sm" type="button" data-act="webhook.download-skill"${dis(texts.skill)}>下载技能文件</button>` +
+    '</div>' +
+    '<div class="sec-note" style="margin-top:10px">在接入方的设置里，只放行下面这一条命令，不要设成“始终允许全部命令”：</div>' +
+    (cli
+      ? `<div class="cmd"><code>${esc(cli)}</code>` +
+        '<button class="linkbtn" type="button" data-act="webhook.copy" data-kind="cli">复制</button></div>'
+      : '<div class="sec-note" style="margin-top:6px">没有读到 cli.txt；接入方运行 <code>msgbox status</code> 看看该怎么调用。</div>') +
+    '<details class="fold" data-fold="webhook-bundle" style="margin-top:10px"><summary>看要复制的原文</summary>' +
+    '<div class="fold-body"><pre class="mono" style="white-space:pre-wrap;overflow-wrap:anywhere;margin:0;color:var(--ink-2)">' +
+    esc(bundle || '找不到 docs/webhook 里的原文，仓库可能不完整。') +
+    '</pre></div></details>' +
+    '</div></li>' +
+    '<li><span class="num">3</span><div style="min-width:0;flex:1">在上面填地址和密钥，保存后立即生效。</div></li>' +
+    '<li><span class="num">4</span><div style="min-width:0;flex:1">发一条测试推送，接入方应该回一句“收到 msgbox 测试”。</div></li>' +
+    '<li><span class="num">5</span><div style="min-width:0;flex:1">对它说“看看 msgbox 状态”，确认它真的能执行命令。</div></li>' +
+    '</ol>' +
+    '<p class="sec-note" style="margin-top:10px">推送正文只有类型、会话地址、一句摘要和建议命令，不含会话全文。</p>' +
+    '</div></details>';
+}
+
 function connectWebhookDetail() {
-  const configured = Boolean(state.overview && state.overview.webhookConfigured);
-  return '<div class="detail-card optional"><div class="detail-head">' +
+  const s = webhookState.setup;
+  const configured = s ? Boolean(s.configured) : Boolean(state.overview && state.overview.webhookConfigured);
+  const label = s && s.available === false ? '不可用' : configured ? '已配置' : '未配置';
+  const head = '<div class="detail-card optional"><div class="detail-head">' +
     '<span class="avatar a-webhook lg">W</span>' +
     '<div><h2>Webhook 接入</h2><div class="dh-sub">可选 · 给不能装插件的宿主用</div></div>' +
-    `<div class="dh-actions">${chip(configured ? '已配置' : '未配置', configured ? 'green' : '')}</div></div>` +
+    `<div class="dh-actions">${chip(label, s && s.available === false ? 'amber' : configured ? 'green' : '')}</div></div>`;
+  if (!s) {
+    if (webhookState.error) {
+      return head +
+        '<div class="warnbar" style="margin-top:12px"><span>Webhook 配置读取失败：' + esc(webhookState.error) + '</span></div>' +
+        '<div style="margin-top:10px"><button class="btn sm" type="button" data-act="webhook.reload">重试</button></div></div>';
+    }
+    return head + '<div class="testbox running" style="margin-top:12px"><span class="spinner"></span>' +
+      '<span>正在读取 Webhook 配置…</span></div></div>';
+  }
+
+  const canSave = s.available !== false && s.canSave !== false;
+  const noSave = canSave ? '' : ' disabled';
+  const busy = Boolean(webhookState.action && webhookState.action.phase === 'running');
+  const testBusy = Boolean(webhookState.test && webhookState.test.phase === 'running');
+  // 保存/断开在等后端时锁住这两个框：请求发出去之后才输入的内容不属于这次提交，不能被结果清掉。
+  const lockInput = busy ? ' disabled' : noSave;
+  const hasConfig = Boolean(s.urlSet || s.keySet);
+  const actionKind = webhookState.action ? webhookState.action.kind : '';
+  const saveLabel = busy && actionKind === 'save' ? '保存中…' : '保存';
+  const clearLabel = busy && actionKind === 'clear' ? '断开中…' : webhookState.clearPending ? '确认断开？' : '断开';
+  return head +
     '<div class="state-strip">' + (configured
-      ? 'hub 会把短通知推给你的接入方，由它在本机执行 msgbox 命令。配置、保存与测试推送由 Webhook 票据接通。'
-      : '还没有配置。配置、保存与测试推送由 Webhook 票据接通。') + '</div></div>';
+      ? 'hub 会把短通知推给你的接入方，由它在本机执行 msgbox 命令。'
+      : '现在没配。不影响上面几个宿主，其他功能照常；等你真的需要接一个不能装插件的宿主时再来。') + '</div>' +
+    webhookStatusHtml(s) +
+    webhookWarnHtml(s) +
+    '<div class="form" data-edit-region="webhook-form" style="display:grid;gap:9px;max-width:520px;margin-top:14px">' +
+    '<div class="field"><label for="whUrl">webhook 地址</label>' +
+    `<input id="whUrl" inputmode="url" placeholder="${s.urlSet ? '已设置，留空表示不改' : 'https://…'}"` +
+    ` autocomplete="off" spellcheck="false"${lockInput}>` +
+    '<small>接入方给的接收地址，必须 https 开头</small></div>' +
+    '<div class="field"><label for="whKey">密钥</label>' +
+    '<div style="display:flex;gap:6px;align-items:center">' +
+    `<input id="whKey" type="${webhookState.showKey ? 'text' : 'password'}"` +
+    ` placeholder="${s.keySet ? '已设置，留空表示不改' : '接入方给的密钥'}"` +
+    ` autocomplete="new-password" spellcheck="false" style="flex:1;min-width:0"${lockInput}>` +
+    `<button class="linkbtn" type="button" data-act="webhook.toggle-key"` +
+    ` aria-pressed="${webhookState.showKey}"${lockInput}>${webhookState.showKey ? '隐藏' : '显示'}</button>` +
+    '</div><small>hub 推送时放在 Authorization: Bearer 后面</small></div>' +
+    '<div class="form-foot" style="flex-wrap:wrap">' +
+    `<button class="btn primary" type="button" data-act="webhook.save"${busy || testBusy ? ' disabled' : noSave}>${saveLabel}</button>` +
+    `<button class="btn ghost" type="button" data-act="webhook.test"` +
+    `${busy || testBusy || s.available === false ? ' disabled' : ''}>${testBusy ? '发送中…' : '发一条测试推送'}</button>` +
+    (hasConfig
+      ? `<button class="btn ${webhookState.clearPending ? 'danger' : 'ghost'}" type="button" data-act="webhook.clear"` +
+        `${busy || testBusy ? ' disabled' : noSave}>${clearLabel}</button>`
+      : '') +
+    '<span class="sec-note">地址和密钥只写不读，保存后立即生效。</span>' +
+    '</div>' +
+    webhookMsgHtml() +
+    '</div>' +
+    webhookTestResultHtml(s) +
+    webhookWizardHtml(s) +
+    '</div>';
 }
+
+/** 保存/断开都走这里；进行中不再发第二次请求。 */
+async function runWebhookAction(kind, body) {
+  if (webhookState.action && webhookState.action.phase === 'running') return;
+  webhookState.action = { kind, phase: 'running' };
+  webhookState.msg = null;
+  renderConnectIfActive();
+  let res;
+  try {
+    res = await webhookRequest('/api/webhook/config', body);
+  } catch (err) {
+    res = { httpStatus: 0, ok: false, body: {}, errorCode: 'network', message: (err && err.message) || '网络错误' };
+  }
+  if (!res.ok && (res.httpStatus === 401 || res.errorCode === 'unauthorized')) {
+    webhookState.action = null;
+    connectSetUnauthorized();
+    return;
+  }
+  if (res.ok) {
+    const r = res.body || {};
+    webhookState.setup = { ...(webhookState.setup || {}), ...r, configured: Boolean(r.configured) };
+    webhookSyncOverview(r.configured);
+    webhookClearFields();
+    webhookState.showKey = false;
+    webhookState.clearPending = false;
+    webhookState.loadedAt = Date.now();
+    webhookState.msg = {
+      tone: 'ok',
+      text: kind === 'clear'
+        ? '已断开：地址和密钥都清掉了'
+        : r.configured ? '已保存，已经生效。可以发条测试推送。'
+          : r.urlSet ? '已保存地址，还差密钥。' : r.keySet ? '已保存密钥，还差地址。' : '已保存。',
+    };
+    toast(webhookState.msg.text);
+  } else {
+    webhookState.msg = { tone: 'error', text: webhookConfigErrorText(res) };
+  }
+  if (webhookClearTimer) { clearTimeout(webhookClearTimer); webhookClearTimer = null; }
+  webhookState.action = null;
+  renderConnectIfActive();
+}
+
+/** 成功后把输入框清空（defaultValue 一起清，刷新时编辑保护不会把旧值还回来）。 */
+function webhookClearFields() {
+  for (const el of $$('[data-edit-region="webhook-form"] input')) {
+    el.value = '';
+    el.defaultValue = '';
+  }
+}
+
+function runWebhookSave() {
+  const s = webhookState.setup || {};
+  if (s.available === false || s.canSave === false) return undefined;
+  const urlEl = $('#whUrl');
+  const keyEl = $('#whKey');
+  const built = webhookConfigBody(urlEl ? urlEl.value : '', keyEl ? keyEl.value : '');
+  if (built.error) {
+    webhookState.msg = { tone: 'error', text: built.error };
+    renderConnectIfActive();
+    if (urlEl && built.error.startsWith('地址')) {
+      try { urlEl.focus(); } catch { /* 忽略 */ }
+    }
+    return undefined;
+  }
+  return runWebhookAction('save', built.body);
+}
+
+function runWebhookClear() {
+  const s = webhookState.setup || {};
+  if (s.available === false || s.canSave === false) return undefined;
+  if (webhookState.action && webhookState.action.phase === 'running') return undefined;
+  if (!(s.urlSet || s.keySet)) return undefined;
+  if (!webhookState.clearPending) {
+    webhookState.clearPending = true;
+    renderConnectIfActive();
+    if (webhookClearTimer) clearTimeout(webhookClearTimer);
+    webhookClearTimer = setTimeout(() => {
+      webhookClearTimer = null;
+      webhookState.clearPending = false;
+      renderConnectIfActive();
+    }, 4000);
+    return undefined;
+  }
+  if (webhookClearTimer) { clearTimeout(webhookClearTimer); webhookClearTimer = null; }
+  webhookState.clearPending = false;
+  return runWebhookAction('clear', { clear: true });
+}
+
+async function runWebhookTest() {
+  if (webhookState.test && webhookState.test.phase === 'running') return;
+  if (webhookState.action && webhookState.action.phase === 'running') return;
+  const s = webhookState.setup || {};
+  if (s.available === false) {
+    toast('这个 hub 没有开启 webhook 管线，测试推送用不了');
+    return;
+  }
+  webhookState.test = { phase: 'running' };
+  renderConnectIfActive();
+  let res;
+  try {
+    res = await webhookRequest('/api/webhook/test', {});
+  } catch (err) {
+    res = { httpStatus: 0, ok: false, body: {}, errorCode: 'network', message: (err && err.message) || '网络错误' };
+  }
+  if (!res.ok && (res.httpStatus === 401 || res.errorCode === 'unauthorized')) {
+    webhookState.test = null;
+    connectSetUnauthorized();
+    return;
+  }
+  if (res.ok) {
+    // 完成结果只进 setup.lastTest：5 秒刷新读回后也是同一份，刷新不会留下旧的绿色结果。
+    const result = (res.body && res.body.result) || null;
+    webhookState.test = null;
+    if (result) webhookState.setup = { ...(webhookState.setup || {}), lastTest: result };
+    webhookState.loadedAt = Date.now();
+    toast(result && result.ok ? '测试推送已经被接入方收到' : '测试推送没成功');
+  } else {
+    const text = res.errorCode === 'rate-limited'
+      ? '一分钟最多测 5 次，稍等再试'
+      : `没发出去：${res.message || res.errorCode || `HTTP ${res.httpStatus}`}`;
+    webhookState.test = { phase: 'done', error: text };
+  }
+  renderConnectIfActive();
+}
+
+function downloadWebhookSkill() {
+  const text = webhookCopyText('skill');
+  if (!text) {
+    toast('找不到 docs/webhook 里的原文，仓库可能不完整');
+    return;
+  }
+  try {
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'msgbox-skill.md';
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已下载 msgbox-skill.md');
+  } catch {
+    toast('浏览器不让下载，请展开原文手动复制');
+  }
+}
+
+onAction('webhook.reload', () => {
+  webhookState.loadedAt = 0;
+  void loadWebhookSetup();
+});
+
+onAction('webhook.save', () => {
+  runWebhookSave();
+});
+
+onAction('webhook.test', () => {
+  void runWebhookTest();
+});
+
+onAction('webhook.clear', () => {
+  runWebhookClear();
+});
+
+onAction('webhook.toggle-key', (el) => {
+  const input = $('#whKey');
+  if (!input) return;
+  webhookState.showKey = input.type === 'password';
+  input.type = webhookState.showKey ? 'text' : 'password';
+  if (el) {
+    el.textContent = webhookState.showKey ? '隐藏' : '显示';
+    el.setAttribute('aria-pressed', String(webhookState.showKey));
+  }
+});
+
+onAction('webhook.copy', (el) => {
+  const text = webhookCopyText(el.dataset.kind || '');
+  if (!text) {
+    toast('找不到 docs/webhook 里的原文，仓库可能不完整');
+    return;
+  }
+  void copy(text);
+});
+
+onAction('webhook.download-skill', () => {
+  downloadWebhookSkill();
+});
 
 function connectWarnBars() {
   let html = '';
@@ -2151,6 +2633,11 @@ function viewConnect() {
   }
   const selected = connectSelection(items);
   state.hostSel = selected;
+  // Webhook 详情与其余接入状态同频刷新；读取只打 /api/webhook/setup，失败也会记时间，避免连环重试。
+  if (selected === 'webhook' && !webhookState.loading
+    && Date.now() - webhookState.loadedAt >= WEBHOOK_REFRESH_MS) {
+    void loadWebhookSetup();
+  }
   const detected = items.filter((i) => connectIsDetected(i));
   const undetected = items.filter((i) => !connectIsDetected(i));
   let detail = connectEmptyDetail();
