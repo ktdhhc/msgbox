@@ -305,6 +305,8 @@ button.msgline:hover { background: var(--surface-2); }
 .sessline .sl-main { min-width: 0; }
 .sessline .sl-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sessline .sl-sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 原型漏写：标题和副标题各占一行；副标题的 nowrap/ellipsis 也必须有块级宽度才成立。 */
+.sessline .sl-title, .sessline .sl-sub { display: block; }
 .sessline .sl-state { margin-left: auto; flex: none; }
 
 /* ---------- 会话 ---------- */
@@ -389,6 +391,8 @@ button.msgline:hover { background: var(--surface-2); }
 .conn-item .ci-main { min-width: 0; flex: 1; }
 .conn-item .ci-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .conn-item .ci-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 原型漏写：宿主名和状态说明各占一行，省略号才有确定宽度。 */
+.conn-item .ci-name, .conn-item .ci-sub { display: block; }
 .list-cap { padding: 9px 12px 5px; font-size: 11px; letter-spacing: .06em; color: var(--faint); text-transform: uppercase; }
 .conn-detail { display: grid; gap: 14px; min-width: 0; }
 .detail-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow-sm); padding: 16px 18px; }
@@ -413,6 +417,8 @@ button.msgline:hover { background: var(--surface-2); }
 .step .s-main { min-width: 0; padding-top: 0; }
 .step .s-title { font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
 .step .s-desc { font-size: 12px; color: var(--muted); margin-top: 1px; }
+/* 原型漏写：步骤标题和说明各占一行；margin-top 对行内元素本来无效。 */
+.step .s-title, .step .s-desc { display: block; }
 .testbox { margin-top: 12px; font-size: 12.5px; border-radius: 9px; padding: 10px 12px; display: flex; gap: 8px; align-items: center; }
 .testbox.running { background: var(--surface-2); color: var(--muted); }
 .testbox.ok { background: var(--ok-soft); color: var(--ok); }
