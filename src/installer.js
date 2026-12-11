@@ -2,8 +2,10 @@
 //
 // 约束（交接单「安装与体检体系」工作项 2）：
 //  - 动作白名单表驱动；未知宿主、非法动作、带命令字符串的输入一律受控拒绝，零外部执行。
-//  - 复用 doctor.js 的 createDefaultProbes（runCommand 已处理 .ps1/.cmd）与版本函数；
-//    文件、进程、命令探测可注入，单测用临时 home/dataDir 与假 repo，不调用真实宿主命令。
+//  - 复用 doctor.js 的 createDefaultProbes（runCommand 已处理 .ps1/.cmd）做版本等只读探测；
+//    真正执行安装的命令走本模块的异步 execFile（不阻塞事件循环，同进程并发请求才能及时拿到 busy）。
+//  - 文件、进程、命令探测与安装命令执行均可注入，单测用临时 home/dataDir 与假 repo，
+//    不调用真实宿主命令。
 //  - 同一实例内按 host 互斥：执行中再次调用返回 busy；完成或失败后在 finally 释放。
 //  - 返回稳定形状 { ok, host, action, status, steps, manualSteps, errorCode, message }；
 //    不把命令原始输出、异常文本、令牌或密钥写进返回体。
@@ -25,6 +27,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { REPO_ROOT } from './connect.js';
 import {
   createDefaultProbes,
@@ -32,6 +36,8 @@ import {
   versionAtLeast,
   versionInRange,
 } from './doctor.js';
+
+const execFileAsync = promisify(execFile);
 
 /** 宿主 → 允许的动作。common 只修 cli.txt；其余五个宿主支持 install/update/fix。 */
 export const INSTALL_ACTIONS = Object.freeze({
@@ -159,11 +165,43 @@ function hasProcess(probes, name) {
   });
 }
 
-/** 跑一条命令但只保留成功/失败，丢弃原始输出（失败原因由调用方给受控文案）。 */
-async function callCommand(probes, file, args, timeoutMs) {
-  if (typeof probes.runCommand !== 'function') return false;
+function quoteShellArg(value) {
+  return `"${String(value).replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * 安装命令的默认异步执行器：execFile 不阻塞事件循环。
+ * Windows 的 .cmd/.bat 经 shell 执行时逐参数加引号，含空格路径不会被拆成多个 argv。
+ * 只返回 ok/stdout；失败与异常不向上抛原始输出。
+ */
+function createExecCommand(platform) {
+  return async function execCommand(file, args = [], { timeoutMs = 120_000 } = {}) {
+    const opts = {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      windowsHide: true,
+      maxBuffer: 8 * 1024 * 1024,
+    };
+    try {
+      let stdout;
+      if (platform === 'win32' && /\.(cmd|bat)$/i.test(String(file))) {
+        const line = [file, ...args].map(quoteShellArg).join(' ');
+        ({ stdout } = await execFileAsync(line, { ...opts, shell: true }));
+      } else {
+        ({ stdout } = await execFileAsync(file, args, opts));
+      }
+      return { ok: true, stdout: String(stdout ?? '') };
+    } catch {
+      return { ok: false, stdout: '' };
+    }
+  };
+}
+
+/** 跑一条安装命令但只保留成功/失败，丢弃原始输出（失败原因由调用方给受控文案）。 */
+async function callCommand(ctx, file, args, timeoutMs) {
+  if (typeof ctx.execCommand !== 'function') return false;
   try {
-    const out = await probes.runCommand(file, args, { timeoutMs });
+    const out = await ctx.execCommand(file, args, { timeoutMs });
     return Boolean(out && out.ok === true);
   } catch {
     return false;
@@ -232,7 +270,7 @@ async function installCommon(ctx) {
     steps.push(step('path-check', true, '用户 PATH 中缺少 msgbox；未修改环境变量，见 manualSteps'));
     const script = path.join(ctx.repoRoot, 'tools', 'add-to-path.ps1');
     manualSteps.push(`powershell -ExecutionPolicy Bypass -File "${script}"`);
-    manualSteps.push('执行后新开一个终端，PATH 才会生效；不会修改系统环境变量或注册表');
+    manualSteps.push('执行后新开一个终端，PATH 才会生效；本次未自动改环境，手动脚本会备份并修改用户级 PATH，不改机器级');
   }
   return result({
     host: 'common',
@@ -308,7 +346,7 @@ async function installCodex(ctx, action) {
     steps.push(step('install-mcp', false, '仓库缺少 codex-bridge/install.mjs'));
     return failedResult('codex', action, 'install-failed', '仓库里的 Codex 安装脚本缺失', steps);
   }
-  const installed = await callCommand(ctx.probes, process.execPath, [script], 120_000);
+  const installed = await callCommand(ctx, process.execPath, [script], 120_000);
   if (!installed) {
     steps.push(step('install-mcp', false, 'codex-bridge/install.mjs 执行失败'));
     return failedResult('codex', action, 'install-failed', 'Codex 安装脚本执行失败', steps);
@@ -673,10 +711,13 @@ function mergeClaudeSettings(ctx) {
 
 async function installClaude(ctx, action) {
   const steps = [];
-  const manualSteps = [
-    '已打开的 Claude 会话执行 /reload-plugins（新会话自动加载）',
-    '单独开一个 Claude 会话，输入 /msgbox-duty 作为值班会话，保持开着',
-  ];
+  // fix 只合并只读权限，不描述也不触发插件步骤；install/update 才给插件收尾步骤。
+  const manualSteps = action === 'fix'
+    ? []
+    : [
+      '已打开的 Claude 会话执行 /reload-plugins（新会话自动加载）',
+      '单独开一个 Claude 会话，输入 /msgbox-duty 作为值班会话，保持开着',
+    ];
   const marketplace = path.join(ctx.repoRoot, 'claude-bridge');
 
   if (action === 'install' || action === 'update') {
@@ -688,7 +729,7 @@ async function installClaude(ctx, action) {
         ['确认 claude 命令在 PATH 中可用后重试']);
     }
     if (action === 'install') {
-      const added = await callCommand(ctx.probes, claude,
+      const added = await callCommand(ctx, claude,
         ['plugin', 'marketplace', 'add', marketplace], 60_000);
       if (!added) {
         steps.push(step('claude-marketplace-add', false, 'claude plugin marketplace add 执行失败'));
@@ -696,7 +737,7 @@ async function installClaude(ctx, action) {
       }
       steps.push(step('claude-marketplace-add', true, `已添加本地市场 ${marketplace}`));
 
-      const installed = await callCommand(ctx.probes, claude,
+      const installed = await callCommand(ctx, claude,
         ['plugin', 'install', 'msgbox-claude-bridge@msgbox-claude', '--scope', 'user'], 60_000);
       if (!installed) {
         steps.push(step('claude-plugin-install', false, 'claude plugin install 执行失败'));
@@ -704,7 +745,7 @@ async function installClaude(ctx, action) {
       }
       steps.push(step('claude-plugin-install', true, '已按 user 范围安装 msgbox-claude-bridge@msgbox-claude'));
     } else {
-      const updated = await callCommand(ctx.probes, claude,
+      const updated = await callCommand(ctx, claude,
         ['plugin', 'marketplace', 'update', 'msgbox-claude'], 60_000);
       if (!updated) {
         steps.push(step('claude-marketplace-update', false, 'claude plugin marketplace update 执行失败'));
@@ -725,7 +766,7 @@ async function installClaude(ctx, action) {
     status: 'done',
     steps,
     manualSteps,
-    message: 'Claude 插件与只读权限已就绪',
+    message: action === 'fix' ? 'Claude 只读权限已就绪' : 'Claude 插件与只读权限已就绪',
   });
 }
 
@@ -778,7 +819,7 @@ async function installDsh(ctx, action) {
     steps.push(step('dsh-plugin-add', false, '仓库 dsh-bridge 不完整'));
     return failedResult('dsh', action, 'install-failed', '仓库里的 dsh 插件不完整', steps);
   }
-  const added = await callCommand(ctx.probes, dsh,
+  const added = await callCommand(ctx, dsh,
     ['plugin', '--profile', 'desktop', 'add', bridge], 120_000);
   if (!added) {
     steps.push(step('dsh-plugin-add', false, 'dsh plugin add 执行失败'));
@@ -842,7 +883,8 @@ async function execute(ctx, host, action) {
  *  - dataDir：数据目录（缺省 env.MSGBOX_DATA_DIR 或 ~/.msgbox）；
  *  - home：用户目录（缺省 env.USERPROFILE / env.HOME）；
  *  - env / platform / now：注入环境、平台、时钟（now 用于备份时间戳）；
- *  - probes：探测/执行函数集合，缺省 createDefaultProbes；测试注入假 runCommand/findCommand/listProcesses。
+ *  - probes：探测函数集合，缺省 createDefaultProbes；测试注入假 runCommand/findCommand/listProcesses；
+ *  - execCommand：安装命令执行器（可选注入）；缺省用异步 execFile，.cmd/.bat 逐参数加引号。
  */
 export function createInstaller(options = {}) {
   const env = options.env ?? process.env;
@@ -851,10 +893,13 @@ export function createInstaller(options = {}) {
   const home = options.home ?? homeDir(env);
   const dataDir = options.dataDir ?? (env.MSGBOX_DATA_DIR || path.join(home, '.msgbox'));
   const now = typeof options.now === 'function' ? options.now : Date.now;
+  const execCommand = typeof options.execCommand === 'function'
+    ? options.execCommand
+    : createExecCommand(platform);
 
   const defaults = createDefaultProbes({ repoRoot, dataDir, env, platform });
   const probes = { ...defaults, ...(options.probes ?? {}) };
-  const ctx = { repoRoot, dataDir, home, env, platform, probes, now };
+  const ctx = { repoRoot, dataDir, home, env, platform, probes, now, execCommand };
   const locks = new Set();
 
   async function run(host, action, ...rest) {

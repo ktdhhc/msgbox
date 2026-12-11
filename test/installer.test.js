@@ -3,6 +3,7 @@
 // 不调用真实 claude/codex/dsh/powershell，不碰真实 %USERPROFILE%\.msgbox 或宿主配置。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -44,14 +45,17 @@ function backupNames(home) {
 
 /**
  * 隔离环境：临时 home/dataDir/假 repo；命令、进程、命令查找全部替换为假实现。
- * 返回 calls 记录每次 runCommand 的 file/args，便于断言“零执行”。
+ * 返回 calls 记录每次调用的 kind（probe=只读版本探测，exec=安装命令）/file/args，
+ * 便于断言“零执行”和“安装命令走了异步执行器”。
+ * options.repoDirName 可让假仓库路径带空格（shell 引用测试用）；
+ * options.useDefaultExecCommand 时不注入假执行器，走真实异步 execFile。
  */
 function makeEnv(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'msgbox-installer-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, 'home');
   const dataDir = path.join(root, 'data');
-  const repoRoot = path.join(root, 'repo');
+  const repoRoot = path.join(root, options.repoDirName ?? 'repo');
   fs.mkdirSync(home, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
 
@@ -68,9 +72,14 @@ function makeEnv(t, options = {}) {
 
   const calls = [];
   const runCommand = async (file, args, opts) => {
-    calls.push({ file, args: Array.isArray(args) ? [...args] : args });
+    calls.push({ kind: 'probe', file, args: Array.isArray(args) ? [...args] : args });
     if (typeof options.runCommand === 'function') return options.runCommand(file, args, opts);
     return { ok: true, code: 0, stdout: '', stderr: '' };
+  };
+  const execCommand = async (file, args, opts) => {
+    calls.push({ kind: 'exec', file, args: Array.isArray(args) ? [...args] : args });
+    if (typeof options.execCommand === 'function') return options.execCommand(file, args, opts);
+    return { ok: true, stdout: '' };
   };
   const findCommand = (name) => (typeof options.findCommand === 'function'
     ? options.findCommand(name)
@@ -86,7 +95,7 @@ function makeEnv(t, options = {}) {
     PATHEXT: '.COM;.EXE;.BAT;.CMD',
     ...(options.env ?? {}),
   };
-  const installer = createInstaller({
+  const installerOptions = {
     repoRoot,
     dataDir,
     home,
@@ -94,8 +103,18 @@ function makeEnv(t, options = {}) {
     platform: 'win32',
     now: () => FIXED_NOW,
     probes: { runCommand, findCommand, listProcesses },
-  });
+  };
+  if (!options.useDefaultExecCommand) installerOptions.execCommand = execCommand;
+  const installer = createInstaller(installerOptions);
   return { root, home, dataDir, repoRoot, env, installer, calls };
+}
+
+function execCalls(env) {
+  return env.calls.filter((call) => call.kind === 'exec');
+}
+
+function probeCalls(env) {
+  return env.calls.filter((call) => call.kind === 'probe');
 }
 
 // ---- 导出契约 ---------------------------------------------------------------
@@ -151,6 +170,9 @@ test('common/fix：写入指向当前仓库的 cli.txt，PATH 缺失只进 manua
   assert.ok(manual.includes('powershell -ExecutionPolicy Bypass -File'));
   assert.ok(manual.includes(path.join(env.repoRoot, 'tools', 'add-to-path.ps1')));
   assert.ok(manual.includes('新开'));
+  assert.ok(manual.includes('用户级 PATH'));
+  assert.ok(manual.includes('不改机器级'));
+  assert.equal(manual.includes('不会修改'), false);
   assert.equal(fs.existsSync(path.join(env.dataDir, 'path-backup.txt')), false);
 });
 
@@ -252,10 +274,11 @@ test('codex：版本满足时用当前 node 执行仓库 codex-bridge/install.mj
   assert.equal(result.ok, true);
   assert.equal(result.status, 'done');
   assert.equal(result.errorCode, null);
-  const installCall = env.calls.find((call) => call.args.some((arg) => String(arg).endsWith('install.mjs')));
+  const installCall = execCalls(env).find((call) => call.args.some((arg) => String(arg).endsWith('install.mjs')));
   assert.ok(installCall, '缺少 install.mjs 调用');
   assert.equal(installCall.file, process.execPath);
   assert.deepEqual(installCall.args, [path.join(env.repoRoot, 'codex-bridge', 'install.mjs')]);
+  assert.equal(probeCalls(env).length, 1, '版本探测应仍走只读 probe');
   assert.ok(result.steps.some((s) => s.step === 'install-mcp' && s.ok === true));
 
   const manual = result.manualSteps.join(' ');
@@ -281,10 +304,10 @@ test('codex：安装脚本失败或抛异常只回受控原因，不泄露输出
   {
     const env = makeEnv(t, {
       findCommand: (name) => (name === 'codex' ? 'C:\\fake\\codex.cmd' : null),
-      runCommand: (file, args) => {
-        if (args[0] === '--version') return { ok: true, stdout: 'codex-cli 0.172.0' };
-        return { ok: false, code: 1, stdout: `token=${SENTINEL}`, stderr: `key=${SENTINEL}` };
-      },
+      runCommand: (file, args) => (args[0] === '--version'
+        ? { ok: true, stdout: 'codex-cli 0.172.0' }
+        : { ok: false }),
+      execCommand: () => ({ ok: false, stdout: `token=${SENTINEL}` }),
     });
     const result = await env.installer.run('codex', 'install');
     assert.equal(result.ok, false);
@@ -296,10 +319,10 @@ test('codex：安装脚本失败或抛异常只回受控原因，不泄露输出
   {
     const env = makeEnv(t, {
       findCommand: (name) => (name === 'codex' ? 'C:\\fake\\codex.cmd' : null),
-      runCommand: (file, args) => {
-        if (args[0] === '--version') return { ok: true, stdout: 'codex-cli 0.172.0' };
-        throw new Error(`boom ${SENTINEL}`);
-      },
+      runCommand: (file, args) => (args[0] === '--version'
+        ? { ok: true, stdout: 'codex-cli 0.172.0' }
+        : { ok: false }),
+      execCommand: () => { throw new Error(`boom ${SENTINEL}`); },
     });
     const result = await env.installer.run('codex', 'install');
     assert.equal(result.status, 'failed');
@@ -315,6 +338,7 @@ test('codex：安装脚本失败或抛异常只回受控原因，不泄露输出
     assert.equal(result.status, 'blocked');
     assert.equal(result.errorCode, 'codex-version');
     assert.equal(JSON.stringify(result).includes(SENTINEL), false);
+    assert.equal(execCalls(env).length, 0);
   }
 });
 
@@ -328,7 +352,8 @@ test('claude/install：市场添加与用户范围安装顺序正确，settings 
 
   assert.equal(result.ok, true);
   assert.equal(result.status, 'done');
-  assert.deepEqual(env.calls.map((call) => call.args), [
+  assert.ok(result.message.includes('插件'));
+  assert.deepEqual(execCalls(env).map((call) => call.args), [
     ['plugin', 'marketplace', 'add', path.join(env.repoRoot, 'claude-bridge')],
     ['plugin', 'install', 'msgbox-claude-bridge@msgbox-claude', '--scope', 'user'],
   ]);
@@ -349,7 +374,7 @@ test('claude/update：使用市场更新；fix 只合并设置且零命令', asy
   const updated = await env.installer.run('claude', 'update');
   assert.equal(updated.ok, true);
   assert.equal(updated.status, 'done');
-  assert.deepEqual(env.calls.map((call) => call.args), [
+  assert.deepEqual(execCalls(env).map((call) => call.args), [
     ['plugin', 'marketplace', 'update', 'msgbox-claude'],
   ]);
   assert.deepEqual(readJson(settingsFile(env.home)).permissions.allow, [CLAUDE_PERMISSION]);
@@ -369,6 +394,21 @@ test('claude/update：使用市场更新；fix 只合并设置且零命令', asy
   assert.equal(failed.status, 'failed');
   assert.equal(failed.errorCode, 'install-failed');
   assert.equal(missingCli.calls.length, 0);
+});
+
+test('claude/fix：无插件时只报告只读权限完成，不追加插件安装', async (t) => {
+  const env = makeEnv(t, { findCommand: () => null });
+  const result = await env.installer.run('claude', 'fix');
+
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'done');
+  assert.equal(result.errorCode, null);
+  assert.ok(result.message.includes('只读权限'));
+  assert.equal(result.message.includes('插件'), false);
+  assert.deepEqual(result.steps.map((s) => s.step), ['claude-settings']);
+  assert.deepEqual(result.manualSteps, []);
+  assert.equal(env.calls.length, 0, 'fix 不应触发插件安装');
+  assert.deepEqual(readJson(settingsFile(env.home)).permissions.allow, [CLAUDE_PERMISSION]);
 });
 
 test('claude/fix：内联数组 + 中文 + CRLF 无损合并，先备份再写', async (t) => {
@@ -536,7 +576,8 @@ test('dsh：版本不符零注册，运行中返回 dsh-running，退出后注�
     assert.equal(result.status, 'blocked');
     assert.equal(result.errorCode, 'dsh-version');
     assert.equal(env.calls.length, 1);
-    assert.ok(env.calls.every((call) => call.args[0] === '--version'));
+    assert.ok(env.calls.every((call) => call.kind === 'probe' && call.args[0] === '--version'));
+    assert.equal(execCalls(env).length, 0);
   }
   {
     const env = makeEnv(t, { findCommand: () => null });
@@ -554,7 +595,8 @@ test('dsh：版本不符零注册，运行中返回 dsh-running，退出后注�
     assert.equal(result.status, 'blocked');
     assert.equal(result.errorCode, 'dsh-version');
     assert.equal(env.calls.length, 1);
-    assert.ok(env.calls.every((call) => call.args[0] === '--version'));
+    assert.ok(env.calls.every((call) => call.kind === 'probe' && call.args[0] === '--version'));
+    assert.equal(execCalls(env).length, 0);
   }
   {
     const env = makeEnv(t, {
@@ -569,7 +611,8 @@ test('dsh：版本不符零注册，运行中返回 dsh-running，退出后注�
     assert.equal(result.status, 'dsh-running');
     assert.equal(result.errorCode, 'dsh-running');
     assert.ok(result.manualSteps.join(' ').includes('托盘'));
-    assert.ok(env.calls.every((call) => call.args[0] === '--version'));
+    assert.ok(env.calls.every((call) => call.kind === 'probe' && call.args[0] === '--version'));
+    assert.equal(execCalls(env).length, 0);
   }
   {
     const env = makeEnv(t, {
@@ -583,7 +626,7 @@ test('dsh：版本不符零注册，运行中返回 dsh-running，退出后注�
     assert.equal(result.ok, true);
     assert.equal(result.status, 'done');
     assert.equal(result.errorCode, null);
-    const addCall = env.calls.find((call) => call.args[0] === 'plugin');
+    const addCall = execCalls(env).find((call) => call.args[0] === 'plugin');
     assert.ok(addCall, '缺少 dsh plugin add 调用');
     assert.deepEqual(addCall.args, ['plugin', '--profile', 'desktop', 'add', path.join(env.repoRoot, 'dsh-bridge')]);
     assert.ok(result.manualSteps.join(' ').includes('重新打开 DeepSeek Harness'));
@@ -591,10 +634,8 @@ test('dsh：版本不符零注册，运行中返回 dsh-running，退出后注�
   {
     const env = makeEnv(t, {
       findCommand: (name) => (name === 'dsh' ? 'C:\\fake\\dsh.cmd' : null),
-      runCommand: (file, args) => {
-        if (args[0] === '--version') return { ok: true, stdout: '0.2.2' };
-        return { ok: false, code: 1 };
-      },
+      runCommand: (file, args) => (args[0] === '--version' ? { ok: true, stdout: '0.2.2' } : { ok: false }),
+      execCommand: () => ({ ok: false }),
       listProcesses: () => [],
     });
     const result = await env.installer.run('dsh', 'install');
@@ -602,6 +643,52 @@ test('dsh：版本不符零注册，运行中返回 dsh-running，退出后注�
     assert.equal(result.status, 'failed');
     assert.equal(result.errorCode, 'install-failed');
   }
+});
+
+// ---- shell 引用（真实 .cmd） -------------------------------------------------
+
+test('含空格路径：.cmd 安装命令的实际 argv 不被拆分', async (t) => {
+  if (process.platform !== 'win32') {
+    t.skip('仅 Windows 需要验证 .cmd shell 边界');
+    return;
+  }
+  let fakeCmd = null;
+  const env = makeEnv(t, {
+    useDefaultExecCommand: true,
+    repoDirName: path.join('My Projects', 'msgbox'),
+    findCommand: (name) => (name === 'dsh' ? fakeCmd : null),
+    runCommand: (file, args) => (args[0] === '--version'
+      ? { ok: true, stdout: '0.2.3' }
+      : { ok: false }),
+    listProcesses: () => [],
+  });
+  fakeCmd = path.join(env.root, 'fake-dsh.cmd');
+  const argsFile = path.join(env.root, 'fake-dsh-args.txt');
+  fs.writeFileSync(fakeCmd, [
+    '@echo off',
+    '> "%~dp0fake-dsh-args.txt" echo %~1',
+    '>> "%~dp0fake-dsh-args.txt" echo %~2',
+    '>> "%~dp0fake-dsh-args.txt" echo %~3',
+    '>> "%~dp0fake-dsh-args.txt" echo %~4',
+    '>> "%~dp0fake-dsh-args.txt" echo %~5',
+    'exit /b 0',
+    '',
+  ].join('\r\n'), 'utf8');
+
+  const result = await env.installer.run('dsh', 'install');
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'done');
+  assert.equal(fs.existsSync(argsFile), true, '假 dsh 未被调用');
+  const lines = fs.readFileSync(argsFile, 'utf8').split(/\r?\n/);
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  assert.deepEqual(lines, [
+    'plugin',
+    '--profile',
+    'desktop',
+    'add',
+    path.join(env.repoRoot, 'dsh-bridge'),
+  ]);
+  assert.ok(lines[4].includes('My Projects'), '含空格路径应作为单个 argv 传入');
 });
 
 // ---- ZCode ------------------------------------------------------------------
@@ -633,10 +720,10 @@ function deferred() {
 function codexProbes(installImpl) {
   return {
     findCommand: (name) => (name === 'codex' ? 'C:\\fake\\codex.cmd' : null),
-    runCommand: async (file, args) => {
-      if (args[0] === '--version') return { ok: true, stdout: 'codex-cli 0.172.0' };
-      return installImpl();
-    },
+    runCommand: async (file, args) => (args[0] === '--version'
+      ? { ok: true, stdout: 'codex-cli 0.172.0' }
+      : { ok: false }),
+    execCommand: installImpl,
   };
 }
 
@@ -690,6 +777,103 @@ test('并发锁：第一次失败后也能释放', async (t) => {
 
   const third = await env.installer.run('codex', 'install');
   assert.equal(third.status, 'done');
+});
+
+// ---- 默认异步执行路径（真实 execFile + 两请求） -----------------------------
+
+/** 起一个随机端口 HTTP 壳，每个请求调用一次 installer.run('codex','install')。 */
+async function startInstallerServer(t, installer) {
+  const server = http.createServer(async (req, res) => {
+    const result = await installer.run('codex', 'install');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(result));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  const { port } = server.address();
+  return function call() {
+    return new Promise((resolve, reject) => {
+      const req = http.get({ hostname: '127.0.0.1', port, path: '/', agent: false }, (res) => {
+        let body = '';
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(body));
+          } catch (error) {
+            reject(error);
+          }
+        });
+      });
+      req.on('error', reject);
+    });
+  };
+}
+
+async function waitForFile(file, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(file)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+}
+
+function writeSlowInstallScript(env, marker, { exitCode = 0, delayMs = 350 } = {}) {
+  const script = path.join(env.repoRoot, 'codex-bridge', 'install.mjs');
+  fs.writeFileSync(script, [
+    "import fs from 'node:fs';",
+    `fs.writeFileSync(${JSON.stringify(marker)}, 'started');`,
+    `setTimeout(() => process.exit(${exitCode}), ${delayMs});`,
+    '',
+  ].join('\n'), 'utf8');
+}
+
+function defaultCodexEnv(t) {
+  return makeEnv(t, {
+    useDefaultExecCommand: true,
+    findCommand: (name) => (name === 'codex' ? 'C:\\fake\\codex.cmd' : null),
+    runCommand: (file, args) => (args[0] === '--version'
+      ? { ok: true, stdout: 'codex-cli 0.172.0' }
+      : { ok: false }),
+  });
+}
+
+test('默认异步执行路径：第一次挂起时第二次 busy，完成后能再进', async (t) => {
+  const env = defaultCodexEnv(t);
+  const marker = path.join(env.root, 'install-started.txt');
+  writeSlowInstallScript(env, marker, { exitCode: 0 });
+  const call = await startInstallerServer(t, env.installer);
+
+  const first = call();
+  assert.equal(await waitForFile(marker), true, '安装命令没有启动');
+  const second = await call();
+  assert.equal(second.status, 'busy');
+  assert.equal(second.errorCode, 'busy');
+  const firstResult = await first;
+  assert.equal(firstResult.status, 'done');
+  const third = await call();
+  assert.equal(third.status, 'done');
+});
+
+test('默认异步执行路径：第一次失败后能再进', async (t) => {
+  const env = defaultCodexEnv(t);
+  const marker = path.join(env.root, 'install-started.txt');
+  writeSlowInstallScript(env, marker, { exitCode: 1 });
+  const call = await startInstallerServer(t, env.installer);
+
+  const first = call();
+  assert.equal(await waitForFile(marker), true, '安装命令没有启动');
+  const second = await call();
+  assert.equal(second.status, 'busy');
+  const firstResult = await first;
+  assert.equal(firstResult.status, 'failed');
+  assert.equal(firstResult.errorCode, 'install-failed');
+  const third = await call();
+  assert.notEqual(third.status, 'busy');
+  assert.equal(third.status, 'failed');
 });
 
 // ---- 白名单与脱敏 -----------------------------------------------------------

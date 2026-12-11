@@ -355,7 +355,9 @@ export function createDefaultProbes({
       } else if (win && /\.(cmd|bat)$/i.test(file)) {
         // .cmd/.bat 经 shell 执行；整条命令作为 file 传入、不再传 args，
         // 避免 Node 24 对「shell + args」的弃用警告，也避免参数被二次拆分。
-        const line = [/\s/.test(file) ? `"${file}"` : file, ...args.map(String)].join(' ');
+        // 每个参数单独加双引号：路径含空格时 shell 不会把它拆成多个 argv。
+        const quote = (value) => `"${String(value).replace(/"/g, '\\"')}"`;
+        const line = [quote(file), ...args.map(quote)].join(' ');
         stdout = execFileSync(line, { ...opts, shell: true });
       } else {
         stdout = execFileSync(file, args, opts);
