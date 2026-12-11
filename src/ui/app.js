@@ -538,6 +538,8 @@ async function refresh(opts = {}) {
   try {
     const data = await api('/api/overview?limit=300');
     state.overview = data;
+    // 导航「给你的」计数：未完成通知数（pending / notified），与视图同一口径。
+    setNavCount('inbox', inboxPendingCount(data));
     state.gate = null;
     setHubStatus(true, data.port);
     const updated = $('#updated');
@@ -622,12 +624,182 @@ onAction('sessions.open', (el) => openSession(el.dataset.ref));
  * 视图 3/6 · 给你的
  * ========================================================================== */
 
-function viewInbox() {
-  return placeholderPanel('给你的', '回报、提问和被扣下的消息会在接通后显示');
+// 请求进行中的条目：key 为 notice:<id> / held:<taskId>。同一扣下任务的两个按钮共用一把锁，
+// 放行与丢弃同时点也只发一个请求；失败后解锁并保留条目，可重试。
+const inboxBusy = new Map();
+const inboxErrors = new Map();
+
+const INBOX_KIND = {
+  report: ['回报', 'green'],
+  ask: ['提问', 'violet'],
+  held: ['被扣下', 'red'],
+  done: ['做完提醒', 'amber'],
+  attention: ['等处理提醒', 'amber'],
+};
+
+// 扣下原因码 → 人话；具体阈值由后端决定，这里不重复写死。
+const INBOX_HELD_REASON = {
+  auto: '没有你参与，连续自动来回超过上限，被扣下',
+  rate: '同一会话短时间内发得过多，被扣下',
+};
+
+/** 来源/去向显示名：先看用户自定义身份，否则原样显示地址（调用方负责 esc）。 */
+function inboxAddrName(ref) {
+  if (!ref) return '未知来处';
+  if (ref === 'user') return '你';
+  if (ref === 'webhook') return 'Webhook 接入';
+  const ids = (state.overview && state.overview.identities) || [];
+  const id = ids.find((i) => i && i.target === ref);
+  return id && id.name ? id.name : ref;
 }
 
-// 01 预留：04 在本区替换占位并补齐已看/放行/丢弃。
-onAction('inbox.mark-seen', () => toast('消息处理尚未接线'));
+/** 未完成通知数：pending 待转告 + notified 已转告未确认。 */
+function inboxPendingCount(overview = state.overview) {
+  const notices = overview && Array.isArray(overview.notices) ? overview.notices : [];
+  return notices.filter((n) => n && n.status !== 'done').length;
+}
+
+/** 原型 pending / relayed / done 三段文案对应真实 pending / notified / done。 */
+function inboxNoticeStatus(n) {
+  if (n.status === 'done') return '已看';
+  if (n.status === 'notified') {
+    return n.notifiedTo === 'webhook' ? '已叫醒 Webhook 接入' : `已转到「${n.notifiedTo || '会话'}」`;
+  }
+  return '待转告';
+}
+
+function inboxErrText(err) {
+  if (!err) return '未知错误';
+  const msg = err.message ? String(err.message) : String(err);
+  return err.code && err.code !== msg ? `${msg}（${err.code}）` : msg;
+}
+
+function viewInbox() {
+  const data = state.overview || {};
+  const notices = Array.isArray(data.notices) ? data.notices : [];
+  const held = Array.isArray(data.held) ? data.held : [];
+  const pending = notices.filter((n) => n && n.status !== 'done');
+  const done = notices.filter((n) => n && n.status === 'done');
+
+  const notice = (n) => {
+    const key = `notice:${n.id}`;
+    const busy = inboxBusy.has(key);
+    const err = inboxErrors.get(key);
+    const [label, tone] = INBOX_KIND[n.kind] || [String(n.kind || '消息'), ''];
+    return '<div class="notice' + (n.status === 'done' ? ' done' : '') + '">' +
+      '<span class="avatar a-user">你</span>' +
+      '<div class="n-main"><div class="n-head">' + chip(label, tone) +
+      `<b>${esc(inboxAddrName(n.from))}</b>` +
+      `<span style="margin-left:auto">${esc(ago(n.createdAt))}</span></div>` +
+      `<div class="n-text">${esc(n.text)}</div>` +
+      '<div class="n-foot">' + chip(inboxNoticeStatus(n)) +
+      (n.status !== 'done'
+        ? (busy ? '<span class="chip">处理中…</span>'
+          : `<button class="linkbtn" type="button" data-act="inbox.mark-seen" data-id="${esc(n.id)}">已看</button>`)
+        : '') +
+      (err ? `<span class="form-err">${esc(err)}</span>` : '') +
+      '</div></div></div>';
+  };
+
+  const heldCard = (h) => {
+    const key = `held:${h.taskId}`;
+    const busy = inboxBusy.get(key) || '';
+    const err = inboxErrors.get(key);
+    const reason = INBOX_HELD_REASON[h.heldReason] || h.heldReason || '防死循环扣下，等用户决定';
+    return '<div class="notice held-card">' + avatar(h.from) +
+      '<div class="n-main"><div class="n-head">' + chip('被扣下', 'red', reason) +
+      `<b>${esc(h.fromName || inboxAddrName(h.from))}</b><span>→</span>` +
+      `<b>${esc(h.toName || inboxAddrName(h.to))}</b>` +
+      `<span style="margin-left:auto">${esc(ago(h.at))}</span></div>` +
+      `<div class="n-text">${esc(h.text)}</div>` +
+      (err ? `<div class="form-err">${esc(err)}</div>` : '') +
+      '</div><div class="n-actions">' +
+      `<button class="btn sm primary" type="button" data-act="inbox.release" data-task="${esc(h.taskId)}"${busy ? ' disabled' : ''}>` +
+      `${busy === 'release' ? '放行中…' : '放行'}</button>` +
+      `<button class="btn sm ghost" type="button" data-act="inbox.drop" data-task="${esc(h.taskId)}"${busy ? ' disabled' : ''}>` +
+      `${busy === 'drop' ? '丢弃中…' : '丢弃'}</button>` +
+      '</div></div>';
+  };
+
+  return (pending.length
+    ? pending.map(notice).join('')
+    : '<div class="empty" style="margin-bottom:14px"><b>没有待办</b></div>') +
+
+    '<div class="block"><div class="block-head"><h2>被扣下的消息</h2>' +
+    `<span class="sub">${held.length ? `${held.length} 条等你决定` : ''}</span></div>` +
+    (held.length ? held.map(heldCard).join('') : '<div class="empty"><b>没有被扣下的消息</b></div>') +
+    '</div>' +
+
+    (done.length
+      ? '<div class="block"><div class="block-head"><h2>已经处理完的</h2><span class="sub">' +
+        `${done.length} 条</span></div><div class="panel"><div class="panel-body" style="padding:6px 15px">` +
+        done.map(notice).join('') + '</div></div></div>'
+      : '');
+}
+
+/** 标记已看：POST /api/ack，通知 id 必须是数值。成功后先本地置为已处理再拉取真实状态。 */
+async function inboxMarkSeen(el) {
+  const id = Number(el.dataset.id);
+  if (!Number.isInteger(id) || id < 1) return;
+  const key = `notice:${id}`;
+  if (inboxBusy.has(key)) return;
+  inboxBusy.set(key, 'ack');
+  inboxErrors.delete(key);
+  renderView();
+  try {
+    await api('/api/ack', { method: 'POST', body: JSON.stringify({ id }) });
+    inboxBusy.delete(key);
+    const n = ((state.overview && state.overview.notices) || []).find((x) => x && x.id === id);
+    if (n) {
+      n.status = 'done';
+      n.doneBy = 'ack';
+      n.doneAt = Date.now();
+    }
+    setNavCount('inbox', inboxPendingCount());
+    toast('已标记已看');
+    renderView();
+    await refresh();
+  } catch (err) {
+    inboxBusy.delete(key);
+    const text = `已看失败：${inboxErrText(err)}`;
+    inboxErrors.set(key, text);
+    toast(text);
+    renderView();
+  }
+}
+
+/** 放行 / 丢弃扣下的消息：POST /api/release|drop，标识用任务的 taskId。 */
+async function inboxHeldAction(el, op) {
+  const taskId = el.dataset.task || '';
+  if (!taskId) return;
+  const key = `held:${taskId}`;
+  if (inboxBusy.has(key)) return;
+  const verb = op === 'release' ? '放行' : '丢弃';
+  inboxBusy.set(key, op);
+  inboxErrors.delete(key);
+  renderView();
+  try {
+    await api(op === 'release' ? '/api/release' : '/api/drop', {
+      method: 'POST', body: JSON.stringify({ taskId }),
+    });
+    inboxBusy.delete(key);
+    const data = state.overview;
+    if (data && Array.isArray(data.held)) data.held = data.held.filter((h) => h && h.taskId !== taskId);
+    toast(`已${verb}`);
+    renderView();
+    await refresh();
+  } catch (err) {
+    inboxBusy.delete(key);
+    const text = `${verb}失败：${inboxErrText(err)}`;
+    inboxErrors.set(key, text);
+    toast(text);
+    renderView();
+  }
+}
+
+onAction('inbox.mark-seen', (el) => { void inboxMarkSeen(el); });
+onAction('inbox.release', (el) => { void inboxHeldAction(el, 'release'); });
+onAction('inbox.drop', (el) => { void inboxHeldAction(el, 'drop'); });
 
 /* ============================================================================
  * 视图 4/6 · 接入
