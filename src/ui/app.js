@@ -2167,13 +2167,13 @@ function webhookTestResultHtml(s) {
   if (run && run.error) {
     return '<div class="testbox fail"><span>✕ ' + esc(run.error) + '</span></div>';
   }
-  if (run && run.result) {
-    const r = run.result;
-    return r.ok
-      ? '<div class="testbox ok"><span>✓ ' + esc(webhookTestText(r)) + '</span></div>'
-      : '<div class="testbox fail"><span>✕ ' + esc(webhookTestText(r)) + '</span></div>';
+  const last = s.lastTest;
+  if (last) {
+    return last.ok
+      ? '<div class="testbox ok"><span>✓ ' + esc(webhookTestText(last)) + '</span></div>'
+      : '<div class="testbox fail"><span>✕ ' + esc(webhookTestText(last)) + '</span></div>';
   }
-  return `<div class="sec-note" style="margin-top:10px">最近测试：${esc(webhookTestText(s.lastTest))}</div>`;
+  return '<div class="sec-note" style="margin-top:10px">最近测试：还没测过</div>';
 }
 
 function webhookWizardHtml(s) {
@@ -2235,6 +2235,8 @@ function connectWebhookDetail() {
   const noSave = canSave ? '' : ' disabled';
   const busy = Boolean(webhookState.action && webhookState.action.phase === 'running');
   const testBusy = Boolean(webhookState.test && webhookState.test.phase === 'running');
+  // 保存/断开在等后端时锁住这两个框：请求发出去之后才输入的内容不属于这次提交，不能被结果清掉。
+  const lockInput = busy ? ' disabled' : noSave;
   const hasConfig = Boolean(s.urlSet || s.keySet);
   const actionKind = webhookState.action ? webhookState.action.kind : '';
   const saveLabel = busy && actionKind === 'save' ? '保存中…' : '保存';
@@ -2248,15 +2250,15 @@ function connectWebhookDetail() {
     '<div class="form" data-edit-region="webhook-form" style="display:grid;gap:9px;max-width:520px;margin-top:14px">' +
     '<div class="field"><label for="whUrl">webhook 地址</label>' +
     `<input id="whUrl" inputmode="url" placeholder="${s.urlSet ? '已设置，留空表示不改' : 'https://…'}"` +
-    ` autocomplete="off" spellcheck="false"${noSave}>` +
+    ` autocomplete="off" spellcheck="false"${lockInput}>` +
     '<small>接入方给的接收地址，必须 https 开头</small></div>' +
     '<div class="field"><label for="whKey">密钥</label>' +
     '<div style="display:flex;gap:6px;align-items:center">' +
     `<input id="whKey" type="${webhookState.showKey ? 'text' : 'password'}"` +
     ` placeholder="${s.keySet ? '已设置，留空表示不改' : '接入方给的密钥'}"` +
-    ` autocomplete="new-password" spellcheck="false" style="flex:1;min-width:0"${noSave}>` +
+    ` autocomplete="new-password" spellcheck="false" style="flex:1;min-width:0"${lockInput}>` +
     `<button class="linkbtn" type="button" data-act="webhook.toggle-key"` +
-    ` aria-pressed="${webhookState.showKey}"${noSave}>${webhookState.showKey ? '隐藏' : '显示'}</button>` +
+    ` aria-pressed="${webhookState.showKey}"${lockInput}>${webhookState.showKey ? '隐藏' : '显示'}</button>` +
     '</div><small>hub 推送时放在 Authorization: Bearer 后面</small></div>' +
     '<div class="form-foot" style="flex-wrap:wrap">' +
     `<button class="btn primary" type="button" data-act="webhook.save"${busy || testBusy ? ' disabled' : noSave}>${saveLabel}</button>` +
@@ -2370,7 +2372,7 @@ async function runWebhookTest() {
     toast('这个 hub 没有开启 webhook 管线，测试推送用不了');
     return;
   }
-  webhookState.test = { phase: 'running', result: null, error: null };
+  webhookState.test = { phase: 'running' };
   renderConnectIfActive();
   let res;
   try {
@@ -2384,8 +2386,9 @@ async function runWebhookTest() {
     return;
   }
   if (res.ok) {
+    // 完成结果只进 setup.lastTest：5 秒刷新读回后也是同一份，刷新不会留下旧的绿色结果。
     const result = (res.body && res.body.result) || null;
-    webhookState.test = { phase: 'done', result, error: null };
+    webhookState.test = null;
     if (result) webhookState.setup = { ...(webhookState.setup || {}), lastTest: result };
     webhookState.loadedAt = Date.now();
     toast(result && result.ok ? '测试推送已经被接入方收到' : '测试推送没成功');
@@ -2393,7 +2396,7 @@ async function runWebhookTest() {
     const text = res.errorCode === 'rate-limited'
       ? '一分钟最多测 5 次，稍等再试'
       : `没发出去：${res.message || res.errorCode || `HTTP ${res.httpStatus}`}`;
-    webhookState.test = { phase: 'done', result: null, error: text };
+    webhookState.test = { phase: 'done', error: text };
   }
   renderConnectIfActive();
 }

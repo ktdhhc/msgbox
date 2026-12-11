@@ -141,7 +141,7 @@ function loadWebhookView() {
   };
   const names = Object.keys(deps);
   const factory = new Function(...names,
-    `${section}\nreturn { connectWebhookDetail, webhookState, runWebhookSave, runWebhookTest,` +
+    `${section}\nreturn { connectWebhookDetail, webhookState, loadWebhookSetup, runWebhookSave, runWebhookTest,` +
     ' runWebhookClear, webhookConfigBody, webhookTestText, webhookBundleText, webhookWizardHtml };');
   const api = factory(...names.map((name) => deps[name]));
   return { api, deps, dom, toasts, calls, actions, setHandler: (fn) => { handler = fn; } };
@@ -218,6 +218,34 @@ test('保存：只提交填写的字段；成功清空，失败保留输入并�
   assert.match(h.api.webhookState.msg.text, /写环境变量失败/);
 });
 
+test('保存等待期间锁住地址/密钥，响应后恢复；等待中输入不会触发新的清空', async () => {
+  const h = loadWebhookView();
+  h.api.webhookState.setup = setupFixture({ configured: true, urlSet: true, keySet: true, urlOrigin: 'https://hook.example', urlHttps: true });
+  h.dom.whUrl.value = 'https://hook.example/next';
+  h.dom.whKey.value = '';
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  h.setHandler(async () => {
+    await gate;
+    return {
+      httpStatus: 200,
+      ok: true,
+      body: { ok: true, configured: true, urlSet: true, keySet: true, urlOrigin: 'https://hook.example', urlHttps: true },
+    };
+  });
+  const pending = h.api.runWebhookSave();
+  const locked = h.api.connectWebhookDetail();
+  assert.match(locked, /保存中…/);
+  assert.match(locked, /<input id="whUrl"[^>]* disabled>/, '保存中地址框应禁用');
+  assert.match(locked, /<input id="whKey"[^>]* disabled>/, '保存中密钥框应禁用');
+  assert.match(locked, /data-act="webhook\.toggle-key"[^>]* disabled/, '保存中显示/隐藏也禁用');
+  release();
+  await pending;
+  const unlocked = h.api.connectWebhookDetail();
+  assert.doesNotMatch(unlocked, /<input id="whUrl"[^>]* disabled>/);
+  assert.doesNotMatch(unlocked, /<input id="whKey"[^>]* disabled>/);
+});
+
 test('保存：本地拦下空表单、非 https 地址与含空白的密钥，不发请求', async () => {
   const h = loadWebhookView();
   h.api.webhookState.setup = setupFixture();
@@ -270,9 +298,25 @@ test('测试推送：展示 HTTP/耗时与失败原因，限流有提示，进�
     body: { ok: true, result: { ok: true, httpStatus: 200, ms: 123, at: Date.now() } },
   }));
   await h.api.runWebhookTest();
-  assert.equal(h.api.webhookState.test.result.ok, true);
+  assert.equal(h.api.webhookState.test, null, '完成结果不再留在 webhookState.test');
+  assert.equal(h.api.webhookState.setup.lastTest.ok, true, '完成结果写进 setup.lastTest');
   assert.match(h.api.connectWebhookDetail(), /HTTP 200 · 123 毫秒/);
   assert.match(h.api.connectWebhookDetail(), /testbox ok/);
+
+  // 刷新读到另一个标签页留下的失败结果：必须替换旧的绿色成功，不能继续显示 HTTP 200。
+  h.setHandler(async () => ({
+    httpStatus: 200,
+    ok: true,
+    body: setupFixture({
+      configured: true, urlSet: true, keySet: true,
+      lastTest: { ok: false, failure: 'unauthorized', at: Date.now() },
+    }),
+  }));
+  await h.api.loadWebhookSetup();
+  const refreshed = h.api.connectWebhookDetail();
+  assert.match(refreshed, /testbox fail/);
+  assert.match(refreshed, /密钥不对/);
+  assert.doesNotMatch(refreshed, /HTTP 200/, '旧的成功结果必须被刷新替换');
 
   h.setHandler(async () => ({
     httpStatus: 200,
