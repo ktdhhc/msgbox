@@ -1233,6 +1233,7 @@ const identityState = {
   loading: false,
   loadError: '',
   edit: null, // 正在编辑的记录快照；null = 新建
+  prefill: false, // 刚进入编辑的那一次重画：下拉要预填编辑对象的原指向，而不是沿用旧表单
   confirm: '', // 已点删除、等轻量确认的名字
   rowError: null, // { name, text }
   formError: '',
@@ -1252,6 +1253,44 @@ function identityTargetName(target) {
   if (target === 'webhook') return 'Webhook 接入';
   if (target.indexOf(':') <= 0) return hostMeta(target).name;
   return addrName(target);
+}
+
+/**
+ * 重画时下拉该选哪个值：表单已经渲染出来就沿用这一刻的值（哪怕它刚掉出 getSessions()），
+ * 只有刚进入编辑（prefill）或表单还没渲染时才回到编辑对象的原指向。
+ */
+function identityCurrentTarget({ hasForm, liveTarget, editTarget, prefill }) {
+  if (prefill || !hasForm) return editTarget || '';
+  return liveTarget == null ? '' : String(liveTarget);
+}
+
+/**
+ * 生成指向下拉的选项。selected 是这一刻表单上的指向：即使已经掉出最新的宿主/会话列表，
+ * 也要留一个选项——共享的 restoreEditing 只按 select.value 回填，没有对应选项就会变回空，
+ * 保存时就会误写成 target:null。保存或取消后表单清空，这个选项自然消失。
+ */
+function identityTargetOptions({ hostRows = [], sessions = [], selected = '' }) {
+  const known = new Set();
+  const opt = (value, label) => {
+    known.add(value);
+    return `<option value="${esc(value)}"${value === selected ? ' selected' : ''}>${esc(label)}</option>`;
+  };
+  const hostOpts = hostRows.length
+    ? '<optgroup label="本机宿主">' +
+      hostRows.map((h) => opt(h.host, `${h.name || hostMeta(h.host).name}（${h.host}）`)).join('') +
+      '</optgroup>'
+    : '';
+  const sessionOpts = sessions.length
+    ? '<optgroup label="已有会话">' +
+      sessions.map((s) => opt(s.ref, `${s.title}（${hostMeta(s.host).name}）`)).join('') +
+      '</optgroup>'
+    : '';
+  const keepOpts = selected && !known.has(selected)
+    ? '<optgroup label="当前选择">' +
+      opt(selected, `${identityTargetName(selected)} · ${selected}`) +
+      '</optgroup>'
+    : '';
+  return `<option value=""${selected === '' ? ' selected' : ''}>不指向</option>` + keepOpts + hostOpts + sessionOpts;
 }
 
 /** 身份接口的失败文案：invalid-input 统一成人话，其余保留受控 message 和错误码。 */
@@ -1334,9 +1373,15 @@ function identityStartEdit(name) {
   identityState.confirm = '';
   identityState.rowError = null;
   identityState.formError = '';
+  // 点行进编辑时把旧表单的焦点交出去：否则 captureEditing 会把清空后的旧值快照又还原回来，
+  // 盖掉下面按编辑对象做的预填。
+  const active = document.activeElement;
+  if (active && active.closest && active.closest('#identityForm') && typeof active.blur === 'function') active.blur();
   unmarkEditing('identity-form');
   identityResetFields();
+  identityState.prefill = true; // 这一次重画用编辑对象的原指向，之后沿用表单里实际选着的值
   renderView();
+  identityState.prefill = false;
   markEditing('identity-form');
 }
 
@@ -1445,26 +1490,19 @@ function viewIdentities() {
   const edit = identityState.edit;
   const editingName = edit ? edit.name : '';
 
-  // 指向选项：不指向 / 本机宿主 / 已有会话。当前值不在选项里时放进手动地址框。
+  // 指向选项：不指向 / 当前选择 / 本机宿主 / 已有会话。重画前表单里选着的指向即使已经
+  // 掉出最新 getSessions()，也要保留在下拉里，否则共享的 restoreEditing 会把空值填回来。
   const hostRows = ((state.overview && state.overview.table) || []).filter((h) => h && h.host);
   const sessions = getSessions().filter((s) => s.ref && s.ref.indexOf(':') > 0);
-  const hostValues = new Set(hostRows.map((h) => h.host));
-  const sessionValues = new Set(sessions.map((s) => s.ref));
-  const currentTarget = edit ? edit.target : '';
-  const targetInOptions = Boolean(currentTarget) && (hostValues.has(currentTarget) || sessionValues.has(currentTarget));
-  const manualValue = currentTarget && !targetInOptions ? currentTarget : '';
-  const selectedTarget = targetInOptions ? currentTarget : '';
-  const opt = (value, label) => `<option value="${esc(value)}"${value === selectedTarget ? ' selected' : ''}>${esc(label)}</option>`;
-  const hostOpts = hostRows.length
-    ? '<optgroup label="本机宿主">' +
-      hostRows.map((h) => opt(h.host, `${h.name || hostMeta(h.host).name}（${h.host}）`)).join('') +
-      '</optgroup>'
-    : '';
-  const sessionOpts = sessions.length
-    ? '<optgroup label="已有会话">' +
-      sessions.map((s) => opt(s.ref, `${s.title}（${hostMeta(s.host).name}）`)).join('') +
-      '</optgroup>'
-    : '';
+  const liveForm = $('#identityForm');
+  const liveTarget = liveForm && $('#idTarget') ? $('#idTarget').value : null;
+  const currentTarget = identityCurrentTarget({
+    hasForm: Boolean(liveForm),
+    liveTarget,
+    editTarget: edit ? edit.target : '',
+    prefill: identityState.prefill,
+  });
+  const targetOptions = identityTargetOptions({ hostRows, sessions, selected: currentTarget });
 
   const rows = ids.map((i) => {
     const name = i && i.name != null ? String(i.name) : '';
@@ -1512,9 +1550,9 @@ function viewIdentities() {
       : '<input id="idName" maxlength="40" placeholder="如 前端、审稿" autocomplete="off">') +
     '</div>' +
     '<div class="field"><label for="idTarget">指向</label>' +
-    `<select class="select" id="idTarget" style="width:100%"><option value="">不指向</option>${hostOpts}${sessionOpts}</select>` +
-    `<input id="idAddr" aria-label="手动输入指向地址" placeholder="或手动输入地址，如 zcode:sess_…"` +
-    ` autocomplete="off" value="${esc(manualValue)}">` +
+    `<select class="select" id="idTarget" style="width:100%">${targetOptions}</select>` +
+    '<input id="idAddr" aria-label="手动输入指向地址" placeholder="或手动输入地址，如 zcode:sess_…"' +
+    ' autocomplete="off">' +
     '<small>选宿主或已有会话，也可以手动输入一个地址；两者只填一个。</small></div>' +
     '<div class="field"><label for="idAlias">别名</label>' +
     `<input id="idAlias" placeholder="fe, 前端会话" autocomplete="off" value="${esc(edit ? edit.aliases.join(', ') : '')}"></div>` +

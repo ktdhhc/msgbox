@@ -27,6 +27,44 @@ function fnBody(src, signature) {
   assert.fail(`${signature} 的函数体不完整`);
 }
 
+/** 从源码里取出某个函数的完整源码（签名 + 函数体），供 Node 里直接执行纯函数。 */
+function fnSource(src, signature) {
+  const start = src.indexOf(signature);
+  assert.ok(start >= 0, `缺少 ${signature}`);
+  // 参数表可能是解构对象，先跳过配平的圆括号，再找函数体开括号。
+  let i = src.indexOf('(', start);
+  let paren = 0;
+  for (; i < src.length; i += 1) {
+    if (src[i] === '(') paren += 1;
+    else if (src[i] === ')') {
+      paren -= 1;
+      if (paren === 0) { i += 1; break; }
+    }
+  }
+  const open = src.indexOf('{', i);
+  assert.ok(open >= 0, `${signature} 没有函数体`);
+  let depth = 0;
+  for (let j = open; j < src.length; j += 1) {
+    if (src[j] === '{') depth += 1;
+    else if (src[j] === '}') {
+      depth -= 1;
+      if (depth === 0) return src.slice(start, j + 1);
+    }
+  }
+  assert.fail(`${signature} 的函数体不完整`);
+}
+
+/** app.js 里的函数直接 new Function 出来执行；外部引用用桩替换。 */
+function loadFn(signature, scope = {}) {
+  const names = Object.keys(scope);
+  const factory = new Function(...names, `return (${fnSource(js, signature)});`);
+  return factory(...names.map((n) => scope[n]));
+}
+
+const escStub = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+}[c]));
+
 test('app.js 身份视图：真实接口、编辑/删除状态、编辑保护与转义', () => {
   const start = js.indexOf('视图 5/6 · 身份');
   const end = js.indexOf('视图 6/6 · 高级与调试');
@@ -56,11 +94,15 @@ test('app.js 身份视图：真实接口、编辑/删除状态、编辑保护与
   assert.match(remove, /identityState\.confirm !== name/, '删除必须经过确认态');
   assert.match(remove, /JSON\.stringify\(\{ name, remove: true \}\)/);
 
-  // 指向：不指向 / 本机宿主 / 已有会话（getSessions）/ 手动地址，二选一。
-  assert.match(ids, /<option value="">不指向<\/option>/);
+  // 指向：不指向 / 当前选择 / 本机宿主 / 已有会话（getSessions）/ 手动地址，二选一。
+  assert.match(ids, /function identityTargetOptions\(/);
+  assert.match(ids, /不指向<\/option>/);
   assert.match(ids, /<optgroup label="本机宿主">/);
   assert.match(ids, /<optgroup label="已有会话">/);
+  assert.match(ids, /<optgroup label="当前选择">/);
   assert.match(ids, /const sessions = getSessions\(\)/);
+  assert.match(ids, /const liveTarget = liveForm && \$\('#idTarget'\) \? \$\('#idTarget'\)\.value : null/);
+  assert.match(ids, /identityTargetOptions\(\{ hostRows, sessions, selected: currentTarget \}\)/);
   assert.match(ids, /id="idAddr"/);
   assert.match(ids, /target: \(addr && addr\.value\.trim\(\)\) \|\| \(target && target\.value\.trim\(\)\) \|\| ''/);
   assert.match(ids, /id !== 'idTarget'/);
@@ -99,6 +141,61 @@ test('app.js 身份视图：真实接口、编辑/删除状态、编辑保护与
   assert.match(ids, /esc\(rowErr\)/);
   assert.match(ids, /esc\(identityState\.formError\)/);
   assert.match(ids, /esc\(identityState\.loadError\)/);
+});
+
+test('身份指向选项：会话掉出列表后仍保留当前选择，保存不会误写成 null', () => {
+  const targetOptions = loadFn('function identityTargetOptions(', {
+    esc: escStub,
+    hostMeta: (key) => ({ zcode: { name: 'ZCode' }, claude: { name: 'Claude Code' } }[key] || { name: key }),
+    identityTargetName: (t) => (t === 'user' ? '你' : t.includes(':') ? t.slice(t.indexOf(':') + 1) : t),
+  });
+  const currentTarget = loadFn('function identityCurrentTarget(');
+  const hostRows = [{ host: 'zcode', name: 'ZCode' }];
+  const sessions = [{ ref: 'zcode:sess_a', title: '甲', host: 'zcode' }];
+
+  // 列表里还有 A：在“已有会话”组里被选中，不生成多余的“当前选择”组。
+  let html = targetOptions({ hostRows, sessions, selected: 'zcode:sess_a' });
+  assert.doesNotMatch(html, /当前选择/);
+  assert.match(html, /<option value="zcode:sess_a" selected>甲（ZCode）<\/option>/);
+  assert.equal((html.match(/ selected>/g) || []).length, 1, '只能有一个选中项');
+
+  // 复现审查场景：表单里选着 A（只来自桥列表），A 掉出最新 getSessions()。
+  // 重画要沿用表单这一刻的值，选项里也留着 A，保存读到的才是 A 而不是空。
+  const selected = currentTarget({ hasForm: true, liveTarget: 'zcode:sess_a', editTarget: '', prefill: false });
+  assert.equal(selected, 'zcode:sess_a', '重画沿用表单这一刻选着的会话');
+  html = targetOptions({ hostRows, sessions: [], selected });
+  assert.match(html, /<optgroup label="当前选择">/);
+  assert.match(html, /<option value="zcode:sess_a" selected>sess_a · zcode:sess_a<\/option>/);
+  assert.equal((html.match(/ selected>/g) || []).length, 1, '只有一个选中项');
+  assert.ok(html.indexOf('当前选择') < html.indexOf('本机宿主'), '当前选择排在宿主/会话选项之前');
+
+  // 用户明确选了“不指向”：保持空，不生成当前选择组。
+  html = targetOptions({ hostRows, sessions: [], selected: '' });
+  assert.doesNotMatch(html, /当前选择/);
+  assert.match(html, /<option value="" selected>不指向<\/option>/);
+
+  // 当前选择是宿主：宿主组里选中，不重复生成。
+  html = targetOptions({ hostRows, sessions: [], selected: 'zcode' });
+  assert.doesNotMatch(html, /当前选择/);
+  assert.match(html, /<option value="zcode" selected>ZCode（zcode）<\/option>/);
+  assert.equal((html.match(/value="zcode"/g) || []).length, 1, '同一个值不能出现两次');
+
+  // 保留的地址进 HTML 前要转义。
+  html = targetOptions({ hostRows: [], sessions: [], selected: 'a"b' });
+  assert.match(html, /<option value="a&quot;b" selected>/);
+});
+
+test('身份当前指向：重画沿用表单这一刻的选择，只有进编辑那一次用原指向', () => {
+  const currentTarget = loadFn('function identityCurrentTarget(');
+  assert.equal(currentTarget({ hasForm: true, liveTarget: 'zcode:gone', editTarget: 'zcode:a', prefill: false }), 'zcode:gone',
+    '掉出列表的当前选择优先于编辑对象');
+  assert.equal(currentTarget({ hasForm: true, liveTarget: '', editTarget: 'zcode:a', prefill: false }), '',
+    '用户明确选了“不指向”就保持空');
+  assert.equal(currentTarget({ hasForm: true, liveTarget: '', editTarget: 'zcode:a', prefill: true }), 'zcode:a',
+    '刚进编辑时预填编辑对象的原指向');
+  assert.equal(currentTarget({ hasForm: false, liveTarget: null, editTarget: 'zcode:a', prefill: false }), 'zcode:a',
+    '表单还没渲染时用编辑对象');
+  assert.equal(currentTarget({ hasForm: false, liveTarget: null, editTarget: '', prefill: false }), '');
 });
 
 test('身份接口：新建/编辑/删除按代码契约，重新读取可见结果', async () => {
