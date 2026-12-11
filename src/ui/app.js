@@ -1688,8 +1688,8 @@ function connectItemHtml(item) {
   return `<button class="conn-item" type="button" data-act="connect.select" data-host="${esc(item.host)}"` +
     ` aria-pressed="${state.hostSel === item.host ? 'true' : 'false'}"${dim}>` +
     avatar(item.host) +
-    `<span class="ci-main"><span class="ci-name" style="display:block">${esc(item.name)}</span>` +
-    `<span class="ci-sub" style="display:block">${esc(sub)}</span></span>` +
+    `<span class="ci-main"><span class="ci-name">${esc(item.name)}</span>` +
+    `<span class="ci-sub">${esc(sub)}</span></span>` +
     `<span class="dot ${st.dot}"></span></button>`;
 }
 
@@ -1699,8 +1699,8 @@ function connectListHtml(detected, undetected, webhook) {
   const webItem = '<button class="conn-item" type="button" data-act="connect.select" data-host="webhook"' +
     ` aria-pressed="${state.hostSel === 'webhook' ? 'true' : 'false'}">` +
     '<span class="avatar a-webhook">W</span>' +
-    `<span class="ci-main"><span class="ci-name" style="display:block">${esc(webName)}</span>` +
-    `<span class="ci-sub" style="display:block">${configured ? '已配置' : '可选 · 未配置'}</span></span>` +
+    `<span class="ci-main"><span class="ci-name">${esc(webName)}</span>` +
+    `<span class="ci-sub">${configured ? '已配置' : '可选 · 未配置'}</span></span>` +
     `<span class="dot ${configured ? 'on' : 'idle'}"></span></button>`;
   const rows = (list) => list.map(connectItemHtml).join('');
   return '<div class="conn-list"><div class="panel">' +
