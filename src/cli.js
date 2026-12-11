@@ -1130,10 +1130,10 @@ async function verifyHost(connectTestFn, conn, host) {
   }
 }
 
-function skippedEntry(host, message) {
+function skippedEntry(host, message, manualSteps = []) {
   return {
     ok: true, host, action: 'skip', status: 'skipped',
-    steps: [], manualSteps: [], errorCode: null, message,
+    steps: [], manualSteps: dedupeSteps(manualSteps), errorCode: null, message,
   };
 }
 
@@ -1141,6 +1141,14 @@ function skippedEntry(host, message) {
 function doctorVersionBehind(h) {
   const c = compareVersions(h.installedVersion, h.latestVersion);
   return c !== null && c < 0;
+}
+
+/** 已安装且不落后时的跳过文案：只在版本相同时称「一致」；无法比较、高于仓库分别给准确说法。 */
+function doctorSkipMessage(h) {
+  const c = compareVersions(h.installedVersion, h.latestVersion);
+  if (c === null) return '无法比较版本，跳过自动更新';
+  if (c > 0) return '已安装版本高于仓库清单，无需更新，跳过';
+  return '已安装且与仓库版本一致，跳过';
 }
 
 function setupSummary(results, manualSteps) {
@@ -1265,8 +1273,9 @@ async function cmdSetup(flags, positional, deps) {
       entry = await runInstallerAction(installer, host, 'update');
       verify = entry.status === 'done';
     } else {
-      // 已安装且版本一致（或版本无法比较）：跳过并报告；宿主已安装，仍验证连通。
-      entry = skippedEntry(host, '已安装且与仓库版本一致，跳过');
+      // 已安装且不落后：跳过并报告（文案按版本比较结果区分「一致/无法比较/无需更新」）；
+      // 保留体检的人工步骤（值班会话、ZCode 授权等指引）；宿主已安装，仍验证连通。
+      entry = skippedEntry(host, doctorSkipMessage(h), h.manualSteps);
       verify = true;
     }
     if (verify) {
