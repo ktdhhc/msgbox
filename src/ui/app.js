@@ -2268,27 +2268,365 @@ onAction('connect.test', (el) => {
  * 视图 5/6 · 身份
  * ========================================================================== */
 
-function viewIdentities() {
-  return '<div class="idgrid">' +
-    '<div class="panel"><div class="panel-head"><h2>名字</h2></div>' +
-    '<div class="panel-body pad"><div class="empty"><b>身份列表尚未接线</b>' +
-    '<span class="faint">名字、指向和备注会在接通后显示</span></div></div></div>' +
-    '<div class="panel"><div class="panel-head"><h2>新建</h2></div><div class="panel-body pad">' +
-    '<div class="form" data-edit-region="identity-form">' +
-    '<div class="field"><label for="idName">名字</label>' +
-    '<input id="idName" maxlength="40" placeholder="如 前端、审稿" autocomplete="off"></div>' +
-    '<div class="field"><label for="idTarget">指向</label>' +
-    '<select class="select" id="idTarget" style="width:100%"><option value="">不指向</option></select></div>' +
-    '<div class="field"><label for="idAlias">别名</label>' +
-    '<input id="idAlias" placeholder="fe, 前端会话" autocomplete="off"></div>' +
-    '<div class="field"><label for="idDesc">备注</label>' +
-    '<input id="idDesc" placeholder="备注" autocomplete="off"></div>' +
-    '<div class="form-foot"><button class="btn primary" type="button" data-act="identities.save">保存</button></div>' +
-    '</div></div></div></div>';
+// 身份视图私有状态：列表以 GET /api/identities 为准，概览里的 identities 只做首次读取前的兜底。
+const IDENTITY_SYNC_MS = 1000; // 只防一次操作里连着重画时重复读；5 秒轮询和手动刷新都会补一次真实列表
+const identityState = {
+  list: null, // null = 还没读到过；[] = 真没有身份
+  loadAt: 0,
+  loading: false,
+  loadError: '',
+  edit: null, // 正在编辑的记录快照；null = 新建
+  prefill: false, // 刚进入编辑的那一次重画：下拉要预填编辑对象的原指向，而不是沿用旧表单
+  confirm: '', // 已点删除、等轻量确认的名字
+  rowError: null, // { name, text }
+  formError: '',
+  saving: false,
+  removing: '',
+};
+
+/** 列表读取结果优先；首次读取前先用概览里的同一份数据。 */
+function identityList() {
+  if (identityState.list !== null) return identityState.list;
+  return state.overview && Array.isArray(state.overview.identities) ? state.overview.identities : [];
 }
 
-// 01 只验证编辑保护，不接接口；05 在本区替换为真实保存/编辑/删除。
-onAction('identities.save', () => toast('身份保存尚未接线'));
+/** 指向的显示名：整个宿主显示宿主名，会话显示会话标题/身份名，兜底原地址。 */
+function identityTargetName(target) {
+  if (target === 'user') return '你';
+  if (target === 'webhook') return 'Webhook 接入';
+  if (target.indexOf(':') <= 0) return hostMeta(target).name;
+  return addrName(target);
+}
+
+/**
+ * 重画时下拉该选哪个值：表单已经渲染出来就沿用这一刻的值（哪怕它刚掉出 getSessions()），
+ * 只有刚进入编辑（prefill）或表单还没渲染时才回到编辑对象的原指向。
+ */
+function identityCurrentTarget({ hasForm, liveTarget, editTarget, prefill }) {
+  if (prefill || !hasForm) return editTarget || '';
+  return liveTarget == null ? '' : String(liveTarget);
+}
+
+/**
+ * 生成指向下拉的选项。selected 是这一刻表单上的指向：即使已经掉出最新的宿主/会话列表，
+ * 也要留一个选项——共享的 restoreEditing 只按 select.value 回填，没有对应选项就会变回空，
+ * 保存时就会误写成 target:null。保存或取消后表单清空，这个选项自然消失。
+ */
+function identityTargetOptions({ hostRows = [], sessions = [], selected = '' }) {
+  const known = new Set();
+  const opt = (value, label) => {
+    known.add(value);
+    return `<option value="${esc(value)}"${value === selected ? ' selected' : ''}>${esc(label)}</option>`;
+  };
+  const hostOpts = hostRows.length
+    ? '<optgroup label="本机宿主">' +
+      hostRows.map((h) => opt(h.host, `${h.name || hostMeta(h.host).name}（${h.host}）`)).join('') +
+      '</optgroup>'
+    : '';
+  const sessionOpts = sessions.length
+    ? '<optgroup label="已有会话">' +
+      sessions.map((s) => opt(s.ref, `${s.title}（${hostMeta(s.host).name}）`)).join('') +
+      '</optgroup>'
+    : '';
+  const keepOpts = selected && !known.has(selected)
+    ? '<optgroup label="当前选择">' +
+      opt(selected, `${identityTargetName(selected)} · ${selected}`) +
+      '</optgroup>'
+    : '';
+  return `<option value=""${selected === '' ? ' selected' : ''}>不指向</option>` + keepOpts + hostOpts + sessionOpts;
+}
+
+/** 身份接口的失败文案：invalid-input 统一成人话，其余保留受控 message 和错误码。 */
+function identityErrText(err) {
+  if (!err) return '未知错误';
+  const code = err.code ? String(err.code) : '';
+  if (code === 'invalid-input') return '名字、别名或指向不合法（invalid-input）';
+  const msg = err.message ? String(err.message) : String(err);
+  return code && code !== msg ? `${msg}（${code}）` : msg;
+}
+
+/**
+ * 只读补一次真实身份列表：身份页每次渲染时按 IDENTITY_SYNC_MS 节流触发，首次进入必读。
+ * 失败只记在列表上，不打断正在填写的表单；读到后重画当前视图。
+ */
+async function syncIdentities() {
+  if (identityState.loading || !token || state.gate) return;
+  if (Date.now() - identityState.loadAt < IDENTITY_SYNC_MS) return;
+  identityState.loading = true;
+  identityState.loadAt = Date.now();
+  try {
+    const r = await api('/api/identities');
+    identityState.list = Array.isArray(r.identities) ? r.identities : [];
+    identityState.loadError = '';
+  } catch (err) {
+    identityState.loadError = `身份读取失败：${identityErrText(err)}`;
+  } finally {
+    identityState.loading = false;
+    identityState.loadAt = Date.now();
+  }
+  if (state.view === 'identities' && !state.gate) renderView();
+}
+
+/**
+ * 把表单字段清空并把默认值一起改掉：编辑保护按“值 ≠ 默认值”判断脏，只清 value 会在
+ * 下一次重渲染时把旧内容又还原回来。取消编辑、保存成功、换编辑对象前都先走这里。
+ */
+function identityResetFields() {
+  const form = $('#identityForm');
+  if (!form) return;
+  for (const f of $$('input, select', form)) {
+    if (f.tagName === 'SELECT') {
+      for (const o of f.options) {
+        o.selected = o.value === '';
+        o.defaultSelected = o.selected;
+      }
+    } else {
+      f.value = '';
+      f.defaultValue = '';
+    }
+  }
+}
+
+/** 表单当前值：手动地址优先于下拉选择（两者在页面上互斥）。 */
+function identityFormValues() {
+  const name = $('#idName');
+  const aliases = $('#idAlias');
+  const addr = $('#idAddr');
+  const target = $('#idTarget');
+  const description = $('#idDesc');
+  return {
+    name: name ? name.value.trim() : '',
+    aliases: aliases ? aliases.value.split(',').map((x) => x.trim()).filter(Boolean) : [],
+    target: (addr && addr.value.trim()) || (target && target.value.trim()) || '',
+    description: description ? description.value.trim() : '',
+  };
+}
+
+/** 进入编辑态：预填该记录；换对象前先清脏并解除保护，避免旧值被还原到新表单。 */
+function identityStartEdit(name) {
+  if (identityState.edit && identityState.edit.name === name) return; // 已在编辑它，别冲掉未保存的改动
+  const rec = identityList().find((i) => i && i.name === name);
+  if (!rec) return;
+  identityState.edit = {
+    name: String(rec.name || ''),
+    aliases: Array.isArray(rec.aliases) ? rec.aliases.filter((a) => typeof a === 'string') : [],
+    target: typeof rec.target === 'string' ? rec.target : '',
+    description: typeof rec.description === 'string' ? rec.description : '',
+  };
+  identityState.confirm = '';
+  identityState.rowError = null;
+  identityState.formError = '';
+  // 点行进编辑时把旧表单的焦点交出去：否则 captureEditing 会把清空后的旧值快照又还原回来，
+  // 盖掉下面按编辑对象做的预填。
+  const active = document.activeElement;
+  if (active && active.closest && active.closest('#identityForm') && typeof active.blur === 'function') active.blur();
+  unmarkEditing('identity-form');
+  identityResetFields();
+  identityState.prefill = true; // 这一次重画用编辑对象的原指向，之后沿用表单里实际选着的值
+  renderView();
+  identityState.prefill = false;
+  markEditing('identity-form');
+}
+
+/** 取消编辑：回到空的新建表单，并解除编辑区保护。 */
+function identityCancelEdit() {
+  identityState.edit = null;
+  identityState.formError = '';
+  unmarkEditing('identity-form');
+  identityResetFields();
+  renderView();
+}
+
+/** 删除的轻量确认：只切确认态，不发请求；再点“确认删除”才提交。 */
+function identityAskRemove(name) {
+  if (!name || identityState.removing) return;
+  identityState.confirm = name;
+  identityState.rowError = null;
+  renderView();
+}
+
+function identityCancelRemove() {
+  if (identityState.removing) return;
+  identityState.confirm = '';
+  renderView();
+}
+
+/** 保存：新建与编辑都走 POST /api/identity；编辑时名字锁定，只改指向、别名和说明。 */
+async function identitySave() {
+  if (identityState.saving || identityState.removing) return;
+  const form = identityFormValues();
+  const name = identityState.edit ? identityState.edit.name : form.name;
+  if (!name) {
+    identityState.formError = '先起个名字';
+    renderView();
+    return;
+  }
+  identityState.saving = true;
+  identityState.formError = '';
+  renderView();
+  try {
+    const r = await api('/api/identity', {
+      method: 'POST',
+      body: JSON.stringify({
+        name, aliases: form.aliases, target: form.target || null, description: form.description,
+      }),
+    });
+    identityState.list = Array.isArray(r.identities) ? r.identities : identityState.list;
+    identityState.loadAt = Date.now();
+    identityState.saving = false;
+    identityState.edit = null;
+    identityState.confirm = '';
+    identityState.rowError = null;
+    unmarkEditing('identity-form');
+    identityResetFields();
+    toast(`已保存「${name}」`);
+    renderView();
+    await refresh();
+  } catch (err) {
+    // 失败不清表单：保存按钮和字段都在编辑区里，重画时会把当前值还原回来。
+    identityState.saving = false;
+    identityState.formError = `保存失败：${identityErrText(err)}`;
+    toast(identityState.formError);
+    renderView();
+  }
+}
+
+/** 删除：确认后才发 POST /api/identity { name, remove: true }；成功后移除该记录。 */
+async function identityRemove(name) {
+  if (!name || identityState.saving || identityState.removing) return;
+  if (identityState.confirm !== name) return; // 没经过轻量确认不删
+  identityState.removing = name;
+  identityState.rowError = null;
+  renderView();
+  try {
+    const r = await api('/api/identity', {
+      method: 'POST',
+      body: JSON.stringify({ name, remove: true }),
+    });
+    identityState.list = Array.isArray(r.identities)
+      ? r.identities
+      : (identityState.list || []).filter((i) => i && i.name !== name);
+    identityState.loadAt = Date.now();
+    identityState.removing = '';
+    identityState.confirm = '';
+    if (identityState.edit && identityState.edit.name === name) {
+      identityState.edit = null;
+      identityState.formError = '';
+      unmarkEditing('identity-form');
+      identityResetFields();
+    }
+    toast(`已删除「${name}」`);
+    renderView();
+    await refresh();
+  } catch (err) {
+    identityState.removing = '';
+    identityState.rowError = { name, text: `删除失败：${identityErrText(err)}` };
+    toast(identityState.rowError.text);
+    renderView();
+  }
+}
+
+function viewIdentities() {
+  void syncIdentities(); // 首次进入必读；之后按 IDENTITY_SYNC_MS 节流
+
+  const ids = identityList();
+  const edit = identityState.edit;
+  const editingName = edit ? edit.name : '';
+
+  // 指向选项：不指向 / 当前选择 / 本机宿主 / 已有会话。重画前表单里选着的指向即使已经
+  // 掉出最新 getSessions()，也要保留在下拉里，否则共享的 restoreEditing 会把空值填回来。
+  const hostRows = ((state.overview && state.overview.table) || []).filter((h) => h && h.host);
+  const sessions = getSessions().filter((s) => s.ref && s.ref.indexOf(':') > 0);
+  const liveForm = $('#identityForm');
+  const liveTarget = liveForm && $('#idTarget') ? $('#idTarget').value : null;
+  const currentTarget = identityCurrentTarget({
+    hasForm: Boolean(liveForm),
+    liveTarget,
+    editTarget: edit ? edit.target : '',
+    prefill: identityState.prefill,
+  });
+  const targetOptions = identityTargetOptions({ hostRows, sessions, selected: currentTarget });
+
+  const rows = ids.map((i) => {
+    const name = i && i.name != null ? String(i.name) : '';
+    const aliases = i && Array.isArray(i.aliases) ? i.aliases.filter((a) => typeof a === 'string') : [];
+    const target = i && typeof i.target === 'string' ? i.target : '';
+    const desc = i && typeof i.description === 'string' ? i.description : '';
+    const confirming = identityState.confirm === name;
+    const removing = identityState.removing === name;
+    const rowErr = identityState.rowError && identityState.rowError.name === name
+      ? identityState.rowError.text : '';
+    const actions = confirming
+      ? '<span class="form-err" style="font-size:11.5px">删除？</span>' +
+        `<button class="linkbtn" type="button" data-act="identities.remove-confirm" data-name="${esc(name)}"` +
+        `${removing ? ' disabled' : ''}>${removing ? '删除中…' : '确认删除'}</button>` +
+        `<button class="linkbtn" type="button" data-act="identities.cancel-remove" data-name="${esc(name)}"` +
+        `${removing ? ' disabled' : ''}>取消</button>`
+      : `<button class="linkbtn" type="button" data-act="identities.remove" data-name="${esc(name)}">删除</button>`;
+    return '<div class="idrow" data-act="identities.edit" data-name="' + esc(name) + '"' +
+      ` title="点击编辑「${esc(name)}」"` +
+      ` style="cursor:pointer${edit && edit.name === name ? ';background:var(--accent-soft)' : ''}">` +
+      '<span class="iname">' + esc(name) +
+      aliases.map((a) => `<span class="alias">${esc(a)}</span>`).join('') + '</span>' +
+      `<span class="itarget" title="${esc(target)}">` +
+      esc(target ? `${identityTargetName(target)} · ${target}` : '—') + '</span>' +
+      `<span class="muted" style="font-size:12px">${esc(desc)}` +
+      `<span style="display:inline-flex;align-items:center;gap:8px;margin-left:8px">${actions}</span>` +
+      `${rowErr ? `<span class="form-err" style="display:block">${esc(rowErr)}</span>` : ''}` +
+      '</span></div>';
+  }).join('');
+
+  const busy = identityState.saving || Boolean(identityState.removing);
+  return '<div class="idgrid">' +
+    '<div class="panel"><div class="panel-head"><h2>名字</h2>' +
+    `<span class="right sec-note">${ids.length}</span></div>` +
+    (identityState.loadError ? `<p class="form-err" style="padding:8px 15px">${esc(identityState.loadError)}</p>` : '') +
+    (rows || '<div class="empty" style="margin:14px"><b>还没有名字</b></div>') +
+    '</div>' +
+    `<div class="panel"><div class="panel-head"><h2>${edit ? '编辑' : '新建'}</h2>` +
+    `${edit ? `<span class="right sec-note">${esc(editingName)}</span>` : ''}</div>` +
+    '<div class="panel-body pad"><div class="form" id="identityForm" data-edit-region="identity-form">' +
+    '<div class="field"><label for="idName">名字</label>' +
+    (edit
+      ? `<input id="idName" maxlength="40" autocomplete="off" value="${esc(editingName)}" readonly` +
+        ' title="编辑时名字不变；要改名请删除后重建"><small>编辑时名字不变；要改名请删除后重建。</small>'
+      : '<input id="idName" maxlength="40" placeholder="如 前端、审稿" autocomplete="off">') +
+    '</div>' +
+    '<div class="field"><label for="idTarget">指向</label>' +
+    `<select class="select" id="idTarget" style="width:100%">${targetOptions}</select>` +
+    '<input id="idAddr" aria-label="手动输入指向地址" placeholder="或手动输入地址，如 zcode:sess_…"' +
+    ' autocomplete="off">' +
+    '<small>选宿主或已有会话，也可以手动输入一个地址；两者只填一个。</small></div>' +
+    '<div class="field"><label for="idAlias">别名</label>' +
+    `<input id="idAlias" placeholder="fe, 前端会话" autocomplete="off" value="${esc(edit ? edit.aliases.join(', ') : '')}"></div>` +
+    '<div class="field"><label for="idDesc">备注</label>' +
+    `<input id="idDesc" placeholder="备注" autocomplete="off" value="${esc(edit ? edit.description : '')}"></div>` +
+    '<div class="form-foot">' +
+    `<button class="btn primary" type="button" data-act="identities.save"${busy ? ' disabled' : ''}>` +
+    `${identityState.saving ? '保存中…' : '保存'}</button>` +
+    (edit ? `<button class="btn ghost" type="button" data-act="identities.cancel"${busy ? ' disabled' : ''}>取消</button>` : '') +
+    `<span class="form-err">${esc(identityState.formError)}</span>` +
+    '</div></div></div></div></div>';
+}
+
+onAction('identities.edit', (el) => identityStartEdit(el.dataset.name));
+onAction('identities.save', () => { void identitySave(); });
+onAction('identities.cancel', () => identityCancelEdit());
+onAction('identities.remove', (el) => identityAskRemove(el.dataset.name));
+onAction('identities.cancel-remove', () => identityCancelRemove());
+onAction('identities.remove-confirm', (el) => { void identityRemove(el.dataset.name); });
+
+// 指向的两种输入方式互斥：选了下拉就清手动地址，手动输入了就把下拉退回“不指向”。
+document.addEventListener('change', (e) => {
+  if (!e.target || e.target.id !== 'idTarget') return;
+  const addr = $('#idAddr');
+  if (addr && e.target.value) addr.value = '';
+});
+document.addEventListener('input', (e) => {
+  if (!e.target || e.target.id !== 'idAddr') return;
+  const target = $('#idTarget');
+  if (target && e.target.value.trim()) target.value = '';
+});
 
 /* ============================================================================
  * 视图 6/6 · 高级与调试
