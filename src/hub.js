@@ -1851,6 +1851,11 @@ export function createHub(options = {}) {
         const p = phaseOf(ref);
         phases[ref] = { phase: p.phase, background: p.background, unsure: p.unsure, at: p.at, via: p.resumed?.via ?? null };
       }
+      // 逐会话待投递消息数：只算有明确会话引用、create/send、还在排队且没过期的任务。
+      const queuedBySession = {};
+      for (const row of store.queuedBySession({ now: config.now() })) {
+        queuedBySession[row.sessionRef] = row.queued;
+      }
       return sendJson(res, 200, {
         ok: true,
         now: config.now(),
@@ -1866,6 +1871,7 @@ export function createHub(options = {}) {
         events,
         forwards,
         phases,
+        queuedBySession,
       });
     }
 

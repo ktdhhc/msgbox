@@ -471,6 +471,9 @@ const state = {
   focusEdit: false, // 手动刷新时把焦点还回编辑区
   hostSel: '', // 接入视图预选宿主（06 用）
   advFilter: 'all', // 高级视图筛选（08 用）
+  phaseFilter: 'all', // 会话视图的状态分段
+  hostFilter: 'all', // 会话视图的宿主筛选
+  query: '', // 会话视图的关键字
 };
 let pollTimer = null;
 
@@ -512,12 +515,38 @@ function renderDrawer() {
     return;
   }
   const ref = state.sessionRef;
+  const ov = state.overview;
+  const s = sessionByRef(ref);
+  const phase = phaseOf(s);
+  // 往来：送进这个会话的（sessionRef）和它发出去的（from）都算。
+  const msgs = (ov?.forwards || []).filter((x) => x.sessionRef === ref || x.from === ref).slice(0, 5);
+  const evs = (ov?.events || []).filter((e) => e.sessionRef === ref).slice(0, 4);
+  const subs = s.subs.length
+    ? s.subs.map((w) => `${esc(w.who)}：${esc(w.on.join('、'))}${w.once ? '（一次性）' : ''}`).join('；')
+    : '—';
+
   drawer.innerHTML = '<div class="drawer-head">' + avatar(ref, true) +
-    '<div style="min-width:0"><h2>会话详情</h2>' +
+    '<div style="min-width:0"><h2>' + esc(s.title) + '</h2>' +
     `<div class="dh-sub">${esc(ref)}</div></div>` +
     '<button class="btn ghost icon" type="button" data-act="drawer.close" aria-label="关闭" style="margin-left:auto">✕</button>' +
     '</div><div class="drawer-body">' +
-    '<div class="empty"><b>会话详情尚未接线</b><span class="faint">会话列表接通后在这里显示</span></div>' +
+    '<div class="dsec"><h3>现在</h3><div>' + chip(phase.label, phase.tone, phase.why) + '</div>' +
+    (s.queued ? `<p style="margin-top:6px" class="mono">${s.queued} 条排队</p>` : '') + '</div>' +
+    '<div class="dsec"><h3>停下时提醒谁</h3>' +
+    `<div class="kv"><span class="k">订阅</span><span>${subs}</span></div>` +
+    `<div class="kv"><span class="k">宿主</span><span>${esc(hostMeta(s.host).name)} · ${tagOf(s.host)}</span></div>` +
+    `<div class="kv"><span class="k">最近</span><span>${esc(s.last || '—')} · ${ago(s.lastAt)}</span></div></div>` +
+    '<div class="dsec"><h3>最近的往来</h3>' + (msgs.length ? msgs.map((m) => {
+      const mine = m.from === ref;
+      const text = String(m.text == null ? '' : m.text);
+      return '<div class="dmsg"><div class="dm-head">' +
+        (mine ? `它发给 ${esc(addrName(m.to))}` : `来自 ${esc(addrName(m.from))}`) +
+        ` · ${ago(m.finishedAt || m.at)}</div>` +
+        `${esc(text.length > 90 ? `${text.slice(0, 90)}…` : text)}</div>`;
+    }).join('') : '<p class="muted">—</p>') + '</div>' +
+    '<div class="dsec"><h3>最近的结论</h3>' + (evs.length ? evs.map((e) =>
+      `<div class="devent"><span class="dt">${hhmm(e.at)}</span><span>${esc(eventBrief(e))}</span></div>`,
+    ).join('') : '<p class="muted">—</p>') + '</div>' +
     '<div class="drawer-foot"><button class="btn sm ghost icon" type="button" data-act="copy"' +
     ` data-copy="${esc(ref)}" aria-label="复制地址" title="复制地址">${I.copy}</button></div>` +
     '</div>';
@@ -542,6 +571,8 @@ async function refresh(opts = {}) {
     setNavCount('inbox', inboxPendingCount(data));
     state.gate = null;
     setHubStatus(true, data.port);
+    // 在线桥的实时列表按 15 秒节流另取，回来后再渲染一次；不拖慢这次 /api/overview 的显示。
+    void loadBridgeSessions();
     const updated = $('#updated');
     if (updated) updated.textContent = fmtNow();
     renderAll();
@@ -577,12 +608,301 @@ function stopPolling() {
   }
 }
 
+/* ---- 会话合并：Hub 已知会话 + 各在线桥的实时 list（15 秒节流）------------ */
+
+const BRIDGE_LIST_MS = 15000;
+const bridgeSessions = new Map(); // 完整会话地址 → { title, status, source, at }
+let bridgeListAt = 0; // 上次向在线桥要列表的时刻，用于 15 秒节流
+let bridgeListLoading = false;
+let lastSessionCount = -1; // 导航徽标只在会话数变化时重画
+
+// 会话现在的阶段：与原型一致的五种；另加「未知」，表示 Hub 还没收到它的停下事件。
+const SESSION_PHASE = {
+  running: ['在跑', 'blue', '宿主报告它正在跑'],
+  waiting: ['等你处理', 'red', '在等你审批或回答'],
+  paused: ['暂停', 'amber', '主 agent 停下了，还有后台任务'],
+  stopped: ['已停下', 'green', '主 agent 已经停下'],
+  offline: ['离线', 'red', '宿主没连上，消息在排队'],
+  unknown: ['未知', '', '还没收到它的停下事件'],
+};
+
+// 转发（Hub 代送的消息）的类别显示名；会话列表「最近」和抽屉里的往来共用。
+const FORWARD_KIND = {
+  notify: '回报', ask: '提问', done: '做完提醒', attention: '等处理提醒', 'user-notice': '转告',
+};
+// Hub 判定「又动起来了」的依据（phaseOf 里的 resumed.via）。
+const RESUME_WHY = {
+  'user-input': '停下后你又在里面输入了',
+  agent: '停下后它又发了回报/提问',
+  delivered: '停下后又有消息送进去了',
+  answered: '停下后审批/提问已经答了',
+};
+
+/** 桥列表里一条会话的完整地址：会话引用优先，其次嵌套 sessionId / id；缺宿主前缀就补上。 */
+function bridgeRefOf(host, s) {
+  const raw = typeof s.session === 'string' ? s.session
+    : s.session && typeof s.session.sessionId === 'string' ? s.session.sessionId
+      : typeof s.id === 'string' ? s.id : null;
+  if (!raw) return null;
+  return raw.includes(':') ? raw : `${host}:${raw}`;
+}
+
+/** 能列会话的在线派活桥：离线桥的 list 会排队干等，webhook 接入方没有 list。 */
+function listableHosts() {
+  return (state.overview?.table || []).filter((h) =>
+    h.online && h.via !== 'webhook' && (!Array.isArray(h.actions) || h.actions.includes('list')));
+}
+
 /**
- * 01 骨架：02 在本区合并 /api/overview 已知会话与各在线桥的实时 list 结果，
- * 返回统一的会话数组供概览/会话/抽屉复用。
+ * 15 秒最多问一次在线桥；离线桥不问。某桥列表失败只丢它自己的结果，
+ * Hub 已知会话照常显示，不因此整页报错。
+ */
+async function loadBridgeSessions() {
+  if (bridgeListLoading) return;
+  if (Date.now() - bridgeListAt < BRIDGE_LIST_MS) return;
+  bridgeListAt = Date.now();
+  bridgeListLoading = true;
+  let changed = false;
+  try {
+    await Promise.all(listableHosts().map(async (h) => {
+      let rows;
+      try {
+        const r = await api('/api/call', {
+          method: 'POST',
+          body: JSON.stringify({ host: h.host, action: 'list', input: { limit: 200 }, waitMs: 8000 }),
+        });
+        rows = (r && r.result && Array.isArray(r.result.sessions)) ? r.result.sessions : [];
+      } catch {
+        return; // 桥离线或列表失败：保留 Hub 已知会话
+      }
+      const fresh = new Map();
+      for (const s of rows) {
+        const ref = bridgeRefOf(h.host, s);
+        if (!ref) continue;
+        fresh.set(ref, {
+          title: typeof s.title === 'string' ? s.title : '',
+          status: typeof s.status === 'string' ? s.status : null,
+          // 'live' / 'saved' 用桥自己说的；桥没给 statusSource 时记 'unknown'，不冒充 saved。
+          source: s.statusSource === 'live' ? 'live' : s.statusSource === 'saved' ? 'saved' : 'unknown',
+          at: Date.now(),
+        });
+      }
+      // 这次没再出现的会话从缓存里去掉，避免宿主里已删除的会话一直挂在页面上。
+      for (const ref of [...bridgeSessions.keys()]) {
+        if (hostOf(ref) === h.host && !fresh.has(ref)) bridgeSessions.delete(ref);
+      }
+      for (const [ref, v] of fresh) bridgeSessions.set(ref, v);
+      changed = true;
+    }));
+  } finally {
+    bridgeListLoading = false;
+  }
+  if (changed && uiReady) renderAll();
+}
+
+function identityName(ref) {
+  const hit = (state.overview?.identities || []).find((i) => i.target === ref);
+  return hit ? hit.name : null;
+}
+
+/** 会话名：桥列表的真实标题优先，其次用户起的身份名，最后退回会话 id。 */
+function sessionTitle(ref, live) {
+  if (live && live.title) return live.title;
+  const named = identityName(ref);
+  if (named) return named;
+  const i = ref.indexOf(':');
+  return i > 0 ? ref.slice(i + 1) : ref;
+}
+
+/** 地址显示名：身份名 → 你 / Webhook 接入 → 桥列表标题 → 原地址。 */
+function addrName(ref) {
+  if (!ref) return '未知';
+  if (ref === 'user') return '你';
+  if (ref === 'webhook' || ref === 'dispatcher') return 'Webhook 接入';
+  return identityName(ref) || bridgeSessions.get(ref)?.title || ref;
+}
+
+function isHostOnline(host) {
+  if (!host) return false;
+  const row = (state.overview?.table || []).find((h) => h.host === host);
+  return Boolean(row && row.online);
+}
+
+// Hub 里这些阶段不能因为一条更旧的桥状态丢掉：等审批要你处理、暂停要留后台说明、
+// 在跑是 Hub 按「停下后又动起来」推的。
+const HUB_PROTECTED_PHASE = new Set(['waiting-you', 'paused', 'running']);
+
+/**
+ * 会话现在的阶段。宿主自己的实时状态比 Hub 记录新才作数；宿主没连上时只按 Hub 记着的
+ * 阶段说（桥缓存是掉线前的旧状态，不参与覆盖），但「等你处理」「暂停」照旧保留，
+ * 不因桥掉线丢掉待办和暂停说明。
+ */
+function sessionPhase(ref, { live, hostOnline, queued }) {
+  const hub = state.overview?.phases?.[ref] || null;
+  const hubAt = Number(hub?.at) || 0;
+  const bg = Number(hub?.background);
+  const unsure = Number(hub?.unsure) > 0
+    ? `；另有 ${hub.unsure} 个较早的后台任务没找到结束记录，没算进去` : '';
+
+  // 宿主没连上：Hub 记着要你处理的状态就保留，否则就是离线；桥里缓存的状态一概不用。
+  if (!hostOnline) {
+    const off = queued > 0 ? `宿主没连上，${queued} 条消息在排队` : '宿主没连上';
+    if (hub?.phase === 'waiting-you') return { key: 'waiting', why: `最近一次是等审批/提问；${off}` };
+    if (hub?.phase === 'paused') {
+      return { key: 'paused', why: `主 agent 停下了，后台还有 ${bg > 0 ? bg : '?'} 个任务没回来${unsure}；${off}` };
+    }
+    return { key: 'offline', why: off };
+  }
+
+  const status = (live && live.status) || '';
+  const liveAt = Number(live && live.at) || 0;
+  // 桥列表的状态来源：'live' 是宿主实时报的，'saved' 是宿主上一轮保存的结果，
+  // 'unknown' 是桥没给 statusSource（dsh / claude / codex / antigravity 都不给）。
+  const source = (live && live.source) || 'unknown';
+  const hubProtected = HUB_PROTECTED_PHASE.has(hub?.phase);
+
+  // 在跑 / 等审批：桥报的比 Hub 记的新就用它（saved 的这类状态也比 Hub 旧阶段有信息）。
+  if (status && status !== 'idle' && liveAt >= hubAt) {
+    if (status === 'running') return { key: 'running', why: '宿主报告主 agent 正在运行' };
+    if (status === 'needs_attention') return { key: 'waiting', why: '宿主报告会话在等审批/提问' };
+  }
+  // 空闲：只有 Hub 没有要保留的阶段时才采用。显式 saved 的 idle 是上一轮结果，桥没给
+  // 来源的 idle 是它现在的看法——两者都不该盖掉等审批/暂停/在跑，但 Hub 什么都没记时
+  // 要采用它（否则不报 statusSource 的桥会让会话一直挂着「未知」）。
+  if (status === 'idle' && !hubProtected) {
+    return {
+      key: 'stopped',
+      why: source === 'saved' && hub ? '宿主上一轮报告主 agent 空闲' : '宿主报告主 agent 空闲',
+    };
+  }
+  if (hub?.phase === 'running') return { key: 'running', why: RESUME_WHY[hub.via] || '停下后又动起来了' };
+  if (hub?.phase === 'waiting-you') return { key: 'waiting', why: '最近一次是等审批/提问' };
+  if (hub?.phase === 'paused') {
+    return { key: 'paused', why: `主 agent 停下了，后台还有 ${bg > 0 ? bg : '?'} 个任务没回来${unsure}` };
+  }
+  if (hub?.phase === 'stopped') {
+    return { key: 'stopped', why: `最近一次停下${bg > 0 ? `时还有 ${bg} 个后台任务` : '时没有确定在跑的后台任务'}${unsure}` };
+  }
+  return { key: 'unknown', why: '还没收到它的停下事件' };
+}
+
+/** 一条事件的短结论：会话列表「最近」和抽屉里的「最近的结论」共用。 */
+function eventBrief(e) {
+  const d = e.data || {};
+  switch (e.type) {
+    case 'session.idle': {
+      const bg = Number(d.background);
+      if (d.kind === 'restart') return '宿主重启后停下';
+      if (bg > 0) return `停下了，后台还有 ${bg} 个任务`;
+      return '停下了';
+    }
+    case 'session.needs_attention':
+      if (d.kind === 'approval') return '在等你审批';
+      if (d.kind === 'question') return '在等你回答';
+      return '在等你处理';
+    case 'agent.notify': return '发了一条回报';
+    case 'agent.ask': return '发了一条提问';
+    case 'user.input': return '你在这里亲手输入过';
+    case 'peer.message': return '收到一条用宿主工具发来的消息';
+    case 'bridge.online': return '桥上线';
+    case 'bridge.offline': return '桥离线';
+    case 'host.stuck': return `宿主离线，${d.queued ?? '?'} 条任务排队送不出去`;
+    case 'chain.held': return '一条消息被扣下';
+    default: return e.type;
+  }
+}
+
+/** 一条转发的短结论：送进这个会话的消息现在到哪一步。 */
+function forwardBrief(x) {
+  const kind = FORWARD_KIND[x.kind];
+  if (x.delivery === 'held') return '一条消息被扣下';
+  if (x.delivery === 'pending' || x.delivery === 'retrying') return '有一条消息在排队';
+  if (x.delivery === 'failed' || x.delivery === 'rejected' || x.delivery === 'dropped') return '一条消息没送到';
+  if (x.delivery === 'expired') return '一条消息过期没送到';
+  if (x.action === 'create') return '新建了会话';
+  return kind ? `收到一条${kind}` : '收到一条消息';
+}
+
+/**
+ * 合并 /api/overview 已知会话（事件、转发、订阅、逐会话待投递）与各在线桥 list
+ * 的实时结果，返回统一的会话数组供概览/会话/抽屉复用，按最近动静新→旧。
  */
 function getSessions() {
-  return [];
+  const ov = state.overview;
+  if (!ov) return [];
+  const refs = new Set();
+  const lastAt = new Map();
+  const bump = (ref, at) => {
+    if (ref && Number.isFinite(at) && at > (lastAt.get(ref) || 0)) lastAt.set(ref, at);
+  };
+  const lastEvent = new Map(); // 事件和转发都按新→旧给，每个会话留最新一条
+  const lastForward = new Map();
+  for (const e of ov.events || []) {
+    if (!e.sessionRef) continue;
+    refs.add(e.sessionRef);
+    bump(e.sessionRef, e.at);
+    if (!lastEvent.has(e.sessionRef)) lastEvent.set(e.sessionRef, e);
+  }
+  for (const x of ov.forwards || []) {
+    if (!x.sessionRef) continue;
+    refs.add(x.sessionRef);
+    bump(x.sessionRef, x.finishedAt || x.at);
+    if (!lastForward.has(x.sessionRef)) lastForward.set(x.sessionRef, x);
+  }
+  for (const w of ov.watches || []) if (w.sessionRef) refs.add(w.sessionRef);
+  for (const ref of Object.keys(ov.queuedBySession || {})) refs.add(ref);
+  for (const ref of bridgeSessions.keys()) refs.add(ref);
+
+  const sessions = [...refs].map((ref) => {
+    const live = bridgeSessions.get(ref);
+    const host = hostOf(ref) || null;
+    const queued = Number((ov.queuedBySession || {})[ref]) || 0;
+    const hostOnline = isHostOnline(host);
+    const phase = sessionPhase(ref, { live, hostOnline, queued });
+    const subs = (ov.watches || []).filter((w) => w.sessionRef === ref).map((w) => ({
+      who: addrName(w.subscriber),
+      on: (w.on || []).map((k) => (k === 'done' ? '做完' : k === 'attention' ? '等审批' : k)),
+      once: Boolean(w.once),
+    }));
+    const ev = lastEvent.get(ref);
+    const fw = lastForward.get(ref);
+    let last = '';
+    if (ev && (!fw || ev.at >= (fw.finishedAt || fw.at))) last = eventBrief(ev);
+    else if (fw) last = forwardBrief(fw);
+    if (last.length > 28) last = `${last.slice(0, 28)}…`;
+    return {
+      ref,
+      host,
+      title: sessionTitle(ref, live),
+      phase: phase.key,
+      why: phase.why,
+      queued,
+      subs,
+      last,
+      lastAt: lastAt.get(ref) || 0,
+      online: hostOnline,
+    };
+  });
+  sessions.sort((a, b) => b.lastAt - a.lastAt);
+  if (uiReady && sessions.length !== lastSessionCount) {
+    lastSessionCount = sessions.length;
+    setNavCount('sessions', sessions.length);
+  }
+  return sessions;
+}
+
+/** 抽屉按地址取会话；会话暂时不在合并集合里也保留抽屉（刷新时不自动关）。 */
+function sessionByRef(ref) {
+  return getSessions().find((s) => s.ref === ref) || {
+    ref, host: hostOf(ref), title: ref, phase: 'unknown', why: '', queued: 0,
+    subs: [], last: '', lastAt: 0, online: isHostOnline(hostOf(ref)),
+  };
+}
+
+/** 会话阶段的展示片段：标签、色调、说明；视图和抽屉共用。 */
+function phaseOf(s) {
+  const p = SESSION_PHASE[s.phase] || SESSION_PHASE.unknown;
+  return { key: s.phase, label: p[0], tone: p[1], why: s.why || p[2] };
 }
 
 /** 打开右侧会话抽屉；02 补齐详情内容，03/05/08 可直接调用。 */
@@ -613,12 +933,98 @@ onAction('overview.open-session', (el) => openSession(el.dataset.ref));
  * 视图 2/6 · 会话
  * ========================================================================== */
 
+// 会话视图自用的两个图标（搜索框、行尾箭头），与共享图标一样是内联 SVG。
+const I_SEARCH = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2l3 3"/></svg>';
+const I_CHEV = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>';
+
 function viewSessions() {
-  return placeholderPanel('会话', '会话列表和详情抽屉会在接通后显示');
+  const all = getSessions();
+  const q = state.query.trim().toLowerCase();
+  const inHost = (s) => state.hostFilter === 'all' || s.host === state.hostFilter;
+  const shown = all.filter((s) => {
+    if (!inHost(s)) return false;
+    if (state.phaseFilter !== 'all' && s.phase !== state.phaseFilter) return false;
+    if (!q) return true;
+    return `${s.title} ${s.ref} ${hostMeta(s.host).name}`.toLowerCase().includes(q);
+  });
+  const cnt = (k) => all.filter((s) => inHost(s) && s.phase === k).length;
+  const hseg = (k, inner, label) => '<button type="button" data-act="sessions.host"' +
+    ` data-host="${esc(k)}" aria-pressed="${state.hostFilter === k}"` +
+    ` title="${esc(label)}" aria-label="${esc(label)}">${inner}</button>`;
+  const hostKeys = [...new Set(all.map((s) => s.host).filter(Boolean))];
+  const hostBtns = hostKeys.map((k) => {
+    const m = hostMeta(k);
+    return hseg(k, `<span class="avatar a-${m.color}" style="width:18px;height:18px;border-radius:5px;font-size:10px">${esc(m.avatar)}</span>`, m.name);
+  }).join('');
+  const seg = (k, label, n) => '<button type="button" data-act="sessions.phase"' +
+    ` data-phase="${k}" aria-pressed="${state.phaseFilter === k}">${label} ` +
+    `<span style="color:var(--faint);font-variant-numeric:tabular-nums">${n}</span></button>`;
+
+  const rows = shown.map((s) => {
+    const p = phaseOf(s);
+    const subs = s.subs.length
+      ? s.subs.map((w) => `${esc(w.who)}：${esc(w.on.join('、'))}${w.once ? '（一次性）' : ''}`).join('；')
+      : '—';
+    return '<button class="srow" type="button" data-act="sessions.open"' +
+      ` data-ref="${esc(s.ref)}">` +
+      avatar(s.ref) +
+      '<span style="min-width:0"><span class="ttl"><span>' + esc(s.title) + '</span>' +
+      tagOf(s.host) + (s.queued ? chip(`${s.queued} 条排队`, 'amber') : '') + '</span>' +
+      `<span class="ref">${esc(s.ref)}</span></span>` +
+      `<span>${chip(p.label, p.tone, p.why)}</span>` +
+      `<span class="subs">${subs}</span>` +
+      `<span class="when">${ago(s.lastAt)}<br><span style="color:var(--faint)">${esc(s.last || '—')}</span></span>` +
+      `<span class="chev">${I_CHEV}</span></button>`;
+  }).join('');
+
+  return '<div class="toolbar">' +
+    '<div class="segs" role="group" aria-label="按状态筛选">' +
+    seg('all', '全部', all.filter(inHost).length) + seg('running', '在跑', cnt('running')) +
+    seg('waiting', '等你处理', cnt('waiting')) + seg('stopped', '已停下', cnt('stopped')) +
+    seg('offline', '离线', cnt('offline')) +
+    '</div>' +
+    (hostBtns ? `<div class="segs" role="group" aria-label="按宿主筛选">${hseg('all', '全部', '全部宿主')}${hostBtns}</div>` : '') +
+    '<span class="tb-spacer"></span>' +
+    '<label class="search" data-edit-region="sessions-search">' + I_SEARCH +
+    `<input id="sessSearch" type="search" placeholder="搜会话名或地址" autocomplete="off" value="${esc(state.query)}">` +
+    '</label>' +
+    '</div>' +
+    '<div class="panel sessions">' +
+    '<div class="shead"><span></span><span>会话</span><span>现在</span>' +
+    '<span class="subs">停下时提醒谁</span><span class="when" style="text-align:right">最近</span><span></span></div>' +
+    (rows || '<div class="empty" style="margin:16px"><b>没有符合条件的会话</b></div>') +
+    '</div>';
 }
 
-// 01 预留：02 在本区替换占位并补齐筛选、搜索和会话行。
+// 02：状态分段、宿主图标筛选、关键字搜索和会话行。
 onAction('sessions.open', (el) => openSession(el.dataset.ref));
+onAction('sessions.phase', (el) => {
+  state.phaseFilter = el.dataset.phase || 'all';
+  renderView();
+});
+onAction('sessions.host', (el) => {
+  state.hostFilter = el.dataset.host || 'all';
+  renderView();
+});
+
+// 搜索框边打边筛：改完立刻重画，焦点和光标由共享的编辑保护还回去。
+// 中文输入法拼写期间先不重画（整块重渲染会打断候选词），拼完再筛。
+let searchComposing = false;
+document.addEventListener('compositionstart', (e) => {
+  if (e.target && e.target.id === 'sessSearch') searchComposing = true;
+});
+document.addEventListener('compositionend', (e) => {
+  if (!e.target || e.target.id !== 'sessSearch') return;
+  searchComposing = false;
+  state.query = e.target.value;
+  renderView();
+});
+document.addEventListener('input', (e) => {
+  const el = e.target;
+  if (!el || el.id !== 'sessSearch') return;
+  state.query = el.value;
+  if (!searchComposing) renderView();
+});
 
 /* ============================================================================
  * 视图 3/6 · 给你的
