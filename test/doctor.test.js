@@ -571,6 +571,32 @@ test('Claude：登记版本无法识别时不误报与仓库一致', async (t) =
   assert.ok(plugin.detail.includes('无法识别'));
 });
 
+test('Claude：CLI 成功返回空列表且无登记 → 已知未安装，可自动安装', async (t) => {
+  const { result } = await makeDoctor(t, {
+    findCommand: (name) => (name === 'claude' ? 'C:\\bin\\claude.exe' : null),
+    runCommand: () => ({ ok: true, code: 0, stdout: '[]' }),
+  });
+  const host = hostOf(result, 'claude');
+  assert.equal(host.detected, true);
+  assert.equal(host.installed, false);
+  const missing = getCheck(result, 'claude.plugin-missing');
+  assert.equal(missing.level, 'warn');
+  assert.equal(missing.fixable, true);
+  assert.deepEqual(FIX_TARGETS[missing.id], { host: 'claude', action: 'install' });
+});
+
+test('Claude：CLI 失败且无登记 → 未知，不选自动安装', async (t) => {
+  const { result } = await makeDoctor(t, {
+    findCommand: (name) => (name === 'claude' ? 'C:\\bin\\claude.exe' : null),
+    runCommand: () => ({ ok: false, code: 1, stdout: '', stderr: '' }),
+  });
+  const plugin = getCheck(result, 'claude.plugin');
+  assert.equal(plugin.level, 'warn');
+  assert.equal(plugin.fixable, false);
+  assert.ok(plugin.detail.includes('无法确认'));
+  assert.equal(FIX_TARGETS[plugin.id], undefined);
+});
+
 // ---- DeepSeek Harness -------------------------------------------------------
 
 test('dsh：版本规则 >=0.2.2 <0.3.0（含预发布）', async (t) => {
@@ -724,7 +750,10 @@ test('ZCode：已装插件、声明齐全、canAutoInstall:false', async (t) => 
       version: '0.4.5',
       grants: ['sessions.read', 'sessions.write', 'sessions.fullAccess', 'notifications'],
     }),
-    bridges: [{ host: 'zcode', bridgeId: 'zcode-bridge', online: true, version: '0.4.5' }],
+    bridges: [{
+      host: 'zcode', bridgeId: 'zcode-bridge', online: true, version: '0.4.5',
+      capabilities: ['sessions.read', 'sessions.write', 'sessions.fullAccess', 'notifications'],
+    }],
   });
   const host = hostOf(result, 'zcode');
   assert.equal(host.detected, true);
@@ -735,9 +764,50 @@ test('ZCode：已装插件、声明齐全、canAutoInstall:false', async (t) => 
   assert.equal(getCheck(result, 'zcode.plugin').level, 'ok');
   const grants = getCheck(result, 'zcode.grants');
   assert.equal(grants.level, 'ok');
+  assert.ok(grants.detail.includes('在线握手已含'));
   assert.ok(grants.detail.includes('声明已含，实际授权需在 ZCode 界面人工核对'));
   assert.equal(grants.fixable, false);
   assert.equal(getCheck(result, 'zcode.bridge-version').level, 'ok');
+});
+
+test('ZCode：在线握手缺项以桥 capabilities 为准，本地清单齐全也不报 ok', async (t) => {
+  const { result } = await makeDoctor(t, {
+    setup: (paths) => setupZcode(paths, {
+      version: '0.4.5',
+      grants: ['sessions.read', 'sessions.write', 'sessions.fullAccess', 'notifications'],
+    }),
+    bridges: [{
+      host: 'zcode', bridgeId: 'zcode-bridge', online: true, version: '0.4.5',
+      capabilities: ['sessions.read'],
+    }],
+  });
+  const grants = getCheck(result, 'zcode.grants');
+  assert.equal(grants.level, 'warn');
+  assert.equal(grants.fixable, false);
+  assert.ok(grants.detail.includes('在线握手缺少'));
+  assert.ok(grants.detail.includes('sessions.fullAccess'));
+  assert.ok(grants.detail.includes('notifications'));
+  assert.ok(grants.fixHint.includes('授权框'));
+  assert.ok(grants.fixHint.includes('完全访问'));
+  assert.ok(grants.fixHint.includes('系统通知'));
+  assert.ok(grants.fixHint.includes('重启 ZCode'));
+  assert.ok(hostOf(result, 'zcode').manualSteps.some((step) => step.includes('授权框')));
+});
+
+test('ZCode：在线 capabilities 齐全时以在线声明为准', async (t) => {
+  const { result } = await makeDoctor(t, {
+    setup: (paths) => setupZcode(paths, {
+      version: '0.4.5',
+      grants: ['sessions.read'], // 本地清单缺项，但在线握手齐全
+    }),
+    bridges: [{
+      host: 'zcode', bridgeId: 'zcode-bridge', online: true, version: '0.4.5',
+      capabilities: ['sessions.read', 'sessions.write', 'sessions.fullAccess', 'notifications'],
+    }],
+  });
+  const grants = getCheck(result, 'zcode.grants');
+  assert.equal(grants.level, 'ok');
+  assert.ok(grants.detail.includes('在线握手已含'));
 });
 
 test('ZCode：声明缺项、在线版本落后、installPath 不存在', async (t) => {
@@ -764,7 +834,10 @@ test('ZCode：声明缺项、在线版本落后、installPath 不存在', async 
         version: '0.4.4',
         grants: ['sessions.read', 'sessions.write', 'sessions.fullAccess', 'notifications'],
       }),
-      bridges: [{ host: 'zcode', bridgeId: 'zcode-bridge', online: true, version: '0.4.4' }],
+      bridges: [{
+        host: 'zcode', bridgeId: 'zcode-bridge', online: true, version: '0.4.4',
+        capabilities: ['sessions.read', 'sessions.write', 'sessions.fullAccess', 'notifications'],
+      }],
     });
     const outdated = getCheck(result, 'zcode.plugin-outdated');
     assert.equal(outdated.level, 'warn');
@@ -789,51 +862,98 @@ test('ZCode：声明缺项、在线版本落后、installPath 不存在', async 
 
 // ---- 默认 Hub 探针 ----------------------------------------------------------
 
-test('默认 Hub 探针：/api/connect 展平桥（含 modes），失败回退 /api/hosts', async (t) => {
+test('默认 Hub 探针：/api/hosts 的 capabilities 与 /api/connect 的 modes 按桥合并', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'msgbox-doctor-hub-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir, { recursive: true });
   fs.writeFileSync(path.join(dataDir, 'hub.json'), JSON.stringify({ port: 47831, token: 'fake-token' }), 'utf8');
   const env = { USERPROFILE: root, HOME: root, PATH: '' };
+  const allGrants = ['sessions.read', 'sessions.write', 'sessions.fullAccess', 'notifications'];
 
   {
     const calls = [];
     const fetchImpl = async (url) => {
       calls.push(url);
+      if (url.endsWith('/api/hosts')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            hosts: [
+              {
+                host: 'dsh', bridgeId: 'dsh-bridge', version: '0.2.1', online: true, capabilities: allGrants,
+              },
+              {
+                host: 'zcode', bridgeId: 'zcode-bridge', version: '0.4.5', online: true, capabilities: ['sessions.read'],
+              },
+            ],
+          }),
+        };
+      }
       return {
         ok: true,
         status: 200,
         json: async () => ({
           ok: true,
           port: 47831,
-          hosts: [{
-            host: 'dsh',
-            bridges: [{
-              bridgeId: 'dsh-bridge', version: '0.2.1', online: true, modes: ['build', 'yolo'],
-            }],
-          }],
+          hosts: [
+            { host: 'dsh', bridges: [{ bridgeId: 'dsh-bridge', version: '0.2.1', online: true, modes: ['build', 'yolo'] }] },
+            { host: 'zcode', bridges: [{ bridgeId: 'zcode-bridge', version: '0.4.5', online: true, modes: ['build'] }] },
+          ],
         }),
       };
     };
     const hub = await createDefaultProbes({ dataDir, env, platform: 'win32', fetchImpl }).fetchHub();
     assert.equal(hub.reachable, true);
-    assert.deepEqual(hub.hosts[0].modes, ['build', 'yolo']);
-    assert.ok(calls[0].endsWith('/api/connect'));
+    const dsh = hub.hosts.find((bridge) => bridge.host === 'dsh');
+    const zcode = hub.hosts.find((bridge) => bridge.host === 'zcode');
+    assert.deepEqual(dsh.modes, ['build', 'yolo']);
+    assert.deepEqual(dsh.capabilities, allGrants);
+    assert.deepEqual(zcode.modes, ['build']);
+    assert.deepEqual(zcode.capabilities, ['sessions.read']);
+    assert.ok(calls.some((url) => url.endsWith('/api/hosts')));
+    assert.ok(calls.some((url) => url.endsWith('/api/connect')));
     assert.ok(!JSON.stringify(hub).includes('fake-token'), '探测结果不应包含令牌');
   }
   {
+    // /api/connect 不可用：/api/hosts 仍返回桥与 capabilities，modes 为 null。
     const fetchImpl = async (url) => {
       if (url.endsWith('/api/connect')) return { ok: false, status: 404, json: async () => ({}) };
       return {
         ok: true,
         status: 200,
-        json: async () => ({ ok: true, hosts: [{ host: 'zcode', bridgeId: 'zcode-bridge', online: true }] }),
+        json: async () => ({
+          ok: true,
+          hosts: [{ host: 'zcode', bridgeId: 'zcode-bridge', online: true, capabilities: ['sessions.read'] }],
+        }),
       };
     };
     const hub = await createDefaultProbes({ dataDir, env, platform: 'win32', fetchImpl }).fetchHub();
     assert.equal(hub.reachable, true);
     assert.equal(hub.hosts[0].host, 'zcode');
+    assert.deepEqual(hub.hosts[0].capabilities, ['sessions.read']);
+    assert.equal(hub.hosts[0].modes, null);
+  }
+  {
+    // /api/hosts 不可用：退回展平 /api/connect，modes 保留、capabilities 为 null。
+    const fetchImpl = async (url) => {
+      if (url.endsWith('/api/hosts')) return { ok: false, status: 404, json: async () => ({}) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          port: 47831,
+          hosts: [{ host: 'dsh', bridges: [{ bridgeId: 'dsh-bridge', online: true, modes: ['build'] }] }],
+        }),
+      };
+    };
+    const hub = await createDefaultProbes({ dataDir, env, platform: 'win32', fetchImpl }).fetchHub();
+    assert.equal(hub.reachable, true);
+    assert.deepEqual(hub.hosts[0].modes, ['build']);
+    assert.equal(hub.hosts[0].capabilities, null);
   }
   {
     const fetchImpl = async () => ({ ok: false, status: 401, json: async () => ({}) });

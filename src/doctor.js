@@ -386,7 +386,9 @@ export function createDefaultProbes({
 
   /**
    * Hub 探活：读 hub.json 的连接信息（令牌只在内部认证用）。
-   * 优先 GET /api/connect：它带桥的 modes（dsh 的 guarded 判断需要），再回退 /api/hosts。
+   * GET /api/hosts 取桥列表与 capabilities（ZCode 授权判断用），
+   * GET /api/connect 取 modes（dsh 的 guarded 判断用），按 host+bridgeId 合并。
+   * 任一接口不可用时退回另一个；不改 Hub 协议。
    */
   async function fetchHub() {
     const hubFile = path.join(dataDir, 'hub.json');
@@ -420,7 +422,42 @@ export function createDefaultProbes({
     };
 
     try {
-      const connect = await request('/api/connect');
+      const [plain, connect] = await Promise.all([
+        request('/api/hosts'),
+        request('/api/connect'),
+      ]);
+      if (plain.reason === 'unauthorized' || connect.reason === 'unauthorized') {
+        return { reachable: false, reason: 'unauthorized' };
+      }
+
+      const modesByBridge = new Map();
+      if (connect.ok && connect.body && connect.body.ok === true && Array.isArray(connect.body.hosts)) {
+        for (const host of connect.body.hosts) {
+          if (!host || typeof host.host !== 'string' || !Array.isArray(host.bridges)) continue;
+          for (const bridge of host.bridges) {
+            if (!bridge || typeof bridge.bridgeId !== 'string') continue;
+            if (Array.isArray(bridge.modes)) {
+              modesByBridge.set(`${host.host}|${bridge.bridgeId}`, bridge.modes);
+            }
+          }
+        }
+      }
+
+      // 主来源：/api/hosts 的桥列表（带 capabilities）；补上 /api/connect 的 modes。
+      if (plain.ok && plain.body && plain.body.ok === true && Array.isArray(plain.body.hosts)) {
+        const hosts = plain.body.hosts.map((bridge) => ({
+          ...bridge,
+          modes: modesByBridge.get(`${bridge?.host}|${bridge?.bridgeId}`)
+            ?? (Array.isArray(bridge?.modes) ? bridge.modes : null),
+        }));
+        return {
+          reachable: true,
+          hosts,
+          port: Number.isInteger(connect.body?.port) ? connect.body.port : conn.port,
+        };
+      }
+
+      // /api/hosts 不可用但 /api/connect 可用：退回展平（没有 capabilities）。
       if (connect.ok && connect.body && connect.body.ok === true && Array.isArray(connect.body.hosts)) {
         const hosts = [];
         for (const host of connect.body.hosts) {
@@ -433,6 +470,7 @@ export function createDefaultProbes({
               version: typeof bridge.version === 'string' ? bridge.version : null,
               online: bridge.online === true,
               lastSeen: bridge.lastSeen ?? null,
+              capabilities: Array.isArray(bridge.capabilities) ? bridge.capabilities : null,
               modes: Array.isArray(bridge.modes) ? bridge.modes : null,
             });
           }
@@ -443,13 +481,7 @@ export function createDefaultProbes({
           port: Number.isInteger(connect.body.port) ? connect.body.port : conn.port,
         };
       }
-      if (connect.reason === 'unauthorized') return { reachable: false, reason: 'unauthorized' };
 
-      const plain = await request('/api/hosts');
-      if (plain.ok && plain.body && plain.body.ok === true && Array.isArray(plain.body.hosts)) {
-        return { reachable: true, hosts: plain.body.hosts, port: conn.port };
-      }
-      if (plain.reason === 'unauthorized') return { reachable: false, reason: 'unauthorized' };
       return { reachable: false, reason: plain.reason ?? connect.reason ?? 'http' };
     } catch {
       return { reachable: false, reason: 'network' };
@@ -778,13 +810,16 @@ function checkClaude(ctx) {
   checks.push(check('claude.host', detected ? 'ok' : 'info', 'Claude 宿主',
     detected ? '已检测到 Claude Code（CLI 或 ~/.claude）' : '未检测到 Claude Code（CLI 与 ~/.claude 都没有）'));
 
-  // 插件：claude plugin list --json 优先；失败或空结果回退 installed_plugins.json。
+  // 插件：claude plugin list --json 优先；命令失败/无法解析时回退 installed_plugins.json。
+  // 列表成功但为空是「已知未安装」，不是探测失败。
   let entry = null;
   let source = null;
+  let cliListKnown = false;
   if (claudeCommand) {
     const result = probes.runCommand(claudeCommand, ['plugin', 'list', '--json'], { timeoutMs: 20_000 });
     const list = result && result.ok ? parseJsonArray(result.stdout) : null;
     if (list) {
+      cliListKnown = true;
       const hit = list.find((item) => item && typeof item.id === 'string'
         && item.id.startsWith('msgbox-claude-bridge@'));
       if (hit) {
@@ -819,12 +854,12 @@ function checkClaude(ctx) {
   if (!entry) {
     if (!detected) {
       checks.push(check('claude.plugin', 'info', '插件安装', '未检测到宿主，跳过插件检查'));
-    } else if (registryKnown) {
+    } else if (registryKnown || cliListKnown) {
       checks.push(check('claude.plugin-missing', 'warn', '插件安装', '未安装 msgbox-claude-bridge 插件', true,
         '运行 msgbox setup --host claude 安装'));
     } else {
       checks.push(check('claude.plugin', 'warn', '插件安装',
-        '无法确认插件安装状态（claude plugin list 与 installed_plugins.json 都不可用）', false,
+        '无法确认插件安装状态（claude plugin list 失败或无法解析，且 installed_plugins.json 不可用）', false,
         '确认 claude CLI 可用，或检查 ~/.claude/plugins/installed_plugins.json'));
     }
   } else if (entry.enabled === false) {
@@ -1129,24 +1164,45 @@ function checkZcode(ctx) {
     }
   }
 
-  // 握手声明：grants 只是声明，不等于实际授权；声明齐全也要在界面人工核对。
-  const grants = manifest?.extension?.grants;
-  let grantsMissing = [];
+  // 握手声明：在线时以桥上报的 capabilities 为准（本地 manifest 的 grants 只是清单声明）；
+  // 声明齐全也要在界面人工核对，不能据此宣称已授权。
+  const requiredGrants = ['sessions.fullAccess', 'notifications'];
+  const grantsFixHint = '在 ZCode 授权框勾选“完全访问”和“系统通知”后重启 ZCode';
+  let grantsNeedAction = false;
   if (!installed) {
     checks.push(check('zcode.grants', 'info', '握手声明', '插件未安装，无法检查握手声明'));
-  } else if (!Array.isArray(grants)) {
-    checks.push(check('zcode.grants', 'warn', '握手声明',
-      '无法读取插件握手声明（extension.grants）', false, '重新安装插件后再核对'));
-  } else {
-    const required = ['sessions.fullAccess', 'notifications'];
-    grantsMissing = required.filter((grant) => !grants.includes(grant));
-    if (grantsMissing.length > 0) {
+  } else if (online) {
+    const capabilities = Array.isArray(bridge?.capabilities) ? bridge.capabilities : null;
+    if (!capabilities) {
+      grantsNeedAction = true;
       checks.push(check('zcode.grants', 'warn', '握手声明',
-        `握手声明缺少：${grantsMissing.join('、')}`, false,
-        '在 ZCode 授权框勾选“完全访问”和“系统通知”，然后重启 ZCode'));
+        '在线桥未上报 capabilities，无法确认完全访问/系统通知', false, grantsFixHint));
     } else {
-      checks.push(check('zcode.grants', 'ok', '握手声明',
-        '握手声明已含 sessions.fullAccess、notifications；声明已含，实际授权需在 ZCode 界面人工核对'));
+      const missing = requiredGrants.filter((grant) => !capabilities.includes(grant));
+      if (missing.length > 0) {
+        grantsNeedAction = true;
+        checks.push(check('zcode.grants', 'warn', '握手声明',
+          `在线握手缺少：${missing.join('、')}`, false, grantsFixHint));
+      } else {
+        checks.push(check('zcode.grants', 'ok', '握手声明',
+          '在线握手已含 sessions.fullAccess、notifications；声明已含，实际授权需在 ZCode 界面人工核对'));
+      }
+    }
+  } else {
+    const grants = manifest?.extension?.grants;
+    if (!Array.isArray(grants)) {
+      checks.push(check('zcode.grants', 'warn', '握手声明',
+        '无法读取插件握手声明（extension.grants）', false, '重新安装插件后再核对'));
+    } else {
+      const missing = requiredGrants.filter((grant) => !grants.includes(grant));
+      if (missing.length > 0) {
+        grantsNeedAction = true;
+        checks.push(check('zcode.grants', 'warn', '握手声明',
+          `握手声明缺少：${missing.join('、')}`, false, grantsFixHint));
+      } else {
+        checks.push(check('zcode.grants', 'ok', '握手声明',
+          '握手声明已含 sessions.fullAccess、notifications；声明已含，实际授权需在 ZCode 界面人工核对'));
+      }
     }
   }
 
@@ -1159,8 +1215,8 @@ function checkZcode(ctx) {
   if (detected && (!installed || versionBehind(installedVersion, latestVersion))) {
     manualSteps.push(`在 ZCode 界面添加本地插件市场 "${marketplace}"，安装/更新 msgbox-bridge`);
   }
-  if (grantsMissing.length > 0) {
-    manualSteps.push('在 ZCode 授权框勾选“完全访问”和“系统通知”，然后重启 ZCode');
+  if (grantsNeedAction) {
+    manualSteps.push(grantsFixHint);
   }
   return hostResult({
     host: 'zcode',
