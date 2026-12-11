@@ -922,11 +922,132 @@ function closeSession() {
  * 视图 1/6 · 概览
  * ========================================================================== */
 
-function viewOverview() {
-  return placeholderPanel('概览', '待办、宿主和会话会在接通后显示');
+// 概览自用的三个图标（与共享图标一样是内联 SVG）。
+const I_ATTN_HAND = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 2.5v2M3.2 4.2l1.4 1.4M12.8 4.2l-1.4 1.4"/><circle cx="8" cy="9" r="4.2"/></svg>';
+const I_ATTN_CLOCK = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2 1.2" stroke-linecap="round"/></svg>';
+const I_ATTN_CHECK = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.4l3.2 3.2L13 4.8"/></svg>';
+
+// 「最需关注」的前五个会话按这个顺序取：等处理的排最前，已停下的排最后。
+const OVERVIEW_RANK = { waiting: 0, running: 1, paused: 2, offline: 3, stopped: 4 };
+
+/** 版本号比较：只比数字段（0.4.9 < 0.4.12）。仓库里没有版本时调用方不显示「有新版」。 */
+function overviewVerCmp(a, b) {
+  const pa = String(a || '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  const pb = String(b || '').split(/[^0-9]+/).filter(Boolean).map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  return 0;
 }
 
-// 01 预留：03 在本区替换占位并补齐概览动作。
+/**
+ * 一张宿主卡的状态。只看 overview 宿主表里的桥与仓库版本：
+ * 只有事件桥（eventsOnly）在线不算派活桥在线；桥比仓库旧才是「有新版」。
+ * Codex 的 CLI 前置版本不在宿主表里，这里不读那两个 CLI 门槛字段。
+ */
+function overviewHostState(row) {
+  const bridges = Array.isArray(row && row.bridges) ? row.bridges : [];
+  if (!bridges.length) return { tone: 'off', label: '未接入', chip: '' };
+  const mains = bridges.filter((b) => !b.eventsOnly);
+  const on = mains.find((b) => b.online);
+  if (!on) return { tone: 'bad', label: '离线', chip: 'red' };
+  const latest = row && row.latest ? String(row.latest) : '';
+  if (latest && on.version && overviewVerCmp(on.version, latest) < 0) {
+    return { tone: 'warn', label: '有新版', chip: 'amber' };
+  }
+  return { tone: 'ok', label: '在线', chip: 'green' };
+}
+
+/** 顶部待办：真实存在的未读、被扣下、等待中的会话各一张；全无时一张「没有待办」。 */
+function overviewAttention(data, sessions) {
+  const unread = inboxPendingCount(data);
+  const held = Array.isArray(data.held) ? data.held : [];
+  const waiting = sessions.filter((s) => s.phase === 'waiting');
+  const attn = [];
+  if (unread) {
+    // 有提问时用更醒目的警示色，与原型一致；其余是普通待看。
+    const ask = (data.notices || []).some((n) => n && n.status !== 'done' && n.kind === 'ask');
+    attn.push('<button class="attn ' + (ask ? 'warn' : 'blue') + '" type="button"' +
+      ' data-act="overview.go" data-view="inbox">' +
+      `<span class="ic">${I.inbox}</span><span class="txt"><span class="num">${unread}</span>` +
+      '<span class="lbl">给你的</span></span><span class="go">→</span></button>');
+  }
+  if (held.length) {
+    attn.push('<button class="attn bad" type="button" data-act="overview.go" data-view="inbox">' +
+      `<span class="ic">${I_ATTN_HAND}</span><span class="txt"><span class="num">${held.length}</span>` +
+      '<span class="lbl">被扣下</span></span><span class="go">→</span></button>');
+  }
+  if (waiting.length) {
+    attn.push('<button class="attn warn" type="button" data-act="overview.open-session"' +
+      ` data-ref="${esc(waiting[0].ref)}">` +
+      `<span class="ic">${I_ATTN_CLOCK}</span><span class="txt"><span class="num">${waiting.length}</span>` +
+      `<span class="lbl">${esc(waiting[0].title)}</span></span><span class="go">→</span></button>`);
+  }
+  if (!attn.length) {
+    attn.push(`<div class="attn calm ok"><span class="ic">${I_ATTN_CHECK}</span><span class="txt">` +
+      '<b style="font-size:13.5px">没有待办</b></span></div>');
+  }
+  return `<div class="attention">${attn.join('')}</div>`;
+}
+
+function viewOverview() {
+  const data = state.overview || {};
+  const sessions = getSessions();
+  // 宿主表里的 Webhook 是接入方式，不是五类宿主之一；它的配置在「接入」页。
+  const hosts = (Array.isArray(data.table) ? data.table : []).filter((h) => h && h.via !== 'webhook');
+  const onlineHosts = hosts.filter((h) => {
+    const tone = overviewHostState(h).tone;
+    return tone !== 'off' && tone !== 'bad';
+  });
+
+  const hostCards = hosts.map((h) => {
+    const st = overviewHostState(h);
+    const n = sessions.filter((s) => s.host === h.host).length;
+    return '<button class="host-card' + (st.tone === 'off' || st.tone === 'bad' ? ' dim' : '') + '"' +
+      ' type="button" data-act="overview.host"' + ` data-host="${esc(h.host)}">` +
+      avatar(h.host) +
+      `<span class="hc-main"><span class="hc-name">${esc(h.name || hostMeta(h.host).name)}</span>` +
+      `<span class="hc-sub">${esc(st.label + (n ? ` · ${n} 个会话` : ''))}</span></span>` +
+      `<span class="hc-state">${chip(st.label, st.chip)}</span></button>`;
+  }).join('');
+
+  const focus = sessions.slice()
+    .sort((a, b) => (OVERVIEW_RANK[a.phase] ?? 9) - (OVERVIEW_RANK[b.phase] ?? 9))
+    .slice(0, 5);
+  const focusRows = focus.map((s) => {
+    const p = phaseOf(s);
+    return '<button class="sessline" type="button" data-act="overview.open-session"' +
+      ` data-ref="${esc(s.ref)}">` +
+      avatar(s.ref) +
+      `<span class="sl-main"><span class="sl-title">${esc(s.title)}</span>` +
+      `<span class="sl-sub">${esc(s.last || '—')} · ${ago(s.lastAt)}</span></span>` +
+      `<span class="sl-state">${chip(p.label, p.tone, p.why)}</span></button>`;
+  }).join('');
+
+  return overviewAttention(data, sessions) +
+
+    '<div class="block"><div class="block-head"><h2>宿主</h2>' +
+    `<span class="sub">${onlineHosts.length} / ${hosts.length}</span>` +
+    '<span class="right"><button class="linkbtn" type="button" data-act="overview.go"' +
+    ' data-view="connect">接入 →</button></span></div>' +
+    `<div class="host-grid">${hostCards}</div></div>` +
+
+    '<div class="block"><div class="panel"><div class="panel-head"><h2>会话</h2>' +
+    '<span class="right"><button class="linkbtn" type="button" data-act="overview.go"' +
+    ` data-view="sessions">全部 ${sessions.length} 个 →</button></span></div>` +
+    '<div class="panel-body">' +
+    (focusRows || '<div class="empty" style="margin:14px"><b>还没有会话</b>' +
+      '<button class="btn primary sm" type="button" data-act="overview.go" data-view="connect"' +
+      ' style="margin-top:10px">接入宿主</button></div>') +
+    '</div></div></div>';
+}
+
+onAction('overview.go', (el) => go(el.dataset.view));
+onAction('overview.host', (el) => {
+  state.hostSel = el.dataset.host || '';
+  go('connect');
+});
 onAction('overview.open-session', (el) => openSession(el.dataset.ref));
 
 /* ============================================================================
