@@ -2998,13 +2998,19 @@ function identityCancelRemove() {
   renderView();
 }
 
-/** 保存：新建与编辑都走 POST /api/identity；编辑时名字锁定，只改指向、别名和说明。 */
+/** 保存：新建与编辑都走 POST /api/identity；编辑时支持改名（带 renameFrom）。 */
 async function identitySave() {
   if (identityState.saving || identityState.removing) return;
   const form = identityFormValues();
-  const name = identityState.edit ? identityState.edit.name : form.name;
+  const name = form.name;
+  const renameFrom = identityState.edit && identityState.edit.name !== name ? identityState.edit.name : null;
   if (!name) {
     identityState.formError = '先起个名字';
+    renderView();
+    return;
+  }
+  if (renameFrom && identityList().some((i) => i && i.name === name)) {
+    identityState.formError = `名字「${name}」已存在，请换一个`;
     renderView();
     return;
   }
@@ -3015,7 +3021,11 @@ async function identitySave() {
     const r = await api('/api/identity', {
       method: 'POST',
       body: JSON.stringify({
-        name, aliases: form.aliases, target: form.target || null, description: form.description,
+        name,
+        ...(renameFrom ? { renameFrom } : {}),
+        aliases: form.aliases,
+        target: form.target || null,
+        description: form.description,
       }),
     });
     identityState.list = Array.isArray(r.identities) ? r.identities : identityState.list;
@@ -3138,10 +3148,7 @@ function viewIdentities() {
     '</div>' +
     '<div class="panel-body pad"><div class="form" id="identityForm" data-edit-region="identity-form">' +
     '<div class="field"><label for="idName">名字</label>' +
-    (edit
-      ? `<input id="idName" maxlength="40" autocomplete="off" value="${esc(editingName)}" readonly` +
-        ' title="编辑时名字不变；要改名请删除后重建"><small>编辑时名字不变；要改名请删除后重建。</small>'
-      : '<input id="idName" maxlength="40" placeholder="如 前端、审稿" autocomplete="off">') +
+    `<input id="idName" maxlength="40" placeholder="如 前端、审稿" autocomplete="off" value="${esc(edit ? editingName : '')}">` +
     '</div>' +
     '<div class="field"><label for="idTarget">指向</label>' +
     `<select class="select" id="idTarget" style="width:100%">${targetOptions}</select>` +

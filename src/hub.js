@@ -1573,6 +1573,14 @@ export function createHub(options = {}) {
         log('api.identity', { action: 'identity', status: 'removed' });
         return sendJson(res, 200, { ok: true, removed, identities: identities() });
       }
+      let renameFrom = null;
+      if (body.renameFrom !== undefined && body.renameFrom !== null && body.renameFrom !== '') {
+        if (!okName(body.renameFrom)) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
+        renameFrom = body.renameFrom.trim();
+        if (renameFrom !== name && identities().some((i) => i.name === name)) {
+          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
+        }
+      }
       const aliases = body.aliases === undefined ? [] : body.aliases;
       if (!Array.isArray(aliases) || aliases.length > 10 || !aliases.every(okName)) {
         return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
@@ -1581,13 +1589,13 @@ export function createHub(options = {}) {
       if (body.target !== undefined && body.target !== null) {
         if (typeof body.target !== 'string' || body.target.length > 128) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
         const t = body.target.trim();
-        const r = resolveName(t, { identities: identities().filter((i) => i.name !== name), hosts: config.hosts });
+        const r = resolveName(t, { identities: identities().filter((i) => i.name !== name && i.name !== renameFrom), hosts: config.hosts });
         if (!r) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
         target = r.address ?? r.host;
       }
       const description = typeof body.description === 'string' ? body.description.trim().slice(0, 500) || null : null;
       const identity = store.setIdentity({
-        name, aliases: aliases.map((x) => x.trim()), target, description, now: config.now(),
+        name, renameFrom, aliases: aliases.map((x) => x.trim()), target, description, now: config.now(),
       });
       log('api.identity', { action: 'identity', status: 'set' });
       return sendJson(res, 200, { ok: true, identity, identities: identities() });

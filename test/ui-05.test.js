@@ -263,12 +263,26 @@ test('身份接口：新建/编辑/删除按代码契约，重新读取可见结
     assert.equal(html.body.identity.name, '<b>x</b>');
     assert.equal(html.body.identity.description, '<img src=x>');
 
+    // 编辑改名：带 renameFrom 可原地改名，旧名消失；改到已存在名字拒绝且不覆盖别人。
+    const conflict = await ctx.post('/api/identity', {
+      name: '施工队', renameFrom: '前端', aliases: ['fe'], target: 'claude:sess_b', description: '冲突',
+    });
+    assert.equal(conflict.status, 400);
+    assert.equal(conflict.body.error.code, 'invalid-input');
+    const renamed = await ctx.post('/api/identity', {
+      name: '前端主线', renameFrom: '前端', aliases: ['fe'], target: 'claude:sess_b', description: '改名后',
+    });
+    assert.equal(renamed.status, 200);
+    assert.equal(renamed.body.identity.name, '前端主线');
+    assert.equal((await listIds()).some((i) => i.name === '前端'), false);
+    assert.equal((await listIds()).find((i) => i.name === '前端主线')?.description, '改名后');
+
     // 删除：{ name, remove: true }，重新读取不再有。
-    const del = await ctx.post('/api/identity', { name: '前端', remove: true });
+    const del = await ctx.post('/api/identity', { name: '前端主线', remove: true });
     assert.equal(del.status, 200);
     assert.equal(del.body.removed, 1);
-    assert.equal(del.body.identities.some((i) => i.name === '前端'), false);
-    assert.equal((await listIds()).some((i) => i.name === '前端'), false);
+    assert.equal(del.body.identities.some((i) => i.name === '前端主线'), false);
+    assert.equal((await listIds()).some((i) => i.name === '前端主线'), false);
   } finally {
     await ctx.stop();
   }

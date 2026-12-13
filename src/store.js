@@ -1245,14 +1245,26 @@ export class Store {
     return this.db.prepare('SELECT * FROM identities ORDER BY name').all().map(toIdentity);
   }
 
-  setIdentity({ name, aliases = [], target = null, description = null, now = Date.now() }) {
+  setIdentity({ name, renameFrom = null, aliases = [], target = null, description = null, now = Date.now() }) {
+    const jsonAliases = JSON.stringify(aliases);
+    if (renameFrom && renameFrom !== name) {
+      const updated = this.db
+        .prepare(
+          `UPDATE identities SET name = ?, aliases = ?, target = ?, description = ?, updatedAt = ?
+            WHERE name = ?`,
+        )
+        .run(name, jsonAliases, target, description, now, renameFrom);
+      if (Number(updated.changes) > 0) {
+        return toIdentity(this.db.prepare('SELECT * FROM identities WHERE name = ?').get(name));
+      }
+    }
     this.db
       .prepare(
         `INSERT INTO identities (name, aliases, target, description, updatedAt) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(name) DO UPDATE SET aliases = excluded.aliases, target = excluded.target,
            description = excluded.description, updatedAt = excluded.updatedAt`,
       )
-      .run(name, JSON.stringify(aliases), target, description, now);
+      .run(name, jsonAliases, target, description, now);
     return toIdentity(this.db.prepare('SELECT * FROM identities WHERE name = ?').get(name));
   }
 
