@@ -545,6 +545,11 @@ button.msgline:hover { background: var(--surface-2); }
   .srow .when, .shead .when { display: none; }
 }
 .tb-title p:empty { display: none; }
+/* ---------- 翻页 ---------- */
+.pager { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 14px;
+  border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pager.standalone { border-top: 0; padding: 8px 2px 0; }
+.pager .p-info { margin-right: auto; }
 </style>
 </head>
 <body>

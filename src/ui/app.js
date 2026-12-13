@@ -460,9 +460,12 @@ function gateHtml() {
  * ========================================================================== */
 
 const POLL_MS = 5000;
+const PAGE_SIZE = 20;
+const INBOX_PAGE_SIZE = 15;
 const state = {
   view: 'overview',
   theme: loadTheme(),
+  pages: { sessions: 1, inboxPending: 1, inboxDone: 1, advEvents: 1, advPhases: 1 },
   overview: null, // 最近一次 /api/overview 的完整结果，后续视图复用
   gate: null, // null | 'no-token' | 'unauthorized'
   sessionRef: null, // 打开的会话抽屉
@@ -548,7 +551,8 @@ function renderDrawer() {
       `<div class="devent"><span class="dt">${hhmm(e.at)}</span><span>${esc(eventBrief(e))}</span></div>`,
     ).join('') : '<p class="muted">—</p>') + '</div>' +
     '<div class="drawer-foot"><button class="btn sm ghost icon" type="button" data-act="copy"' +
-    ` data-copy="${esc(ref)}" aria-label="复制地址" title="复制地址">${I.copy}</button></div>` +
+    ` data-copy="${esc(ref)}" aria-label="复制地址" title="复制地址">${I.copy}</button>` +
+    `<button class="btn sm" type="button" data-act="session.name" data-ref="${esc(ref)}">设为身份</button></div>` +
     '</div>';
   drawer.hidden = false;
   scrim.hidden = false;
@@ -1058,6 +1062,26 @@ onAction('overview.open-session', (el) => openSession(el.dataset.ref));
 const I_SEARCH = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2l3 3"/></svg>';
 const I_CHEV = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>';
 
+/** 列表切片与页码钳制：列表变短时自动落回最后一页，5 秒刷新不跳回第 1 页。 */
+function paginate(list, key, size = PAGE_SIZE) {
+  const total = list.length;
+  const totalPages = Math.max(1, Math.ceil(total / size));
+  const cur = Math.min(Math.max(1, Number(state.pages[key]) || 1), totalPages);
+  state.pages[key] = cur;
+  const start = (cur - 1) * size;
+  return { items: list.slice(start, start + size), page: cur, totalPages, total };
+}
+
+/** 轻量翻页栏：只有 1 页时不占位。 */
+function pagerHtml(key, pg, standalone = false) {
+  if (!pg || pg.totalPages <= 1) return '';
+  return `<div class="pager${standalone ? ' standalone' : ''}">` +
+    `<span class="p-info">第 ${pg.page} / ${pg.totalPages} 页 · 共 ${pg.total} 条</span>` +
+    `<button class="btn sm ghost" type="button" data-act="pager.go" data-key="${esc(key)}" data-page="${pg.page - 1}"${pg.page <= 1 ? ' disabled' : ''}>上一页</button>` +
+    `<button class="btn sm ghost" type="button" data-act="pager.go" data-key="${esc(key)}" data-page="${pg.page + 1}"${pg.page >= pg.totalPages ? ' disabled' : ''}>下一页</button>` +
+    '</div>';
+}
+
 function viewSessions() {
   const all = getSessions();
   const q = state.query.trim().toLowerCase();
@@ -1068,6 +1092,7 @@ function viewSessions() {
     if (!q) return true;
     return `${s.title} ${s.ref} ${hostMeta(s.host).name}`.toLowerCase().includes(q);
   });
+  const pg = paginate(shown, 'sessions', PAGE_SIZE);
   const cnt = (k) => all.filter((s) => inHost(s) && s.phase === k).length;
   const hseg = (k, inner, label) => '<button type="button" data-act="sessions.host"' +
     ` data-host="${esc(k)}" aria-pressed="${state.hostFilter === k}"` +
@@ -1081,7 +1106,7 @@ function viewSessions() {
     ` data-phase="${k}" aria-pressed="${state.phaseFilter === k}">${label} ` +
     `<span style="color:var(--faint);font-variant-numeric:tabular-nums">${n}</span></button>`;
 
-  const rows = shown.map((s) => {
+  const rows = pg.items.map((s) => {
     const p = phaseOf(s);
     const subs = s.subs.length
       ? s.subs.map((w) => `${esc(w.who)}：${esc(w.on.join('、'))}${w.once ? '（一次性）' : ''}`).join('；')
@@ -1114,6 +1139,7 @@ function viewSessions() {
     '<div class="shead"><span></span><span>会话</span><span>现在</span>' +
     '<span class="subs">停下时提醒谁</span><span class="when" style="text-align:right">最近</span><span></span></div>' +
     (rows || '<div class="empty" style="margin:16px"><b>没有符合条件的会话</b></div>') +
+    pagerHtml('sessions', pg) +
     '</div>';
 }
 
@@ -1121,10 +1147,12 @@ function viewSessions() {
 onAction('sessions.open', (el) => openSession(el.dataset.ref));
 onAction('sessions.phase', (el) => {
   state.phaseFilter = el.dataset.phase || 'all';
+  state.pages.sessions = 1;
   renderView();
 });
 onAction('sessions.host', (el) => {
   state.hostFilter = el.dataset.host || 'all';
+  state.pages.sessions = 1;
   renderView();
 });
 
@@ -1138,12 +1166,14 @@ document.addEventListener('compositionend', (e) => {
   if (!e.target || e.target.id !== 'sessSearch') return;
   searchComposing = false;
   state.query = e.target.value;
+  state.pages.sessions = 1;
   renderView();
 });
 document.addEventListener('input', (e) => {
   const el = e.target;
   if (!el || el.id !== 'sessSearch') return;
   state.query = el.value;
+  state.pages.sessions = 1;
   if (!searchComposing) renderView();
 });
 
@@ -1248,8 +1278,11 @@ function viewInbox() {
       '</div></div>';
   };
 
+  const pendingPg = paginate(pending, 'inboxPending', INBOX_PAGE_SIZE);
+  const donePg = paginate(done, 'inboxDone', INBOX_PAGE_SIZE);
+
   return (pending.length
-    ? pending.map(notice).join('')
+    ? pendingPg.items.map(notice).join('') + pagerHtml('inboxPending', pendingPg, true)
     : '<div class="empty" style="margin-bottom:14px"><b>没有待办</b></div>') +
 
     '<div class="block"><div class="block-head"><h2>被扣下的消息</h2>' +
@@ -1260,7 +1293,7 @@ function viewInbox() {
     (done.length
       ? '<div class="block"><div class="block-head"><h2>已经处理完的</h2><span class="sub">' +
         `${done.length} 条</span></div><div class="panel"><div class="panel-body" style="padding:6px 15px">` +
-        done.map(notice).join('') + '</div></div></div>'
+        donePg.items.map(notice).join('') + '</div>' + pagerHtml('inboxDone', donePg) + '</div></div>'
       : '');
 }
 
@@ -2763,7 +2796,8 @@ const identityState = {
   loading: false,
   loadError: '',
   edit: null, // 正在编辑的记录快照；null = 新建
-  prefill: false, // 刚进入编辑的那一次重画：下拉要预填编辑对象的原指向，而不是沿用旧表单
+  newTarget: '', // 从会话抽屉跳来「设为身份」时预填的指向地址
+  prefill: false, // 刚进入编辑或预填的那一次重画：下拉要预填指定指向，而不是沿用旧表单
   confirm: '', // 已点删除、等轻量确认的名字
   rowError: null, // { name, text }
   formError: '',
@@ -2883,7 +2917,7 @@ function identityFormValues() {
   const description = $('#idDesc');
   return {
     name: name ? name.value.trim() : '',
-    aliases: aliases ? aliases.value.split(',').map((x) => x.trim()).filter(Boolean) : [],
+    aliases: aliases ? aliases.value.split(/[,，]/).map((x) => x.trim()).filter(Boolean) : [],
     target: (addr && addr.value.trim()) || (target && target.value.trim()) || '',
     description: description ? description.value.trim() : '',
   };
@@ -2918,10 +2952,36 @@ function identityStartEdit(name) {
 /** 取消编辑：回到空的新建表单，并解除编辑区保护。 */
 function identityCancelEdit() {
   identityState.edit = null;
+  identityState.newTarget = '';
   identityState.formError = '';
+  const active = document.activeElement;
+  if (active && active.closest && active.closest('#identityForm') && typeof active.blur === 'function') active.blur();
   unmarkEditing('identity-form');
   identityResetFields();
   renderView();
+}
+
+/** 从会话抽屉跳来「设为身份」：已有指向该会话的身份就进编辑，否则进新建并预填该会话。 */
+function identityNewForTarget(ref) {
+  if (!ref) return;
+  const existing = identityList().find((i) => i && i.target === ref);
+  closeSession();
+  state.view = 'identities';
+  if (existing) {
+    identityState.newTarget = '';
+    identityStartEdit(existing.name);
+    renderNav();
+    return;
+  }
+  identityState.edit = null;
+  identityState.newTarget = ref;
+  identityState.formError = '';
+  identityState.prefill = true;
+  unmarkEditing('identity-form');
+  renderAll();
+  identityState.prefill = false;
+  const nameInput = $('#idName');
+  if (nameInput) { try { nameInput.focus(); } catch { /* 忽略 */ } }
 }
 
 /** 删除的轻量确认：只切确认态，不发请求；再点“确认删除”才提交。 */
@@ -2962,6 +3022,7 @@ async function identitySave() {
     identityState.loadAt = Date.now();
     identityState.saving = false;
     identityState.edit = null;
+    identityState.newTarget = '';
     identityState.confirm = '';
     identityState.rowError = null;
     unmarkEditing('identity-form');
@@ -3029,7 +3090,7 @@ function viewIdentities() {
   const currentTarget = identityCurrentTarget({
     hasForm: Boolean(liveForm),
     liveTarget,
-    editTarget: edit ? edit.target : '',
+    editTarget: edit ? edit.target : (identityState.newTarget || ''),
     prefill: identityState.prefill,
   });
   const targetOptions = identityTargetOptions({ hostRows, sessions, selected: currentTarget });
@@ -3066,12 +3127,15 @@ function viewIdentities() {
   const busy = identityState.saving || Boolean(identityState.removing);
   return '<div class="idgrid">' +
     '<div class="panel"><div class="panel-head"><h2>名字</h2>' +
-    `<span class="right sec-note">${ids.length}</span></div>` +
+    `<span class="right sec-note">${ids.length} 条 · 点击可编辑</span></div>` +
     (identityState.loadError ? `<p class="form-err" style="padding:8px 15px">${esc(identityState.loadError)}</p>` : '') +
     (rows || '<div class="empty" style="margin:14px"><b>还没有名字</b></div>') +
     '</div>' +
     `<div class="panel"><div class="panel-head"><h2>${edit ? '编辑' : '新建'}</h2>` +
-    `${edit ? `<span class="right sec-note">${esc(editingName)}</span>` : ''}</div>` +
+    (edit
+      ? `<span class="right"><button class="btn sm" type="button" data-act="identities.cancel"${busy ? ' disabled' : ''}>+ 新建身份</button></span>`
+      : '<span class="right sec-note">可指向任意宿主或单个会话</span>') +
+    '</div>' +
     '<div class="panel-body pad"><div class="form" id="identityForm" data-edit-region="identity-form">' +
     '<div class="field"><label for="idName">名字</label>' +
     (edit
@@ -3185,10 +3249,12 @@ function viewAdvanced() {
     if (f === 'bridge') return String(e.type || '').startsWith('bridge.');
     return true;
   });
+  const evPg = paginate(shown, 'advEvents', PAGE_SIZE);
+  const phPg = paginate(sessions, 'advPhases', PAGE_SIZE);
   const seg = (k, label) => '<button type="button" data-act="advanced.filter"' +
     ` data-filter="${k}" aria-pressed="${f === k}">${label}</button>`;
 
-  const rows = shown.map((e) => {
+  const rows = evPg.items.map((e) => {
     const [label, tone, why] = advWake(e);
     const s = e.sessionRef ? byRef.get(e.sessionRef) : null;
     const name = e.sessionRef ? (s ? s.title : e.sessionRef) : '—';
@@ -3203,7 +3269,7 @@ function viewAdvanced() {
   const gloss = Object.values(WAKE).map(([label, tone, why]) =>
     `<div><span class="gw">${chip(label, tone)}</span><span class="gd">${esc(why)}</span></div>`).join('');
 
-  const phases = sessions.length ? sessions.map((s) => {
+  const phases = phPg.items.length ? phPg.items.map((s) => {
     const p = phaseOf(s);
     return '<div style="display:flex;gap:10px;align-items:center;padding:6px 0;' +
       'border-bottom:1px solid var(--line);font-size:12.5px">' +
@@ -3221,18 +3287,28 @@ function viewAdvanced() {
     '<thead><tr><th>时间</th><th>#</th><th>会话</th><th>事件（原始类型）</th><th>hub 的结论</th></tr></thead>' +
     '<tbody>' + (rows
       || '<tr><td colspan="5" style="padding:18px;text-align:center;color:var(--faint)">没有符合筛选的事件</td></tr>') +
-    '</tbody></table></div>' +
+    '</tbody></table>' + pagerHtml('advEvents', evPg) + '</div>' +
 
     // 展开状态由共享的 captureFolds / restoreFolds 按 data-fold 还原，5 秒刷新不收起。
     '<details class="fold" data-fold="advanced-terms" style="margin-top:20px"><summary>术语</summary>' +
     `<div class="fold-body"><div class="gloss">${gloss}</div></div></details>` +
 
-    '<div class="block"><div class="block-head"><h2>会话现在的阶段</h2></div>' +
-    '<div class="panel"><div class="panel-body" style="padding:6px 15px">' + phases + '</div></div></div>';
+    '<div class="block"><div class="block-head"><h2>会话现在的阶段</h2>' +
+    `<span class="sub">${sessions.length} 个</span></div>` +
+    '<div class="panel"><div class="panel-body" style="padding:6px 15px">' + phases + '</div>' +
+    pagerHtml('advPhases', phPg) + '</div></div>';
 }
 
 onAction('advanced.filter', (el) => {
   state.advFilter = el.dataset.filter || 'all';
+  state.pages.advEvents = 1;
+  renderView();
+});
+onAction('pager.go', (el) => {
+  const key = el.dataset.key;
+  const page = Number(el.dataset.page);
+  if (!key || !Object.prototype.hasOwnProperty.call(state.pages, key) || !Number.isInteger(page) || page < 1) return;
+  state.pages[key] = page;
   renderView();
 });
 
@@ -3258,6 +3334,7 @@ onAction('refresh', () => {
 onAction('drawer.close', () => closeSession());
 onAction('copy', (el) => copy(el.dataset.copy || ''));
 onAction('session.open', (el) => openSession(el.dataset.ref));
+onAction('session.name', (el) => identityNewForTarget(el.dataset.ref));
 
 function cycleTheme() {
   const i = THEMES.indexOf(state.theme);
