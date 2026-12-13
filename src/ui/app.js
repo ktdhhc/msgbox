@@ -1614,6 +1614,137 @@ function connectMainAction(item) {
   return { kind: 'none', note: installed === true ? '插件已安装且版本一致，无需操作' : '没有可自动执行的操作' };
 }
 
+const CLAUDE_SLEEP_WINDOW_MS = 30 * 60_000;
+
+/** 异常人话诊断：宿主正常在线且无关键告警时返回 null（不打扰）；异常时给一句原因 + 快捷按钮。 */
+function connectDiagnosis(item) {
+  const h = item.connect || {};
+  const d = item.doctor;
+  if (d && d.detected !== true) return null;
+  const host = item.host;
+  const main = connectMainBridge(item);
+  const online = connectOnline(item);
+  const installed = connectInstalled(item);
+  const queued = Number(h.queued) || 0;
+  const seen = main && main.lastSeen;
+  const offlineMs = seen ? Math.max(0, Date.now() - seen) : Infinity;
+
+  if (host === 'claude') {
+    if (installed === false) return null;
+    if (!online) {
+      const bridges = Array.isArray(h.bridges) ? h.bridges : [];
+      const hasEventsOnly = bridges.some((b) => b && b.kind === 'events') && !main;
+      if (hasEventsOnly || !seen) {
+        return {
+          tone: 'amber',
+          title: '还差一步：未开启值班会话',
+          hint: '在 Claude 里新开一个空闲会话，输入 /msgbox-duty 并保持开着，就能接收其他工具发来的消息。',
+          copyText: '/msgbox-duty',
+          copyLabel: '复制 /msgbox-duty',
+        };
+      }
+      if (offlineMs <= CLAUDE_SLEEP_WINDOW_MS) {
+        return {
+          tone: 'amber',
+          title: `值班会话可能已休眠（${ago(seen)}）${queued > 0 ? ` · ${queued} 条消息排队等唤醒` : ''}`,
+          hint: 'Claude 桌面端在内存紧张时会自动暂停空闲会话。点开值班会话发一句消息即可立刻唤醒；释放内存可减少休眠。',
+        };
+      }
+      return {
+        tone: 'red',
+        title: `Claude 值班会话已离线（${ago(seen)}）${queued > 0 ? ` · ${queued} 条消息排队` : ''}`,
+        hint: '请确认 Claude 桌面端已打开且值班会话未关闭；必要时开一个空闲会话重新输入 /msgbox-duty。',
+        copyText: '/msgbox-duty',
+        copyLabel: '复制 /msgbox-duty',
+      };
+    }
+    return null;
+  }
+
+  if (host === 'codex') {
+    const cliBad = connectCheck(item, 'codex.cli');
+    if (cliBad && cliBad.level === 'error') {
+      return {
+        tone: 'red',
+        title: 'Codex 命令行版本不足（需要 0.172+）',
+        hint: 'Codex 桥依赖新版内置 app-server，请先升级全局命令行后再安装或重启。',
+        copyText: 'npm install -g @openai/codex@latest',
+        copyLabel: '复制升级命令',
+      };
+    }
+    if (installed !== false && !online) {
+      return {
+        tone: 'amber',
+        title: 'Codex 桥未启动',
+        hint: 'Codex 桥由 hub 顺带拉起，请重启 hub；如刚装完插件，请先从托盘彻底退出 Codex 桌面端再重开。',
+      };
+    }
+    return null;
+  }
+
+  if (host === 'antigravity') {
+    if (installed !== false && !online) {
+      return {
+        tone: 'amber',
+        title: 'Antigravity 桥离线',
+        hint: '请确认 Antigravity 桌面 App 已打开，且 Plugins → Installed → Msgbox → Automations 中的 Msgbox bridge 为 Running。',
+      };
+    }
+    return null;
+  }
+
+  if (host === 'dsh') {
+    const procWarn = connectCheck(item, 'dsh.process');
+    if (procWarn && procWarn.level === 'warn' && (installed === false || connectOutdated(item))) {
+      return {
+        tone: 'amber',
+        title: '安装/更新前请先退出 dsh 桌面端',
+        hint: '关闭窗口只会缩进托盘，请从系统托盘右键完全退出 DeepSeek Harness 后再点下方按钮。',
+      };
+    }
+    if (installed !== false && !online) {
+      return {
+        tone: 'amber',
+        title: 'dsh 桌面端未启动或插件未加载',
+        hint: '请重新打开 DeepSeek Harness 桌面端，插件桥会自动连上 hub。',
+      };
+    }
+    return null;
+  }
+
+  if (host === 'zcode') {
+    if (installed !== false && !online) {
+      return {
+        tone: 'amber',
+        title: 'ZCode 未启动或插件未启用',
+        hint: '请打开或重启 ZCode 桌面端；若刚拉取了新代码，请在 ZCode 插件市场刷新 msgbox-local 并点更新。',
+      };
+    }
+    if (online && connectOutdated(item)) {
+      return {
+        tone: 'amber',
+        title: 'ZCode 插件有新版可更新',
+        hint: 'ZCode 安装时会复制插件文件，请在 ZCode 插件市场刷新 msgbox-local 并点击更新。',
+      };
+    }
+  }
+  return null;
+}
+
+function connectDiagnosisHtml(item) {
+  const diag = connectDiagnosis(item);
+  if (!diag) return '';
+  return `<div class="diag-tip ${diag.tone || ''}">` +
+    '<div class="dt-body">' +
+    `<div class="dt-title">${esc(diag.title)}</div>` +
+    `<div class="dt-hint">${esc(diag.hint)}</div>` +
+    '</div>' +
+    (diag.copyText
+      ? `<div class="dt-act"><button class="btn sm" type="button" data-act="copy" data-copy="${esc(diag.copyText)}">${esc(diag.copyLabel || '复制')}</button></div>`
+      : '') +
+    '</div>';
+}
+
 /** 状态条：红黄绿全部来自真实检查与桥心跳。 */
 function connectStateInfo(item) {
   const d = item.doctor;
@@ -1632,6 +1763,9 @@ function connectStateInfo(item) {
   }
   if (!connectOnline(item)) {
     const seen = main && main.lastSeen;
+    if (item.host === 'claude' && seen && Date.now() - seen <= CLAUDE_SLEEP_WINDOW_MS) {
+      return { tone: 'amber', dot: 'warn', label: '可能已休眠', line: `${ago(seen)}暂停 · 唤醒后自动恢复` };
+    }
     return { tone: 'amber', dot: 'warn', label: '桥未在线', line: seen ? `${ago(seen)}断开` : '还没连上过' };
   }
   if (connectOutdated(item)) {
@@ -2120,6 +2254,7 @@ function connectDetailHtml(item) {
     '</div></div>' +
     `<div class="state-strip ${tone}"><span class="dot ${st.dot}"></span>` +
     `<span style="min-width:0;overflow-wrap:anywhere">${esc(st.label)}${st.line ? ' · ' + esc(st.line) : ''}</span></div>` +
+    connectDiagnosisHtml(item) +
     connectStepsHtml(item) +
     '</div>' + connectFoldsHtml(item);
 }

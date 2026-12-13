@@ -550,6 +550,14 @@ button.msgline:hover { background: var(--surface-2); }
   border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .pager.standalone { border-top: 0; padding: 8px 2px 0; }
 .pager .p-info { margin-right: auto; }
+.diag-tip { display: flex; align-items: flex-start; gap: 10px; margin-top: 10px; padding: 10px 12px;
+  border-radius: 9px; border: 1px solid var(--line); background: var(--surface-2); font-size: 12.5px; }
+.diag-tip.amber { border-color: color-mix(in srgb, var(--warn) 35%, var(--line)); background: var(--warn-soft); }
+.diag-tip.red { border-color: color-mix(in srgb, var(--bad) 35%, var(--line)); background: var(--bad-soft); }
+.diag-tip .dt-body { flex: 1; min-width: 0; }
+.diag-tip .dt-title { font-weight: 600; color: var(--ink); }
+.diag-tip .dt-hint { color: var(--ink-2); margin-top: 2px; line-height: 1.5; }
+.diag-tip .dt-act { flex: none; align-self: center; }
 </style>
 </head>
 <body>
