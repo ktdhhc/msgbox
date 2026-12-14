@@ -63,9 +63,10 @@ const DUTY_KEY = 'dutyEngineSessionId'
 const DUTY_LOCAL_KEY = 'dutyLocalSessionId'
 // Last time any session tried to wake the duty session (shared through the store).
 const DUTY_WAKE_KEY = 'dutyWakeAt'
-const WAKE_CHECK_EVERY_MS = 60_000
-const DUTY_OFFLINE_FOR_MS = 120_000
+const WAKE_CHECK_EVERY_MS = 20_000
+const DUTY_OFFLINE_FOR_MS = 50_000
 const WAKE_EVERY_MS = 10 * 60_000
+const WAKE_QUEUED_EVERY_MS = 90_000
 const WAKE_TEXT = 'msgbox：hub 显示值班会话离线，这条消息只是把它重新唤醒，不用做任何事，回复“在”即可。'
 const PULL_EVERY_MS = 2000
 const HEARTBEAT_EVERY_MS = 15000
@@ -328,11 +329,16 @@ async function wakeDutyIfDown($: any, now: number) {
   if (typeof dutyLocal !== 'string' || !dutyLocal) return
   const me = await myLocalId($)
   if (!me || me === dutyLocal) return
-  const r = await hubPost($, '/api/hosts', undefined)
-  const duty = ((r?.hosts ?? []) as any[]).find(h => h.bridgeId === DUTY_BRIDGE)
-  if (!duty || duty.online || !Number.isFinite(duty.lastSeen) || now - duty.lastSeen < DUTY_OFFLINE_FOR_MS) return
+  const c = await hubPost($, '/api/connect', undefined)
+  const claudeHost = ((c?.hosts ?? []) as any[]).find(h => h?.host === HOST)
+  const duty = ((claudeHost?.bridges ?? []) as any[]).find(b => b?.bridgeId === DUTY_BRIDGE)
+  if (!duty || duty.online || !Number.isFinite(duty.lastSeen)) return
+  const queued = Number(claudeHost?.queued) || 0
+  // 有排队任务时立刻允许唤醒（冷却 90 秒）；无排队任务时等离线满 50 秒、10 分钟最多唤醒一次。
+  if (queued === 0 && now - duty.lastSeen < DUTY_OFFLINE_FOR_MS) return
   const last = Number(await $.store.get(DUTY_WAKE_KEY)) || 0
-  if (now - last < WAKE_EVERY_MS) return
+  const cooldown = queued > 0 ? WAKE_QUEUED_EVERY_MS : WAKE_EVERY_MS
+  if (now - last < cooldown) return
   await $.store.set(DUTY_WAKE_KEY, now)
   await $.tool.call({ tool: 'mcp__ccd_session_mgmt__send_message', session_id: dutyLocal, message: WAKE_TEXT })
 }

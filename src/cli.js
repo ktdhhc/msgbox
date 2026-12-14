@@ -10,6 +10,10 @@
 //    宿主返回的可等待操作引用（create/send 成功回执的 operation）原样传桥
 //    （多 operation 默认 mode=all，--mode any 覆盖）。
 //  - prompt 三种输入：--prompt <text> / --prompt-file <path>（UTF-8）/ --prompt -（stdin）。
+//  - doctor / setup（交接单工作项 4）：离线可用，在 loadHubConnection() 之前分流，
+//    Hub 连接是可选依赖；输出仍是单行 JSON。run(args, deps) 可注入
+//    deps.doctor / deps.installer / deps.connectTest / deps.write 供测试使用；
+//    bin/msgbox.mjs 入口不传 deps（默认真实依赖）。
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,6 +21,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHub } from './hub.js';
+import { compareVersions, FIX_TARGETS, HOST_ORDER, runDoctor } from './doctor.js';
+import { createInstaller } from './installer.js';
 import {
   DEFAULTS,
   ERRORS,
@@ -46,6 +52,7 @@ const USAGE =
   'ask "<问题>" [--session <session>] [--to <地址|用户|身份>] | ' +
   'notify "<内容>" [--session <session>] [--to <地址|用户|身份>] | talks [--session <session>] [--limit <n>] | whoami | ui | ' +
   'inbox [--all] | ack <id> | release <taskId> | drop <taskId> | ' +
+  'doctor [--fix] [--json] | setup [--host <antigravity|codex|claude|dsh|zcode>] | ' +
   'identity <名字> [--target <地址|宿主|身份>] [--alias <a,b>] [--desc <说明>] | identity <名字> --remove | identities | ' +
   'interrupt <session> | open <session> | answer <session> --interaction <id> (--option <id> | --text <t> | --decline) | ' +
   'archive <session> [--undo] | pin <session> [--undo] | wait <session> --settled [--timeout <ms>] | ' +
@@ -59,13 +66,14 @@ const FLAG_WITH_VALUE = new Set([
 ]);
 const BOOL_FLAGS = new Set([
   'messages', 'once', 'all', 'activity', 'debug', 'no-identity', 'interactions',
-  'settled', 'remove', 'decline', 'undo', 'user-active',
+  'settled', 'remove', 'decline', 'undo', 'user-active', 'fix', 'json',
 ]);
 
 const COMMANDS = Object.freeze([
   'status', 'hosts', 'projects', 'models', 'list', 'read', 'brief', 'create', 'send', 'mode', 'rename',
   'wait', 'task', 'watch', 'unwatch', 'watches', 'events', 'ask', 'notify', 'talks', 'ui', 'whoami',
   'inbox', 'ack', 'release', 'drop', 'identity', 'identities', 'interrupt', 'open', 'answer', 'archive', 'pin',
+  'doctor', 'setup',
 ]);
 
 /**
@@ -971,9 +979,325 @@ async function cmdSessionAction(conn, flags, positional, action) {
   return r.exitCode;
 }
 
+// ---- 票05：doctor / setup（交接单工作项 4）-----------------------------------
+//
+// 离线可用：在 loadHubConnection() 之前分流，Hub 连接是可选依赖——只有 setup 的
+// 连通验证与 --user-active 会用它，不可达时照常返回结果，不启动/停止/重启 Hub。
+// 输出保持单行 JSON；默认摘要、--json 全量结构、--fix 逐项修复可组合。
+// 测试经 run(args, deps) 注入假 doctor/installer/connectTest/write，
+// 不跑真实安装与宿主命令；bin/msgbox.mjs 入口不变（默认真实依赖）。
+
+const SETUP_HOSTS = HOST_ORDER;
+const LEVEL_RANK = Object.freeze({ ok: 0, info: 1, warn: 2, error: 3 });
+
+/** 单行 JSON 输出：deps.write 注入时由测试收集对象，缺省 emit 到 stdout。 */
+function writerOf(deps) {
+  return typeof deps.write === 'function' ? deps.write : emit;
+}
+
+function writeError(write, code) {
+  write(clientErrorBody(code));
+  return 1;
+}
+
+/** doctor/setup 的 --user-active 与既有命令同口径；hub 未连接或不可达时静默忽略。 */
+async function userActivePing(flags, conn) {
+  if (!flags['user-active']) return;
+  const c = conn === undefined ? loadHubConnection() : conn;
+  if (!c) return;
+  await callHub(c, { method: 'POST', route: '/api/user-input', body: { address: 'webhook' }, timeoutMs: 5_000 });
+}
+
+/** 缺省依赖：真实体检与白名单安装器（按需构造，测试注入假实现）。 */
+function doctorFnOf(deps) {
+  return typeof deps.doctor === 'function' ? deps.doctor : runDoctor;
+}
+
+function installerOf(deps) {
+  return deps.installer && typeof deps.installer.run === 'function' ? deps.installer : createInstaller();
+}
+
+/** runDoctor 全量结果形状守卫：hosts 必须是数组（其余字段计数时按需读取）。 */
+function isDoctorResult(result) {
+  return Boolean(result) && typeof result === 'object' && Array.isArray(result.hosts);
+}
+
+/** 全部检查项（common + 五宿主 + webhook）。 */
+function allChecksOf(result) {
+  return [
+    ...(Array.isArray(result.common) ? result.common : []),
+    ...(Array.isArray(result.hosts)
+      ? result.hosts.flatMap((h) => (Array.isArray(h?.checks) ? h.checks : []))
+      : []),
+    ...(result.webhook && Array.isArray(result.webhook.checks) ? result.webhook.checks : []),
+  ];
+}
+
+function doctorCounts(result) {
+  const counts = { ok: 0, warn: 0, error: 0, info: 0 };
+  for (const c of allChecksOf(result)) {
+    if (c && counts[c.level] !== undefined) counts[c.level] += 1;
+  }
+  return counts;
+}
+
+function worstCheckLevel(checks) {
+  let worst = 'ok';
+  for (const c of checks) {
+    if ((LEVEL_RANK[c?.level] ?? 0) > LEVEL_RANK[worst]) worst = c.level;
+  }
+  return worst;
+}
+
+/** 各宿主一行结论：最严重一项的 label+detail；全部通过时给固定文案。 */
+function doctorHostLines(result) {
+  return result.hosts.map((h) => {
+    const checks = Array.isArray(h?.checks) ? h.checks : [];
+    const level = worstCheckLevel(checks);
+    const problem = level === 'ok' ? null : checks.find((c) => c?.level === level);
+    return {
+      host: h?.host ?? null,
+      level,
+      summary: problem ? `${problem.label}：${problem.detail}` : '检查全部通过',
+    };
+  });
+}
+
+function doctorSummary(level, counts, extra = null) {
+  const base = `体检完成：总体 ${level}；ok ${counts.ok} / warn ${counts.warn} / error ${counts.error} / info ${counts.info}`;
+  return extra ? `${base}；${extra}` : base;
+}
+
+/** FIX_TARGETS 里、体检结果中 fixable 的检查项 → 按 host+action 去重的执行序列。 */
+function collectFixTargets(result) {
+  const seen = new Set();
+  const targets = [];
+  for (const c of allChecksOf(result)) {
+    if (!c || c.fixable !== true) continue;
+    const target = FIX_TARGETS[c.id];
+    if (!target) continue;
+    const key = `${target.host}/${target.action}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push(target);
+  }
+  return targets;
+}
+
+/** 安装器逐项执行：意外异常收敛成受控 failed，不丢其余各项。 */
+async function runInstallerAction(installer, host, action) {
+  try {
+    return await installer.run(host, action);
+  } catch {
+    return {
+      ok: false, host, action, status: 'failed',
+      steps: [], manualSteps: [], errorCode: 'install-failed', message: '安装步骤异常中止',
+    };
+  }
+}
+
+/** 去重保序的 manualSteps 汇总。 */
+function dedupeSteps(items) {
+  return [...new Set((items ?? []).map((s) => String(s)))];
+}
+
+/** 缺省连通验证：复用既有 POST /api/connect/test，收敛成受控 verification。 */
+function defaultConnectTest() {
+  return async (conn, host) => {
+    const r = await callHub(conn, {
+      method: 'POST', route: '/api/connect/test', body: { host }, timeoutMs: 10_000,
+    });
+    if (r.ok && r.body && r.body.ok === true) {
+      return {
+        ok: true,
+        status: r.body.status ?? null,
+        ms: r.body.ms ?? null,
+        count: r.body.count ?? null,
+        errorCode: r.body.errorCode ?? null,
+      };
+    }
+    return { ok: false, error: r.body?.error?.code ?? ERRORS.INTERNAL };
+  };
+}
+
+/** 连通验证：hub 未连接（无 hub.json 或不可达）时不产出 verification，结果照常返回。 */
+async function verifyHost(connectTestFn, conn, host) {
+  if (!conn) return null;
+  try {
+    return (await connectTestFn(conn, host)) ?? null;
+  } catch {
+    return { ok: false, error: ERRORS.INTERNAL };
+  }
+}
+
+function skippedEntry(host, message, manualSteps = []) {
+  return {
+    ok: true, host, action: 'skip', status: 'skipped',
+    steps: [], manualSteps: dedupeSteps(manualSteps), errorCode: null, message,
+  };
+}
+
+/** doctor 决策口径：installedVersion < latestVersion 视为落后（任一版本缺失不算）。 */
+function doctorVersionBehind(h) {
+  const c = compareVersions(h.installedVersion, h.latestVersion);
+  return c !== null && c < 0;
+}
+
+/** 已安装且不落后时的跳过文案：只在版本相同时称「一致」；无法比较、高于仓库分别给准确说法。 */
+function doctorSkipMessage(h) {
+  const c = compareVersions(h.installedVersion, h.latestVersion);
+  if (c === null) return '无法比较版本，跳过自动更新';
+  if (c > 0) return '已安装版本高于仓库清单，无需更新，跳过';
+  return '已安装且与仓库版本一致，跳过';
+}
+
+function setupSummary(results, manualSteps) {
+  const base = `setup：${results.map((r) => `${r.host}=${r.status}`).join('，')}`;
+  return manualSteps.length > 0 ? `${base}；人工步骤 ${manualSteps.length} 条` : base;
+}
+
+/** msgbox doctor [--fix] [--json]：默认单行摘要；--json 出全量结构；--fix 逐项修复。 */
+async function cmdDoctor(flags, positional, deps) {
+  const write = writerOf(deps);
+  if (positional.length > 0) return writeError(write, ERRORS.INVALID_INPUT);
+  await userActivePing(flags);
+
+  let result;
+  try {
+    result = await doctorFnOf(deps)();
+  } catch {
+    return writeError(write, ERRORS.INTERNAL);
+  }
+  if (!isDoctorResult(result)) return writeError(write, ERRORS.INTERNAL);
+
+  const level = typeof result.level === 'string' ? result.level : 'ok';
+  const counts = doctorCounts(result);
+  const hostLines = doctorHostLines(result);
+
+  if (flags.fix) {
+    // 只修 FIX_TARGETS 白名单内的 fixable 项（PATH、Node 过低、ZCode 授权、
+    // dsh 缺 guarded 不在表内，不会被当成自动修复）。
+    const fixes = [];
+    for (const target of collectFixTargets(result)) {
+      fixes.push(await runInstallerAction(installerOf(deps), target.host, target.action));
+    }
+    const manualSteps = dedupeSteps(fixes.flatMap((f) => f.manualSteps ?? []));
+    if (flags.json) {
+      write({ ...result, fixes, manualSteps });
+    } else {
+      write({
+        ok: true,
+        command: 'doctor',
+        level,
+        counts,
+        hosts: hostLines,
+        summary: doctorSummary(level, counts, `--fix 执行 ${fixes.length} 项`),
+        fixes,
+        manualSteps,
+      });
+    }
+    return 0;
+  }
+
+  if (flags.json) {
+    write(result);
+    return 0;
+  }
+  const fixableCount = collectFixTargets(result).length;
+  write({
+    ok: true,
+    command: 'doctor',
+    level,
+    counts,
+    hosts: hostLines,
+    summary: doctorSummary(level, counts,
+      fixableCount > 0 ? `可自动修复 ${fixableCount} 项（msgbox doctor --fix）` : null),
+  });
+  return 0;
+}
+
+/** msgbox setup [--host <h>]：指定宿主直接安装；不带 --host 按体检结果逐宿主决策。 */
+async function cmdSetup(flags, positional, deps) {
+  const write = writerOf(deps);
+  if (positional.length > 0) return writeError(write, ERRORS.INVALID_INPUT);
+  // 非法宿主在任何动作前返回受控参数错误（不构造安装器、不读连接）。
+  if (flags.host !== undefined && !SETUP_HOSTS.includes(flags.host)) {
+    return writeError(write, ERRORS.INVALID_INPUT);
+  }
+
+  const conn = loadHubConnection();
+  await userActivePing(flags, conn);
+  const connectTestFn = typeof deps.connectTest === 'function' ? deps.connectTest : defaultConnectTest();
+
+  if (flags.host !== undefined) {
+    const entry = await runInstallerAction(installerOf(deps), flags.host, 'install');
+    // 安装完成（done）才做连通验证；manual-only / blocked / failed 不验证。
+    if (entry.status === 'done') {
+      const verification = await verifyHost(connectTestFn, conn, flags.host);
+      if (verification) entry.verification = verification;
+    }
+    const manualSteps = dedupeSteps(entry.manualSteps ?? []);
+    write({
+      ok: true,
+      command: 'setup',
+      hosts: [entry],
+      manualSteps,
+      summary: setupSummary([entry], manualSteps),
+    });
+    return 0;
+  }
+
+  let result;
+  try {
+    result = await doctorFnOf(deps)();
+  } catch {
+    return writeError(write, ERRORS.INTERNAL);
+  }
+  if (!isDoctorResult(result)) return writeError(write, ERRORS.INTERNAL);
+
+  const installer = installerOf(deps);
+  const results = [];
+  for (const h of result.hosts) {
+    const host = h?.host;
+    if (!SETUP_HOSTS.includes(host)) continue;
+    let entry;
+    let verify = false;
+    if (h.detected !== true) {
+      entry = skippedEntry(host, '未检测到宿主，跳过');
+    } else if (!h.installed) {
+      // 未安装 → install（ZCode 走安装器返回 manual-only，不会 done）。
+      entry = await runInstallerAction(installer, host, 'install');
+      verify = entry.status === 'done';
+    } else if (doctorVersionBehind(h)) {
+      // 已安装且版本落后 → update（ZCode 同样返回 manual-only 更新指引）。
+      entry = await runInstallerAction(installer, host, 'update');
+      verify = entry.status === 'done';
+    } else {
+      // 已安装且不落后：跳过并报告（文案按版本比较结果区分「一致/无法比较/无需更新」）；
+      // 保留体检的人工步骤（值班会话、ZCode 授权等指引）；宿主已安装，仍验证连通。
+      entry = skippedEntry(host, doctorSkipMessage(h), h.manualSteps);
+      verify = true;
+    }
+    if (verify) {
+      const verification = await verifyHost(connectTestFn, conn, host);
+      if (verification) entry.verification = verification;
+    }
+    results.push(entry);
+  }
+  const manualSteps = dedupeSteps(results.flatMap((r) => r.manualSteps ?? []));
+  write({
+    ok: true,
+    command: 'setup',
+    hosts: results,
+    manualSteps,
+    summary: setupSummary(results, manualSteps),
+  });
+  return 0;
+}
+
 // ---- 入口 -------------------------------------------------------------------
 
-export async function run(args = []) {
+export async function run(args = [], deps = {}) {
   const [command, ...rest] = args;
   if (!command || command === '--help' || command === '-h') {
     emit({ ok: true, usage: USAGE });
@@ -1012,6 +1336,10 @@ export async function run(args = []) {
 
   // 命令名先于 hub 连接校验：用法错误不依赖 hub 在线。
   if (!COMMANDS.includes(command)) return emitError(CLIENT_ERRORS.UNKNOWN_COMMAND);
+
+  // 票05：doctor / setup 离线可用，在 hub 连接检查之前分流；Hub 连接是可选依赖。
+  if (command === 'doctor') return cmdDoctor(flags, positional, deps);
+  if (command === 'setup') return cmdSetup(flags, positional, deps);
 
   const conn = loadHubConnection();
   if (!conn) return emitError(CLIENT_ERRORS.HUB_UNREACHABLE);

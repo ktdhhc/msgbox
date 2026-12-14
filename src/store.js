@@ -718,6 +718,23 @@ export class Store {
       .map((r) => ({ host: r.host, queued: Number(r.queued), oldestAt: Number(r.oldestAt) }));
   }
 
+  /**
+   * 每个会话还在排队（没人领）、没过期、且带明确会话引用的 create/send 任务数。
+   * 管理页会话列表的「排队」用它：已领取、已结束（含宿主回执 queued 的历史记录）、
+   * 没有会话引用的宿主级任务都不算。
+   */
+  queuedBySession({ now = Date.now() } = {}) {
+    return this.db
+      .prepare(
+        `SELECT sessionRef, COUNT(*) AS queued FROM tasks
+          WHERE status = ? AND action IN ('create', 'send')
+            AND sessionRef IS NOT NULL AND expiresAt > ?
+          GROUP BY sessionRef`,
+      )
+      .all(STATUS.QUEUED, now)
+      .map((r) => ({ sessionRef: r.sessionRef, queued: Number(r.queued) }));
+  }
+
   /** 管理页「测一下」没等到桥领走的任务：还在排队就作废，不留到桥上线后再执行。 */
   expireQueuedTask(taskId, { now = Date.now() } = {}) {
     return this.db
@@ -1228,14 +1245,26 @@ export class Store {
     return this.db.prepare('SELECT * FROM identities ORDER BY name').all().map(toIdentity);
   }
 
-  setIdentity({ name, aliases = [], target = null, description = null, now = Date.now() }) {
+  setIdentity({ name, renameFrom = null, aliases = [], target = null, description = null, now = Date.now() }) {
+    const jsonAliases = JSON.stringify(aliases);
+    if (renameFrom && renameFrom !== name) {
+      const updated = this.db
+        .prepare(
+          `UPDATE identities SET name = ?, aliases = ?, target = ?, description = ?, updatedAt = ?
+            WHERE name = ?`,
+        )
+        .run(name, jsonAliases, target, description, now, renameFrom);
+      if (Number(updated.changes) > 0) {
+        return toIdentity(this.db.prepare('SELECT * FROM identities WHERE name = ?').get(name));
+      }
+    }
     this.db
       .prepare(
         `INSERT INTO identities (name, aliases, target, description, updatedAt) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(name) DO UPDATE SET aliases = excluded.aliases, target = excluded.target,
            description = excluded.description, updatedAt = excluded.updatedAt`,
       )
-      .run(name, JSON.stringify(aliases), target, description, now);
+      .run(name, jsonAliases, target, description, now);
     return toIdentity(this.db.prepare('SELECT * FROM identities WHERE name = ?').get(name));
   }
 

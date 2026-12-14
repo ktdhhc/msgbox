@@ -23,7 +23,8 @@ import { createUserEnvWriter } from './userenv.js';
 import { createNotices, NOTICE_EVENT } from './notices.js';
 import { PLANNED, REPO_ROOT, pluginDocs, pluginOf, repoVersion } from './connect.js';
 import { startCodexCompanion } from './companions.js';
-import { installHost, INSTALLABLE } from './installer.js';
+import { runDoctor } from './doctor.js';
+import { createInstaller, isSupportedAction } from './installer.js';
 import {
   DEFAULT_HOSTS, DEFAULT_ACTIONS, DEFAULT_EVENTS, WEBHOOK, USER, hostOf, hostEntry, isAddress, isSessionAddress,
   legacyRoleAddress, resolveName, displayName, splitFooter, withFooter,
@@ -72,6 +73,9 @@ const LOG_FIELDS = new Set([
   'attempt',
 ]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// 安装器对外状态（与 installer.js 顶部文档一致）；日志只记这里列出的受控值。
+const INSTALL_STATUSES = new Set(['done', 'manual-only', 'dsh-running', 'busy', 'blocked', 'failed']);
+
 const isControlledName = (v) => typeof v === 'string' && /^[a-z][a-zA-Z0-9.-]{0,40}$/.test(v);
 
 /**
@@ -408,13 +412,16 @@ export function createHub(options = {}) {
     webhookPumpIntervalMs: options.webhookPumpIntervalMs ?? 2_000,
     // 管理页「测一下」最多等多久（毫秒）。
     connectTestWaitMs: options.connectTestWaitMs ?? 15_000,
-    // 一键安装的执行函数（测试可注入，不真的跑命令）。
-    installHost: options.installHost ?? null,
   };
   // 插件文档和清单所在的仓库（测试可注入）。
   const repoRoot = options.repoRoot ?? REPO_ROOT;
+  // 票04：体检 runner 与白名单安装器。测试可注入假替身；安装器默认实例只建一次，
+  // 同一宿主的并发锁才能跨请求生效。创建本身不执行任何外部命令。
+  const doctorRunner = typeof options.doctor === 'function' ? options.doctor : runDoctor;
+  const installer = options.installer && typeof options.installer.run === 'function'
+    ? options.installer
+    : createInstaller({ repoRoot, dataDir, env: process.env, platform: process.platform });
   const connectTests = new Set(); // 正在“测一下”的宿主，同一宿主一次只测一个
-  const connectInstalls = new Set(); // 正在一键安装的宿主，同一宿主一次只装一个
 
   // webhook 选项（票02）：仅当 options.webhook 为对象时启用（serve 生产路径
   // 显式传入 {}）。缺省关闭——测试不读真实环境/注册表；webhook 测试注入
@@ -1341,6 +1348,21 @@ export function createHub(options = {}) {
       });
     }
 
+    // 体检（票04）：公共环境 + 五个宿主 + Webhook 的完整结果，只读。runner 可注入，
+    // 默认用 src/doctor.js 的 runDoctor；结果原样返回（含 ok/level/generatedAt）。
+    if (pathname === '/api/doctor') {
+      if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-doctor' });
+      const started = Date.now();
+      const result = await doctorRunner({ repoRoot, dataDir, env: process.env, platform: process.platform });
+      if (!result || typeof result !== 'object' || Array.isArray(result)) {
+        log('api.doctor', { action: 'doctor', status: 'failed', durationMs: Date.now() - started });
+        return apiFail(res, ERRORS.INTERNAL, { action: 'api-doctor' });
+      }
+      const level = ['ok', 'info', 'warn', 'error'].includes(result.level) ? result.level : 'unknown';
+      log('api.doctor', { action: 'doctor', status: level, durationMs: Date.now() - started });
+      return sendJson(res, 200, result);
+    }
+
     // 管理页「接入」：每个接入方的桥、版本（装的和仓库里的）、能力、排队、装法和局限（读插件 README）。
     if (pathname === '/api/connect') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect' });
@@ -1359,7 +1381,6 @@ export function createHub(options = {}) {
           summary: plugin?.summary ?? null,
           pluginName: plugin?.pluginName ?? null,
           copiesOnInstall: plugin?.copiesOnInstall ?? null,
-          installable: INSTALLABLE.includes(h.host),
           repoVersion: plugin ? repoVersion(plugin, repoRoot) : null,
           expectedBridges: Object.entries(known).map(([bridgeId, v]) => ({ bridgeId, name: v.name, kind: v.kind })),
           bridges: mine.map((b) => ({
@@ -1393,28 +1414,6 @@ export function createHub(options = {}) {
         });
       }
       return sendJson(res, 200, { ok: true, now, port: actualPort, repo: repoRoot, cli: config.cli || null, hosts });
-    }
-
-    // 一键安装：hub 替用户执行插件 README 里 agent 能做的步骤（固定命令，页面只能选宿主）。
-    if (pathname === '/api/connect/install') {
-      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect-install' });
-      const hostName = typeof body.host === 'string' && INSTALLABLE.includes(body.host) ? body.host : null;
-      if (!hostName) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect-install' });
-      if (connectInstalls.has(hostName)) return sendJson(res, 200, { ok: true, status: 'busy' });
-      connectInstalls.add(hostName);
-      try {
-        const started = Date.now();
-        const result = await (config.installHost ?? installHost)(hostName, {
-          repoRoot,
-          onInstalled: () => companion?.recheck?.() ?? false,
-        });
-        log('api.connect.install', {
-          action: 'connect-install', host: hostName, status: result.ok ? 'ok' : 'failed', ms: Date.now() - started,
-        });
-        return sendJson(res, 200, { ok: true, status: result.ok ? 'done' : 'failed', steps: result.steps, next: result.next });
-      } finally {
-        connectInstalls.delete(hostName);
-      }
     }
 
     // 「测一下」：给这个宿主的常驻桥派一个只读的 list（limit 1），看多久回来。桥不在线不派；
@@ -1454,6 +1453,46 @@ export function createHub(options = {}) {
       } finally {
         connectTests.delete(hostName);
       }
+    }
+
+    // 白名单安装/修复（票04）：只接受 { host, action }，action 缺省 install。
+    // 非法 host/action/组合一律 400 且不调用安装器；请求里的命令字符串不参与执行。
+    // busy/manual-only/dsh-running/受控失败保留 200 与安装器结果；异常只回受控 500。
+    if (pathname === '/api/connect/install') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect-install' });
+      const host = body.host;
+      const action = body.action === undefined ? 'install' : body.action;
+      if (!isSupportedAction(host, action)) {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect-install' });
+      }
+      const started = Date.now();
+      let result;
+      try {
+        result = await installer.run(host, action);
+      } catch {
+        // 绝不回传异常原文；只记受控动作、宿主与状态。
+        log('api.connect.install', { action, host, status: 'failed', durationMs: Date.now() - started });
+        return apiFail(res, ERRORS.INTERNAL, { action: 'api-connect-install', host });
+      }
+      const r = result && typeof result === 'object' && !Array.isArray(result) ? result : {};
+      const outcome = {
+        ok: r.ok === true,
+        host,
+        action,
+        status: r.status ?? 'failed',
+        steps: r.steps ?? [],
+        manualSteps: r.manualSteps ?? [],
+        errorCode: r.errorCode ?? null,
+        message: r.message ?? '',
+      };
+      if (outcome.ok && host === 'codex') companion?.recheck?.();
+      log('api.connect.install', {
+        action,
+        host,
+        status: INSTALL_STATUSES.has(outcome.status) ? outcome.status : 'unknown',
+        durationMs: Date.now() - started,
+      });
+      return sendJson(res, 200, outcome);
     }
 
     // 0.4.2 管理页「接入」：webhook 接入的状态、保存地址和密钥、发测试推送。
@@ -1536,6 +1575,14 @@ export function createHub(options = {}) {
         log('api.identity', { action: 'identity', status: 'removed' });
         return sendJson(res, 200, { ok: true, removed, identities: identities() });
       }
+      let renameFrom = null;
+      if (body.renameFrom !== undefined && body.renameFrom !== null && body.renameFrom !== '') {
+        if (!okName(body.renameFrom)) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
+        renameFrom = body.renameFrom.trim();
+        if (renameFrom !== name && identities().some((i) => i.name === name)) {
+          return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
+        }
+      }
       const aliases = body.aliases === undefined ? [] : body.aliases;
       if (!Array.isArray(aliases) || aliases.length > 10 || !aliases.every(okName)) {
         return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
@@ -1544,13 +1591,13 @@ export function createHub(options = {}) {
       if (body.target !== undefined && body.target !== null) {
         if (typeof body.target !== 'string' || body.target.length > 128) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
         const t = body.target.trim();
-        const r = resolveName(t, { identities: identities().filter((i) => i.name !== name), hosts: config.hosts });
+        const r = resolveName(t, { identities: identities().filter((i) => i.name !== name && i.name !== renameFrom), hosts: config.hosts });
         if (!r) return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-identity' });
         target = r.address ?? r.host;
       }
       const description = typeof body.description === 'string' ? body.description.trim().slice(0, 500) || null : null;
       const identity = store.setIdentity({
-        name, aliases: aliases.map((x) => x.trim()), target, description, now: config.now(),
+        name, renameFrom, aliases: aliases.map((x) => x.trim()), target, description, now: config.now(),
       });
       log('api.identity', { action: 'identity', status: 'set' });
       return sendJson(res, 200, { ok: true, identity, identities: identities() });
@@ -1814,6 +1861,11 @@ export function createHub(options = {}) {
         const p = phaseOf(ref);
         phases[ref] = { phase: p.phase, background: p.background, unsure: p.unsure, at: p.at, via: p.resumed?.via ?? null };
       }
+      // 逐会话待投递消息数：只算有明确会话引用、create/send、还在排队且没过期的任务。
+      const queuedBySession = {};
+      for (const row of store.queuedBySession({ now: config.now() })) {
+        queuedBySession[row.sessionRef] = row.queued;
+      }
       return sendJson(res, 200, {
         ok: true,
         now: config.now(),
@@ -1829,6 +1881,7 @@ export function createHub(options = {}) {
         events,
         forwards,
         phases,
+        queuedBySession,
       });
     }
 
@@ -1906,6 +1959,7 @@ export function createHub(options = {}) {
         pathname === '/api/identities' ||
         pathname === '/api/identity' ||
         pathname === '/api/webhook/setup' ||
+        pathname === '/api/doctor' ||
         pathname === '/api/connect' ||
         pathname === '/api/connect/test' ||
         pathname === '/api/connect/install' ||
