@@ -1,19 +1,32 @@
 # msgbox
 
-**让本机的多个 AI 编程助手会话互相发消息、派活、回报。**
+**在多个 AI 编程桌面端之间频繁复制粘贴既费时又费力；更致命的是，任务派出去后如果信息不能及时回流，自动化就会卡死在人肉中转这一环。**
 
-msgbox 是一个跑在你自己电脑上的小型消息 hub。装上插件后，ZCode、Claude Code（桌面端）、DeepSeek Harness、Antigravity 等宿主里的会话可以直接给彼此发消息、交代任务、做完回报；不能装插件的宿主（例如云端的聊天机器人）可以经 webhook 接进来。hub 负责送达、排队、记录，并防止会话之间无休止地来回。
+msgbox 是一个只跑在你自己电脑上的**轻量跨宿主通信层（邮局）**。它不造新的统一工作台，也不接管你的原生客户端——你继续在 ZCode、Claude Code（桌面端）、DeepSeek Harness、Antigravity、Codex 等原生界面里干活，装上对应的薄适配器后，不同宿主的会话就能直接互派任务、自动原路回报、在关键节点互相提醒；不能装插件的宿主也可以经 webhook 接入。
 
-> A local, zero-dependency message hub that lets AI coding sessions (ZCode, Claude Code desktop, DeepSeek Harness, Antigravity, or anything reachable by webhook) send tasks and reports to each other on one Windows machine. Every party is just an address; there are no fixed roles.
+> A local, zero-dependency message hub for native desktop AI coding sessions (ZCode, Claude Code desktop, DeepSeek Harness, Antigravity, Codex, or webhook). No unified IDE wrapper, no fixed roles—just lightweight cross-host delivery, two-way return flows, and anti-loop protection on Windows.
 
-- **不分角色**：hub 不默认区分模型或角色，每个会话只是一个地址。谁派活、谁干活、谁汇总，由你在对话里决定。
-- **从哪来回哪去**：会话回报时不用写收件人，自动回给给它派活的那一方；你直接交代的，就回给你。
-- **给你的消息找得到你**：要告诉你的事先进收件箱，再送进你最近亲手输入过的那个会话，由它原话转告。
-- **防死循环**：没有你参与时，两个会话连续自动来回太多条就自动扣下，等你放行；你一插话就重新计数。
-- **只在本机**：hub 只监听 `127.0.0.1`，唯一往外的连接是你自己配置的 webhook。
-- **零依赖**：只要 Node.js 24+，不用 `npm install`。
+<!-- TODO: 下一步在这里嵌入可播放演示动画（GIF / MP4 / WebM） -->
 
-> 状态：个人项目，实验性质。目前只支持 Windows，在 ZCode 4.0 和 Claude 桌面端上日常使用。
+### 和统一工作台（CodeG、Orca、Conductor 等）有什么区别？
+
+| 维度 | 统一工作台 / 编排平台 | msgbox |
+| :--- | :--- | :--- |
+| **工作方式** | 封装 CLI Agent，迁进新造的统一界面 / 看板 | 留在各家原生桌面端，不改变原有工作流 |
+| **核心定位** | 托管进程、内置流程编排与 UI 重写 | 只做通信层：平级地址、双向回流、防死循环 |
+| **接入方式** | 装单个统一平台，但需脱离原生客户端 | **按需给在用的宿主装适配器**（换取完整原生体验） |
+
+> 想了解背后的完整设计取舍（为什么不做统一工作台、为什么回流比派发更关键、防循环与适配边界），见 **[设计理念：为什么做 msgbox](docs/why-msgbox.md)**。
+
+### 核心特性
+
+- **只做通信，不分角色**：hub 不预设固定角色或编排流，每个会话只是一个平级地址；谁派活、谁干活、谁拍板，全由你在对话里决定。
+- **双向回流（主动 + 被动）**：消息自带回邮地址，接收方干完直接**从哪来回哪去**；发送方也可订阅目标会话的**做完（`done`）/ 等审批（`attention`）**节点，关键时刻自动唤醒上游。
+- **给你的消息找得到你**：需要你拍板的事先进用户收件箱，再送进你最近亲手输入过的会话原话转告。
+- **防死循环**：无人类插话时连续来回接近上限先提醒收口，超限则强制扣下等你放行或丢弃；你一插话重新计数。
+- **只在本机、零依赖**：hub 只监听 `127.0.0.1`，只需 Node.js 24+，不用 `npm install`。
+
+> 状态：个人开源项目，目前支持 Windows，在 ZCode、Claude 桌面端、DeepSeek Harness、Antigravity、Codex 上日常使用。各家宿主插件机制差异大且随版本演变，欢迎社区一起维护适配插件，见 [设计理念](docs/why-msgbox.md)。
 
 ---
 
@@ -81,40 +94,42 @@ flowchart LR
 
 ---
 
-## 安装
+## 快速上手
 
-### 需要
+> **先说明预期：msgbox 不是零配置开箱即用的单一软件，需要按需给你的宿主安装适配器。**
+> 你平时只用哪两个宿主，就只装那两个（装一次即可），不需要全部安装。
+
+### 前置条件
 
 - Windows 10/11
 - [Node.js](https://nodejs.org/) 24 或更新（用到内置的 `node:sqlite`）
-- 至少一个宿主：ZCode 桌面端 4.0+（插件接口 1.4）、Claude 桌面端（Code）、DeepSeek Harness 桌面端 0.2.x 或 Antigravity
-- 用 Antigravity 时，桌面 App 要一直开着。
-- 可选：一个能收 HTTPS webhook、并能在这台电脑上执行命令的接入方
+- 至少两个你想连起来的本机宿主（ZCode 4.0+、Claude Code 桌面端、DeepSeek Harness 0.2.x、Antigravity 桌面 App、Codex 0.172+，或一个 webhook 接入方）
 
-**最省事：只下载一个 exe。** 从 [Releases](https://github.com/ktdhhc/msgbox/releases) 下载 `msgbox-hub.exe`，放在哪都行，双击。第一次运行会把程序文件释放到 `%USERPROFILE%\.msgbox\app`、把 `msgbox` 命令加进用户 PATH，然后在后台启动 hub、打开管理页；之后到「接入」页按宿主一键安装插件（见下面第 2 步）。hub 在跑时再双击，可以选打开管理页或停止 hub；换新版 exe 双击就是升级。说明见 [tools/launcher](tools/launcher/README.md)。仍需先装 Node.js 24+。
+### 最短接入路径（推荐）
 
-想看源码、跟着仓库更新，就 clone：
+1. **下载并启动 hub**：从 [Releases](https://github.com/ktdhhc/msgbox/releases) 下载 `msgbox-hub.exe`，放在任意目录双击即可。
+   - 首次运行会自动释放文件到 `%USERPROFILE%\.msgbox\app`、把 `msgbox` 加入用户 PATH、在后台启动 hub 并打开管理页；
+   - hub 运行时再双击可打开管理页或停止 hub；换新版 exe 双击即升级。说明见 [tools/launcher](tools/launcher/README.md)。
+2. **在管理页「接入」页按需安装适配器**：
+   - 打开管理页进入 **接入** 页，只选你电脑上在用的宿主；
+   - Antigravity、Codex、Claude、DeepSeek Harness 支持点击 **一键安装**（自动完成命令行步骤），再按页面标出的 **【要你做】** 清单完成重启或界面授权即可；ZCode 在其内置插件市场添加目录安装。
+   - 也可以在终端运行 `msgbox setup` 交互式引导，或运行 `msgbox doctor` 体检并查看人话修复建议。
+3. **确认在线**：装完后适配器会自动连上 hub，管理页「接入」页对应宿主变为 **在线**（或运行 `msgbox status` 查看 `online:true`）。
+
+> 提示：hub 需要在使用 msgbox 时保持运行（不会开机自启），**不要让 AI 助手在它自己的会话里启动 hub**，否则会话结束时 hub 会被一起停掉。
+
+<details>
+<summary>从源码运行 & 各宿主手动安装步骤（点击展开）</summary>
+
+### 从源码 clone 启动
 
 ```powershell
 git clone https://github.com/ktdhhc/msgbox.git
 cd msgbox
-```
-
-下面的命令都在仓库根目录（clone 下来的 `msgbox` 文件夹，例如 `D:\code\msgbox`）里运行，可以直接复制。新开终端时先 `cd` 到这个目录。`$PWD` 是 PowerShell 的当前目录；用 cmd 时把 `"$PWD\xxx"` 换成 `"%CD%\xxx"`。文中的 `<仓库目录>` 指的也是这个文件夹。
-
-### 1. 启动 hub
-
-```powershell
 node bin/msgbox.mjs serve
 ```
 
-也可以双击仓库根目录的 `msgbox-hub.exe`（Release 里下载，或 `sh tools/launcher/build.sh` 自己构建）：后台启动、自动打开管理页，放在仓库里时直接用仓库的文件。
-
-hub 要在用 msgbox 时一直开着。它**不会开机自启**，需要时手动启动即可（例如做一个桌面快捷方式）。后台运行、停止和检查见 [docs/reference.md「启动与常驻」](docs/reference.md)。
-
-> 不要让 AI 助手在它自己的会话里启动 hub：会话结束时 hub 会被一起停掉。
-
-运行文件（令牌、数据库、日志、`cli.txt`）在 `%USERPROFILE%\.msgbox\`，不在仓库里。`cli.txt` 记着本机 CLI 的写法，插件技能和 webhook 接入方靠它找到命令，所以技能里不写死路径。
+也可以双击仓库根目录的 `msgbox-hub.exe`（放在仓库里时会直接使用仓库文件）。运行文件（令牌、数据库、日志、`cli.txt`）位于 `%USERPROFILE%\.msgbox\`，不在仓库里。后台运行、停止和检查见 [docs/reference.md「启动与常驻」](docs/reference.md)。
 
 可选：把 `msgbox` 加进用户级 PATH（会先备份原 PATH）：
 
@@ -122,17 +137,17 @@ hub 要在用 msgbox 时一直开着。它**不会开机自启**，需要时手�
 powershell -ExecutionPolicy Bypass -File tools\add-to-path.ps1
 ```
 
-### 2. 装插件
+### 各宿主手动安装速查
 
-用哪个宿主就装哪个，各自的步骤在对应的 README 里。也可以运行 `msgbox ui`，在管理页「接入」页看每个插件的状态、能力和装法：Antigravity、Codex、Claude、dsh 可以点**一键安装**，由 hub 执行命令那几步，剩下要你在界面里点的逐条列出来；ZCode 只能在它自己的界面里装。也可以点“复制提示词”交给这台电脑上能执行命令的 agent 去装。标了【要你做】的步骤要你自己在界面里操作。装好后桥自己连上 hub，页面会自动变成在线。
+以下命令默认在仓库根目录（`$PWD`）运行：
 
-| 宿主 | 怎么装 | 说明 |
+| 宿主 | 手动装法 | 详细说明 |
 |---|---|---|
-| ZCode | 插件市场添加本地市场目录 `<仓库目录>\zcode-bridge`，安装 msgbox-bridge | [zcode-bridge/README.md](zcode-bridge/README.md) |
+| ZCode | 插件市场添加本地市场目录 `<仓库目录>\zcode-bridge`，安装 `msgbox-bridge` | [zcode-bridge/README.md](zcode-bridge/README.md) |
 | Claude Code | `claude plugin` 命令安装，再开一个会话输入 `/msgbox-duty` 当值班会话 | [claude-bridge/README.md](claude-bridge/README.md) |
-| DeepSeek Harness | 退出桌面端后在仓库根目录运行 `dsh plugin --profile desktop add "$PWD\dsh-bridge"` | [dsh-bridge/README.md](dsh-bridge/README.md) |
-| Antigravity | 把 `antigravity-bridge` 目录复制进 App 的插件目录，确认 sidecar 在运行 | [antigravity-bridge/README.md](antigravity-bridge/README.md) |
-| Codex | `install.mjs` 登记 MCP 工具，重开桌面端（hub 几秒内自动拉起桥） | [codex-bridge/README.md](codex-bridge/README.md) |
+| DeepSeek Harness | 退出桌面端后运行 `dsh plugin --profile desktop add "$PWD\dsh-bridge"` | [dsh-bridge/README.md](dsh-bridge/README.md) |
+| Antigravity | 把 `antigravity-bridge` 复制进 App 插件目录，确认 sidecar 在运行 | [antigravity-bridge/README.md](antigravity-bridge/README.md) |
+| Codex | 运行 `node codex-bridge/install.mjs`，重启桌面端（hub 自动拉起桥） | [codex-bridge/README.md](codex-bridge/README.md) |
 
 #### ZCode
 
@@ -173,17 +188,11 @@ node codex-bridge/install.mjs
 
 然后【要你做】完全退出 Codex 桌面端再打开。hub 发现装好了会在几秒内顺带拉起 Codex 桥，不用重启，hub 停它也停（`config.json` 的 `companions.codex` 可关）。PATH 上的 `codex` 要 0.172.0 或更新。
 
-### 3. 配置 webhook 接入（可选）
+#### 配置 webhook 接入（可选）
 
-给不能装插件的宿主用。运行 `msgbox ui` 打开管理页，在「接入」页签按向导做完，见 [docs/webhook/README.md](docs/webhook/README.md)。
+给不能装插件的宿主用。运行 `msgbox ui` 打开管理页，在「接入」页按向导做完，见 [docs/webhook/README.md](docs/webhook/README.md)。
 
-### 4. 检查
-
-```powershell
-node bin/msgbox.mjs status
-```
-
-装了哪个插件，对应的 `zcode-bridge`、`claude-bridge` 和 `claude-events`、`dsh-bridge`、`antigravity-bridge` 或 `codex-bridge`，应为 `online:true`。
+</details>
 
 ---
 
@@ -247,6 +256,7 @@ hub 看每个会话这一轮是被什么叫起来的：被别的会话发来的�
 | [`antigravity-bridge/`](antigravity-bridge/) | Antigravity sidecar 插件、共用纪律与技能 |
 | [`codex-bridge/`](codex-bridge/) | Codex 桥、msgbox MCP 工具、技能与安装脚本 |
 | `test/` | hub 和 CLI 的测试 |
+| [`docs/why-msgbox.md`](docs/why-msgbox.md) | 设计理念：为什么做 msgbox 及与同类工具的区别 |
 | [`docs/prompts/hub-discipline.md`](docs/prompts/hub-discipline.md) | 各方共用的沟通纪律 |
 | [`docs/reference.md`](docs/reference.md) | 完整命令、JSON 契约、叫醒规则、启动方式、测试 |
 | [`docs/webhook/`](docs/webhook/) | webhook 接入方的技能、搭建说明和命令速查 |
