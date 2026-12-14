@@ -91,17 +91,24 @@ flowchart LR
 - 用 Antigravity 时，桌面 App 要一直开着。
 - 可选：一个能收 HTTPS webhook、并能在这台电脑上执行命令的接入方
 
-下面的 `<仓库目录>` 换成你 clone 的位置。
+**最省事：只下载一个 exe。** 从 [Releases](https://github.com/ktdhhc/msgbox/releases) 下载 `msgbox-hub.exe`，放在哪都行，双击。第一次运行会把程序文件释放到 `%USERPROFILE%\.msgbox\app`、把 `msgbox` 命令加进用户 PATH，然后在后台启动 hub、打开管理页；之后到「接入」页按宿主一键安装插件（见下面第 2 步）。hub 在跑时再双击，可以选打开管理页或停止 hub；换新版 exe 双击就是升级。说明见 [tools/launcher](tools/launcher/README.md)。仍需先装 Node.js 24+。
+
+想看源码、跟着仓库更新，就 clone：
 
 ```powershell
 git clone https://github.com/ktdhhc/msgbox.git
+cd msgbox
 ```
+
+下面的命令都在仓库根目录（clone 下来的 `msgbox` 文件夹，例如 `D:\code\msgbox`）里运行，可以直接复制。新开终端时先 `cd` 到这个目录。`$PWD` 是 PowerShell 的当前目录；用 cmd 时把 `"$PWD\xxx"` 换成 `"%CD%\xxx"`。文中的 `<仓库目录>` 指的也是这个文件夹。
 
 ### 1. 启动 hub
 
 ```powershell
-node <仓库目录>\bin\msgbox.mjs serve
+node bin/msgbox.mjs serve
 ```
+
+也可以双击仓库根目录的 `msgbox-hub.exe`（Release 里下载，或 `sh tools/launcher/build.sh` 自己构建）：后台启动、自动打开管理页，放在仓库里时直接用仓库的文件。
 
 hub 要在用 msgbox 时一直开着。它**不会开机自启**，需要时手动启动即可（例如做一个桌面快捷方式）。后台运行、停止和检查见 [docs/reference.md「启动与常驻」](docs/reference.md)。
 
@@ -112,20 +119,20 @@ hub 要在用 msgbox 时一直开着。它**不会开机自启**，需要时手�
 可选：把 `msgbox` 加进用户级 PATH（会先备份原 PATH）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File <仓库目录>\tools\add-to-path.ps1
+powershell -ExecutionPolicy Bypass -File tools\add-to-path.ps1
 ```
 
 ### 2. 装插件
 
-用哪个宿主就装哪个，各自的步骤在对应的 README 里。也可以运行 `msgbox ui`，在管理页「接入」页看每个插件的状态、能力和装法，点“复制提示词”交给这台电脑上能执行命令的 agent 去装；标了【要你做】的步骤要你自己在界面里操作。
+用哪个宿主就装哪个，各自的步骤在对应的 README 里。也可以运行 `msgbox ui`，在管理页「接入」页看每个插件的状态、能力和装法：Antigravity、Codex、Claude、dsh 可以点**一键安装**，由 hub 执行命令那几步，剩下要你在界面里点的逐条列出来；ZCode 只能在它自己的界面里装。也可以点“复制提示词”交给这台电脑上能执行命令的 agent 去装。标了【要你做】的步骤要你自己在界面里操作。装好后桥自己连上 hub，页面会自动变成在线。
 
 | 宿主 | 怎么装 | 说明 |
 |---|---|---|
 | ZCode | 插件市场添加本地市场目录 `<仓库目录>\zcode-bridge`，安装 msgbox-bridge | [zcode-bridge/README.md](zcode-bridge/README.md) |
 | Claude Code | `claude plugin` 命令安装，再开一个会话输入 `/msgbox-duty` 当值班会话 | [claude-bridge/README.md](claude-bridge/README.md) |
-| DeepSeek Harness | 退出桌面端后 `dsh plugin --profile desktop add <仓库目录>\dsh-bridge` | [dsh-bridge/README.md](dsh-bridge/README.md) |
+| DeepSeek Harness | 退出桌面端后在仓库根目录运行 `dsh plugin --profile desktop add "$PWD\dsh-bridge"` | [dsh-bridge/README.md](dsh-bridge/README.md) |
 | Antigravity | 把 `antigravity-bridge` 目录复制进 App 的插件目录，确认 sidecar 在运行 | [antigravity-bridge/README.md](antigravity-bridge/README.md) |
-| Codex | `install.mjs` 登记 MCP 工具，重开桌面端，重启 hub（hub 顺带拉起桥） | [codex-bridge/README.md](codex-bridge/README.md) |
+| Codex | `install.mjs` 登记 MCP 工具，重开桌面端（hub 几秒内自动拉起桥） | [codex-bridge/README.md](codex-bridge/README.md) |
 
 #### ZCode
 
@@ -136,7 +143,7 @@ powershell -ExecutionPolicy Bypass -File <仓库目录>\tools\add-to-path.ps1
 #### Claude Code
 
 ```powershell
-claude plugin marketplace add <仓库目录>\claude-bridge
+claude plugin marketplace add "$PWD\claude-bridge"
 claude plugin install msgbox-claude-bridge@msgbox-claude --scope user
 ```
 
@@ -151,7 +158,7 @@ claude plugin install msgbox-claude-bridge@msgbox-claude --scope user
 先完全退出 dsh 桌面端（关窗口只会进托盘，要从托盘退出），然后运行下面的命令，再重新打开桌面端：
 
 ```powershell
-dsh plugin --profile desktop add <仓库目录>\dsh-bridge
+dsh plugin --profile desktop add "$PWD\dsh-bridge"
 ```
 
 #### Antigravity
@@ -161,10 +168,10 @@ dsh plugin --profile desktop add <仓库目录>\dsh-bridge
 #### Codex
 
 ```powershell
-node <仓库目录>\codex-bridge\install.mjs
+node codex-bridge/install.mjs
 ```
 
-然后【要你做】完全退出 Codex 桌面端再打开，再重启 hub：`msgbox serve` 会顺带拉起 Codex 桥，hub 停它也停（`config.json` 的 `companions.codex` 可关）。PATH 上的 `codex` 要 0.172.0 或更新。
+然后【要你做】完全退出 Codex 桌面端再打开。hub 发现装好了会在几秒内顺带拉起 Codex 桥，不用重启，hub 停它也停（`config.json` 的 `companions.codex` 可关）。PATH 上的 `codex` 要 0.172.0 或更新。
 
 ### 3. 配置 webhook 接入（可选）
 
@@ -173,7 +180,7 @@ node <仓库目录>\codex-bridge\install.mjs
 ### 4. 检查
 
 ```powershell
-node <仓库目录>\bin\msgbox.mjs status
+node bin/msgbox.mjs status
 ```
 
 装了哪个插件，对应的 `zcode-bridge`、`claude-bridge` 和 `claude-events`、`dsh-bridge`、`antigravity-bridge` 或 `codex-bridge`，应为 `online:true`。
@@ -249,13 +256,13 @@ hub 看每个会话这一轮是被什么叫起来的：被别的会话发来的�
 ## 测试
 
 ```powershell
-cd <仓库目录>
+# 在仓库根目录运行
 node --test "test/*.test.js"                  # hub + CLI
 cd zcode-bridge; node --test "test/*.test.js" # ZCode 插件
 cd ..\dsh-bridge; node --test "test/*.test.js" # dsh 插件
 cd ..; node --test antigravity-bridge/test/*.test.mjs # Antigravity 插件
 node --test codex-bridge/test/*.test.mjs       # Codex 插件
-claude plugin validate <仓库目录>\claude-bridge\plugins\msgbox-claude-bridge
+claude plugin validate claude-bridge/plugins/msgbox-claude-bridge
 ```
 
 测试不占固定端口，可以在真实 hub 运行时跑。

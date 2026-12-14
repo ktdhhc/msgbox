@@ -142,12 +142,12 @@ export function splitSetup(section) {
   return { prereq: join(out.prereq), install: join(out.install), update: join(out.update), uninstall: join(out.uninstall), notes: join(out.notes) };
 }
 
-/** 一个插件的文档：装法（分桶）和局限，<仓库目录> 换成本机仓库路径。 */
+/** 一个插件的文档：装法（分桶）和局限，<仓库目录> 和命令里的 $PWD（README 里约定在仓库根目录运行）换成本机仓库路径。 */
 export function pluginDocs(plugin, root = REPO_ROOT) {
   const rel = `${plugin.dir}/README.md`;
   const text = readText(root, rel);
   if (!text) return null;
-  const fill = (t) => (t == null ? null : t.split('<仓库目录>').join(root));
+  const fill = (t) => (t == null ? null : t.split('<仓库目录>').join(root).split('$PWD').join(root));
   const setup = splitSetup(readmeSection(text, '接入方法'));
   const limits = readmeSection(text, '局限');
   return {

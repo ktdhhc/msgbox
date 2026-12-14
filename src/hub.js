@@ -1366,6 +1366,7 @@ export function createHub(options = {}) {
     // 管理页「接入」：每个接入方的桥、版本（装的和仓库里的）、能力、排队、装法和局限（读插件 README）。
     if (pathname === '/api/connect') {
       if (method !== 'GET') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect' });
+      companion?.recheck?.(); // 用户自己装好 Codex 插件后，不用重启 hub 就拉起桥
       const now = config.now();
       const all = store.listBridges({ now });
       const queued = new Map(store.queuedByHost({ now }).map((q) => [q.host, q]));
@@ -1484,6 +1485,7 @@ export function createHub(options = {}) {
         errorCode: r.errorCode ?? null,
         message: r.message ?? '',
       };
+      if (outcome.ok && host === 'codex') companion?.recheck?.();
       log('api.connect.install', {
         action,
         host,
@@ -2061,6 +2063,7 @@ export function createHub(options = {}) {
       pumpTimer = setInterval(() => {
         if (webhook) void webhook.pump();
         void notices.tick();
+        companion?.recheck?.(); // Codex 插件刚装上（auto 模式）：拉起桥，不用重启 hub
       }, config.webhookPumpIntervalMs);
       if (typeof pumpTimer.unref === 'function') pumpTimer.unref();
       if (options.companions) {

@@ -42,17 +42,19 @@ test('splitSetup：按段首字分到前提、安装、更新、卸载、备注�
   assert.doesNotMatch(JSON.stringify(s), /标了/);
 });
 
-test('仓库里每个插件都读得到版本、装法和局限，<仓库目录> 换成本机路径，要人做的步骤有标记', () => {
+test('仓库里每个插件都读得到版本、装法和局限，<仓库目录> 和 $PWD 换成本机路径，要人做的步骤有标记', () => {
   for (const p of PLUGINS) {
     assert.match(repoVersion(p) || '', /^\d+\.\d+\.\d+/, p.host);
     const d = pluginDocs(p);
     assert.ok(d, p.host);
     for (const k of ['install', 'update', 'uninstall', 'limits']) assert.ok(d[k], `${p.host} ${k}`);
-    assert.doesNotMatch(JSON.stringify(d), /<仓库目录>/);
+    assert.doesNotMatch(JSON.stringify(d), /<仓库目录>|\$PWD/);
     assert.ok(d.install.includes(HUMAN_MARK) || d.update.includes(HUMAN_MARK), `${p.host} 没有标要人做的步骤`);
   }
   const z = pluginDocs(PLUGINS.find((p) => p.host === 'zcode'));
   assert.ok(z.install.includes(REPO_ROOT));
+  const c = pluginDocs(PLUGINS.find((p) => p.host === 'claude'));
+  assert.ok(c.install.includes(`"${REPO_ROOT}\\claude-bridge"`), c.install);
 });
 
 test('/api/connect：桥、版本、可切档位、事件桥、排队、文档和 Codex', async () => {
