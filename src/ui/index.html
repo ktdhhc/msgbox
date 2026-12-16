@@ -4,20 +4,21 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>msgbox 控制台</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231E2D4A'/%3E%3Crect x='6.5' y='9' width='19' height='14' rx='3' fill='none' stroke='%23F4F1E9' stroke-width='2'/%3E%3Cpath d='M7.5 11l8.5 6 8.5-6' fill='none' stroke='%23F4F1E9' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='24.5' cy='22.5' r='3.2' fill='%2318A57A' stroke='%231E2D4A' stroke-width='1.5'/%3E%3C/svg%3E">
 <style>
 /* ---------- 基础 ---------- */
 *, *::before, *::after { box-sizing: border-box; }
 :root {
-  --bg: #f2f3f0;
+  --bg: #f4f2ec;
   --surface: #ffffff;
-  --surface-2: #f8f8f5;
-  --surface-3: #eff0ec;
-  --ink: #15171b;
+  --surface-2: #faf9f5;
+  --surface-3: #eeece5;
+  --ink: #181a1f;
   --ink-2: #3d424a;
-  --muted: #71767f;
-  --faint: #9aa0a8;
-  --line: #e4e5df;
-  --line-2: #d3d5ce;
+  --muted: #6e737c;
+  --faint: #969ba3;
+  --line: #e4e1d8;
+  --line-2: #d3cfc4;
   --accent: #0e7c5a;
   --accent-soft: #e6f2ed;
   --accent-ink: #0a5f46;
@@ -111,11 +112,12 @@ h1, h2, h3, p { margin: 0; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 0 8px 20px; }
 .brand b { display: block; font-size: 15px; letter-spacing: -.02em; }
 .brand small { display: block; color: var(--faint); font-size: 11.5px; letter-spacing: .01em; }
-.mark { width: 28px; height: 28px; border-radius: 8px; background: var(--ink); display: grid; place-items: center; gap: 2px; grid-auto-flow: column; flex: none; }
-.mark i { width: 3px; border-radius: 2px; background: var(--surface); display: block; }
-.mark i:nth-child(1) { height: 7px; opacity: .55; }
-.mark i:nth-child(2) { height: 14px; }
-.mark i:nth-child(3) { height: 9px; opacity: .75; }
+.mark { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; flex: none; box-shadow: 0 2px 6px rgba(20, 30, 48, .18); }
+.mark svg { width: 32px; height: 32px; display: block; }
+.theme-seg { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 8px; background: var(--surface-3); border: 1px solid var(--line); width: 100%; }
+.theme-seg button { flex: 1; border: 0; background: none; color: var(--muted); font-size: 11.5px; padding: 4px 6px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; gap: 4px; transition: background .12s, color .12s; }
+.theme-seg button:hover { color: var(--ink); }
+.theme-seg button.on { background: var(--surface); color: var(--ink); font-weight: 600; box-shadow: var(--shadow-sm); }
 .nav { display: grid; gap: 2px; }
 .nav-item {
   display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px;
@@ -564,14 +566,18 @@ button.msgline:hover { background: var(--surface-2); }
 <div class="app">
   <aside class="side">
     <div class="brand">
-      <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#1E2D4A"/><rect x="6.5" y="9" width="19" height="14" rx="3" stroke="#F4F1E9" stroke-width="2"/><path d="M7.5 11l8.5 6 8.5-6" stroke="#F4F1E9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 19.5h6.5m0 0-2-2m2 2-2 2" stroke="#4FC9A6" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="24.5" cy="22.5" r="3.2" fill="#18A57A" stroke="#1E2D4A" stroke-width="1.5"/></svg></span>
       <div><b>msgbox</b><small>本机消息 hub</small></div>
     </div>
     <nav class="nav" id="nav" aria-label="主导航"></nav>
     <div class="side-foot">
       <div class="hub-line" id="hubLine" title="连接中"><span class="dot" id="hubDot"></span><code id="hubPort">连接中…</code></div>
       <div class="side-actions">
-        <button class="btn ghost sm" type="button" data-act="theme" id="themeBtn">跟随系统</button>
+        <div class="theme-seg" role="group" aria-label="界面主题">
+          <button type="button" data-act="theme.set" data-theme-val="light" id="thLight" title="浅色模式">☀ 浅色</button>
+          <button type="button" data-act="theme.set" data-theme-val="dark" id="thDark" title="深色模式">☾ 深色</button>
+          <button type="button" data-act="theme.set" data-theme-val="auto" id="thAuto" title="跟随系统">自动</button>
+        </div>
       </div>
     </div>
   </aside>
@@ -580,6 +586,7 @@ button.msgline:hover { background: var(--surface-2); }
       <div class="tb-title"><h1 id="pageTitle">概览</h1><p id="pageSub"></p></div>
       <div class="tb-actions">
         <span class="updated" id="updated"></span>
+        <button class="btn ghost icon" type="button" data-act="theme" id="themeBtn" aria-label="切换深浅主题" title="切换浅色 / 深色模式">☀</button>
         <button class="btn ghost icon" type="button" data-act="refresh" aria-label="刷新" title="刷新">↻</button>
       </div>
     </header>
