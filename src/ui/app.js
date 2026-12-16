@@ -362,9 +362,18 @@ function resolvedTheme() {
 }
 
 function applyTheme() {
-  document.documentElement.dataset.theme = resolvedTheme();
+  const res = resolvedTheme();
+  document.documentElement.dataset.theme = res;
   const btn = $('#themeBtn');
-  if (btn) btn.textContent = THEME_LABEL[state.theme] || '跟随系统';
+  if (btn) {
+    btn.textContent = res === 'dark' ? '☀' : '☾';
+    btn.title = res === 'dark' ? '切到浅色模式' : '切到深色模式';
+  }
+  const map = { light: '#thLight', dark: '#thDark', auto: '#thAuto' };
+  Object.keys(map).forEach((k) => {
+    const el = $(map[k]);
+    if (el) el.classList.toggle('on', state.theme === k);
+  });
 }
 
 const NAV = [
@@ -3272,14 +3281,13 @@ function viewIdentities() {
   const busy = identityState.saving || Boolean(identityState.removing);
   return '<div class="idgrid">' +
     '<div class="panel"><div class="panel-head"><h2>名字</h2>' +
+    `<button class="btn sm" type="button" data-act="identities.cancel" style="margin-left:10px"${busy ? ' disabled' : ''}>+ 新建身份</button>` +
     `<span class="right sec-note">${ids.length} 条 · 点击可编辑</span></div>` +
     (identityState.loadError ? `<p class="form-err" style="padding:8px 15px">${esc(identityState.loadError)}</p>` : '') +
     (rows || '<div class="empty" style="margin:14px"><b>还没有名字</b></div>') +
     '</div>' +
     `<div class="panel"><div class="panel-head"><h2>${edit ? '编辑' : '新建'}</h2>` +
-    (edit
-      ? `<span class="right"><button class="btn sm" type="button" data-act="identities.cancel"${busy ? ' disabled' : ''}>+ 新建身份</button></span>`
-      : '<span class="right sec-note">可指向任意宿主或单个会话</span>') +
+    '<span class="right sec-note">可指向任意宿主或单个会话</span>' +
     '</div>' +
     '<div class="panel-body pad"><div class="form" id="identityForm" data-edit-region="identity-form">' +
     '<div class="field"><label for="idName">名字</label>' +
@@ -3468,7 +3476,8 @@ const VIEW_META = {
 };
 
 onAction('nav', (el) => go(el.dataset.view));
-onAction('theme', () => cycleTheme());
+onAction('theme', () => setTheme(resolvedTheme() === 'dark' ? 'light' : 'dark'));
+onAction('theme.set', (el) => setTheme(el.dataset.themeVal));
 onAction('refresh', () => {
   state.focusEdit = true;
   refresh({ manual: true }).finally(() => { state.focusEdit = false; });
@@ -3478,9 +3487,9 @@ onAction('copy', (el) => copy(el.dataset.copy || ''));
 onAction('session.open', (el) => openSession(el.dataset.ref));
 onAction('session.name', (el) => identityNewForTarget(el.dataset.ref));
 
-function cycleTheme() {
-  const i = THEMES.indexOf(state.theme);
-  state.theme = THEMES[(i + 1) % THEMES.length];
+function setTheme(next) {
+  if (!THEMES.includes(next)) return;
+  state.theme = next;
   try { localStorage.setItem(THEME_KEY, state.theme); } catch { /* 忽略 */ }
   applyTheme();
 }
