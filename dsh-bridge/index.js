@@ -41,7 +41,7 @@ import { createTools, mountTools } from './tools.js';
 export const name = 'dsh-msgbox';
 export const inject = ['sessionController'];
 
-export const VERSION = '0.2.1';
+export const VERSION = '0.2.2';
 const BRIDGE_ID = 'dsh-bridge';
 const HOST = 'dsh';
 const REQUEST_PREFIX = 'msgbox-';
@@ -475,7 +475,9 @@ export function createBridge(ctx, options = {}) {
     const result = { creation: 'created', session: toRef(sessionId), sessionId: toRef(sessionId) };
     try {
       if (input.mode !== undefined) await setMode(sessionId, input.mode);
-      if (optString(input.model)) await selectModel(sessionId, input.model);
+      if (optString(input.model) || optString(input.effort)) {
+        await selectModel(sessionId, optString(input.model), optString(input.effort));
+      }
       await call('prompt', {
         requestId: `${REQUEST_PREFIX}${reqString(task.requestId)}`,
         sessionId,
@@ -488,19 +490,47 @@ export function createBridge(ctx, options = {}) {
     }
   }
 
-  async function selectModel(sessionId, model) {
-    // 约定 id 形如 "<provider>/<model>"；没有斜杠就只给 model。
-    const i = model.indexOf('/');
-    const sel = i > 0 ? { provider: model.slice(0, i), model: model.slice(i + 1) } : { model };
-    await call('selectModel', { sessionId, ...sel });
+  /** 解析会话当前模型（仅在只传 effort 未传 model 时用来补齐 provider/model）。 */
+  async function currentModelOf(sessionId) {
+    try {
+      const c = controller();
+      if (typeof c.resolveAgent === 'function') {
+        const r = await c.resolveAgent(sessionId);
+        const cur = r && !('error' in r) ? r.agent?.model?.current?.() : null;
+        if (cur && typeof cur.provider === 'string' && typeof cur.model === 'string') {
+          return { provider: cur.provider, model: cur.model };
+        }
+      }
+    } catch { /* 回退到默认模型 */ }
+    try {
+      const catalog = await call('modelCatalog', undefined);
+      const def = catalog?.default;
+      if (def && typeof def.provider === 'string' && typeof def.model === 'string') {
+        return { provider: def.provider, model: def.model };
+      }
+    } catch { /* 无可用默认模型 */ }
+    return null;
+  }
+
+  async function selectModel(sessionId, model, effort) {
+    let sel;
+    if (model) {
+      // 约定 id 形如 "<provider>/<model>"；没有斜杠就只给 model。
+      const i = model.indexOf('/');
+      sel = i > 0 ? { provider: model.slice(0, i), model: model.slice(i + 1) } : { model };
+    } else {
+      sel = await currentModelOf(sessionId);
+      if (!sel) throw controlled('model-required');
+    }
+    await call('selectModel', { sessionId, ...sel, ...(effort ? { reasoningEffort: effort } : {}) });
   }
 
   async function runSend(task, input) {
     const sessionId = toSessionId(input.session);
     const prompt = reqString(input.prompt);
-    if (optString(input.model)) {
+    if (optString(input.model) || optString(input.effort)) {
       try {
-        await selectModel(sessionId, input.model);
+        await selectModel(sessionId, optString(input.model), optString(input.effort));
       } catch (err) {
         return { status: 'rejected', reason: 'model-invalid', detail: err?.code };
       }
@@ -655,6 +685,8 @@ export function createBridge(ctx, options = {}) {
       .map(([a]) => a);
     // 0.2.1：send 能插进正在跑的那一轮（prompt 的 mode: 'steer'）。hub 只对声明了 steer 的宿主收 delivery=steer。
     if (out.includes('send')) out.push('steer');
+    // 0.2.2：create / send 支持 --effort（传给 selectModel.reasoningEffort）。
+    if (typeof c.selectModel === 'function') out.push('effort');
     if (typeof svc('workspaceRegistry')?.list === 'function') out.push('projects');
     if (availableModes().length > 0) out.push('mode');
     return out;

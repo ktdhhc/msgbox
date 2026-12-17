@@ -42,8 +42,8 @@ const USAGE =
   'models --host <h> [--query <q>] | ' +
   'list --host <h> [--query <q>] [--project <id>] [--limit <n>] | ' +
   'read <session> [--messages | --activity [--debug]] [--limit <n>] | brief <session> | ' +
-  'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--mode <build|guarded|yolo>] [--notify-on <done,attention>] [--from <地址|身份>] [--no-identity] | ' +
-  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--delivery <queue|steer>] [--notify-on <done,attention>] [--from <地址|身份>] [--chain <链>] [--no-identity] | ' +
+  'create --host <h> (--prompt <text> | --prompt-file <path> | --prompt -) [--project <id>] [--model <id>] [--effort <level>] [--mode <build|guarded|yolo>] [--notify-on <done,attention>] [--from <地址|身份>] [--no-identity] | ' +
+  'send <session> (--prompt <text> | --prompt-file <path> | --prompt -) [--model <id>] [--effort <level>] [--delivery <queue|steer>] [--notify-on <done,attention>] [--from <地址|身份>] [--chain <链>] [--no-identity] | ' +
   'mode <session> <build|guarded|yolo> | rename <session> --title <新名字> | ' +
   'wait <taskId|operation...> [--host <h>] [--timeout <ms>] [--mode any] | ' +
   'wait <session> --command <commandId> [--timeout <ms>] | task <taskId> | ' +
@@ -59,7 +59,7 @@ const USAGE =
   '任何命令加 --user-active：webhook 接入方 因用户的聊天而执行时带上';
 
 const FLAG_WITH_VALUE = new Set([
-  'port', 'host', 'query', 'project', 'limit', 'model',
+  'port', 'host', 'query', 'project', 'limit', 'model', 'effort',
   'prompt', 'prompt-file', 'timeout', 'mode', 'since', 'session', 'command',
   'on', 'notify-on', 'from', 'title', 'to', 'for',
   'chain', 'target', 'alias', 'desc', 'interaction', 'option', 'text', 'delivery',
@@ -515,22 +515,27 @@ async function cmdCall(conn, flags, positional, action, transform = null) {
     input.prompt = p.prompt;
   }
   if (action === 'create') {
-    // 票04：--mode 与显式 --project 互斥。带 mode 必须省略 --project，
-    // 否则 CLI 在提交写任务前拒绝（无法核实显式项目是否插件项目）。
+    // 票04：ZCode 的 --mode 仅适用于插件项目，与显式 --project 互斥。
+    // 带 mode 时 zcode 必须省略 --project，否则 CLI 在提交写任务前拒绝；
+    // 其他宿主（如 dsh）无插件项目限制，允许同时传 --project 和 --mode。
     if (flags.mode !== undefined) {
       if (!isValidMode(flags.mode)) return emitError(ERRORS.INVALID_INPUT);
-      if (flags.project !== undefined) {
+      if (host === 'zcode' && flags.project !== undefined) {
         return emitError(CLIENT_ERRORS.MODE_REQUIRES_PLUGIN_PROJECT);
       }
       input.mode = flags.mode;
     }
     if (flags.project !== undefined) input.project = flags.project;
     if (flags.model !== undefined) input.model = flags.model;
+    if (flags.effort !== undefined) input.effort = flags.effort;
   }
   if (action === 'send' && flags.model !== undefined) {
     // 票03：send --model 与 create --model 同口径，原样透传到 input.model，
     // 不按斜杠拆 id；hub/桥负责送宿主 sendToSession.model。
     input.model = flags.model;
+  }
+  if (action === 'send' && flags.effort !== undefined) {
+    input.effort = flags.effort;
   }
   if (flags.delivery !== undefined) {
     // 投递方式：queue（缺省）排在对方当前这一轮后面；steer 插进正在跑的这一轮（宿主要声明 steer）。

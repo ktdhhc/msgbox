@@ -50,7 +50,7 @@ function writeCfg(port) {
 
 function fakeCtx({ presets = ['read-only', 'workspace-write', 'danger-full-access'] } = {}) {
   const calls = [];
-  const agent = { id: 's1' };
+  const agent = { id: 's1', model: { current: () => ({ provider: 'magpie', model: 'auto/deepseek-v4.1-flash' }) } };
   const child = { id: 'c1' };
   const sessionController = {
     async list() { return { items: [{ sessionId: 's1', running: false, blank: false, agentAvailable: true, cwd: 'D:\\w', updatedAt: 2, projections: { values: { title: '修 bug' } } }, { sessionId: 'c1', origin: 'subagent', updatedAt: 3 }] }; },
@@ -61,7 +61,8 @@ function fakeCtx({ presets = ['read-only', 'workspace-write', 'danger-full-acces
     async cancel(req) { calls.push(['cancel', req]); return { accepted: true }; },
     async rename(req) { return { title: req.title, seq: 3 }; },
     async wait() { return { reason: 'idle', state: { running: false, pendingInput: [] } }; },
-    async modelCatalog() { return [{ provider: 'deepseek', model: 'v4' }]; },
+    async modelCatalog() { return { default: { provider: 'deepseek', model: 'v4' }, groups: [] }; },
+    async selectModel(req) { calls.push(['selectModel', req]); return { ...req }; },
     async resolveAgent() { return { agent }; },
   };
   const services = {
@@ -103,8 +104,8 @@ test('hello declares actions, events and the modes this machine has', async () =
     await waitFor(() => hub.seen.hello.length === 1);
     const h = hub.seen.hello[0];
     assert.equal(h.host, 'dsh');
-    assert.equal(h.version, '0.2.1');
-    assert.deepEqual(h.actions.sort(), ['create', 'interrupt', 'list', 'mode', 'models', 'projects', 'read', 'rename', 'send', 'steer', 'wait']);
+    assert.equal(h.version, '0.2.2');
+    assert.deepEqual(h.actions.sort(), ['create', 'effort', 'interrupt', 'list', 'mode', 'models', 'projects', 'read', 'rename', 'send', 'steer', 'wait']);
     assert.deepEqual(h.events, ['events.idle', 'events.attention', 'events.userInput', 'events.peer']);
     assert.deepEqual(h.modes, ['build', 'yolo']); // 没装 Auto 评审：没有 guarded
     assert.ok(h.capabilities.includes('sessions.read'));
@@ -310,4 +311,41 @@ test('file logger rotates', () => {
   assert.ok(fs.existsSync(file));
   assert.ok(fs.existsSync(`${file}.1`));
   assert.ok(fs.statSync(file).size < 200);
+});
+
+test('effort: declares effort and passes reasoningEffort on create/send', async () => {
+  const { ctx, calls } = fakeCtx();
+  const bridge = createBridge(ctx, { logger: quiet });
+  assert.ok(bridge.declaration().actions.includes('effort'));
+
+  // create 同时带 project + mode + model + effort
+  const created = await bridge.runAction({
+    action: 'create',
+    requestId: 'r-create-effort',
+    input: { prompt: 'hi', project: 'D:\\w', mode: 'yolo', model: 'magpie/auto/deepseek-v4.1-flash', effort: 'max' },
+  });
+  assert.equal(created.status, 'accepted');
+  const sel1 = calls.find(([k]) => k === 'selectModel')?.[1];
+  assert.deepEqual(sel1, {
+    sessionId: 'new1',
+    provider: 'magpie',
+    model: 'auto/deepseek-v4.1-flash',
+    reasoningEffort: 'max',
+  });
+
+  // send 只带 effort 不带 model：自动复用当前会话模型
+  calls.length = 0;
+  const sent = await bridge.runAction({
+    action: 'send',
+    requestId: 'r-send-effort',
+    input: { session: 'dsh:s1', prompt: 'continue', effort: 'high' },
+  });
+  assert.equal(sent.status, 'start_now');
+  const sel2 = calls.find(([k]) => k === 'selectModel')?.[1];
+  assert.deepEqual(sel2, {
+    sessionId: 's1',
+    provider: 'magpie',
+    model: 'auto/deepseek-v4.1-flash',
+    reasoningEffort: 'high',
+  });
 });

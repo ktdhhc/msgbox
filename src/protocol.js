@@ -530,6 +530,7 @@ export function validateCallInput(action, input) {
       if (!isNonEmptyString(input.prompt)) return ERRORS.INVALID_INPUT;
       if (!isOptionalString(input.project)) return ERRORS.INVALID_INPUT;
       if (!isOptionalString(input.model)) return ERRORS.INVALID_INPUT;
+      if (!isOptionalString(input.effort, 64)) return ERRORS.INVALID_INPUT;
       // 票04：mode 可选，出现时必须是受控三档之一（plan/edit/非法值受控拒绝）。
       if (input.mode !== undefined && input.mode !== null && !isValidMode(input.mode)) {
         return ERRORS.INVALID_INPUT;
@@ -542,6 +543,7 @@ export function validateCallInput(action, input) {
       // 票03：send.model 与 create.model 同口径（可选非空字符串），桥原样透传
       // 给 sendToSession.model；不在此解析或按斜杠拆 id。
       if (!isOptionalString(input.model)) return ERRORS.INVALID_INPUT;
+      if (!isOptionalString(input.effort, 64)) return ERRORS.INVALID_INPUT;
       // 投递方式（可选）：queue＝排在对方当前这一轮后面（缺省，各宿主原有行为）；
       // steer＝插进对方正在跑的这一轮。只有声明了 steer 的宿主能用，hub 在 /api/call 拦。
       if (input.delivery !== undefined && input.delivery !== null && !SEND_DELIVERIES.includes(input.delivery)) {
