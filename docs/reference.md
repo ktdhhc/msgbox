@@ -49,11 +49,11 @@ msgbox read <session> [--messages|--activity|--interactions] [--limit <n>]
             默认摘要视图；--messages 最近消息；--activity 会话动态（ZCode）；--interactions 在等的审批 / 提问（ZCode 插件项目）
 msgbox brief <session>                             进展快照：阶段（running/waiting-you/paused/stopped）、后台任务、最后一段回复及时间、之后的工具调用
 msgbox create --host <h> (--prompt <t> | --prompt-file <p> | --prompt -)
-            [--project <id>] [--model <id>] [--mode <build|guarded|yolo>]
+            [--project <id>] [--model <id>] [--effort <level>] [--mode <build|guarded|yolo>]
             [--notify-on <done,attention>] [--from <webhook|用户>] [--chain <链>] [--no-identity]
-            新建会话并提交首条 prompt；--mode 与 --project 互斥
+            新建会话并提交首条 prompt；zcode 上 --mode 与 --project 互斥（dsh 等宿主可同时传）
 msgbox send <session> (--prompt <t> | --prompt-file <p> | --prompt -)
-            [--model <id>] [--delivery <queue|steer>] [--notify-on <done,attention>] [--from <webhook|用户>] [--chain <链>] [--no-identity]
+            [--model <id>] [--effort <level>] [--delivery <queue|steer>] [--notify-on <done,attention>] [--from <webhook|用户>] [--chain <链>] [--no-identity]
             续发到已有会话（正文末尾由 hub 附说明，见 §5½）；发送方会话按运行环境自动带上
 msgbox mode <session> <build|guarded|yolo>          切换插件项目会话的权限模式
 msgbox rename <session> --title <新名字>             改会话标题（ZCode 桥 0.3.8+、Claude 桥 0.3.2+）
@@ -112,6 +112,8 @@ msgbox send zcode:s1 --prompt "again" --model vendor/glm-4.5-air
 
 Claude 宿主（桥 0.2.0 起）同样支持 `models --host claude` 与 `send --model <id>`：id 是桌面端模型选择器里的名字（如 `claude-sonnet-5-5`），没有 `/`；`send --model` 先切目标会话的模型（从下一轮起生效）再发消息，切换被拒或 id 无效时不发，回执 `reason` 为 `model-denied` / `model-invalid`。Claude 不支持 `create`，也不支持 `mode`。
 
+**思考强度**（`create --effort` 与 `send --effort`，API 为 `input.effort`）：指定该轮模型的思考强度档位（如 `off`、`low`、`medium`、`high`、`xhigh`、`max`，具体支持哪些档位见 `msgbox models --host <h>` 返回的 `reasoning.efforts`）。`effort` 要宿主在握手 `actions` 里声明 `effort`（目前为 dsh 桥 0.2.2 起），没声明的 hub 当场回 `unsupported-by-host`，不会悄悄忽略。在 dsh 上可与 `--model` 同传，也可单独传 `--effort`（自动沿用当前会话模型或默认模型）。
+
 **投递方式**（`send --delivery`，API 为 `input.delivery`）：`queue`（缺省）＝对方正忙就排在它当前这一轮后面，各宿主原有行为；`steer`（引导）＝插进对方正在跑的这一轮，不打断它。`steer` 要宿主在握手 `actions` 里声明 `steer`（目前只有 dsh 桥 0.2.1 起），没声明的 hub 当场回 `unsupported-by-host`，不会悄悄改成排队；其他值回 `invalid-input`。对方空闲时两种方式一样，都是立刻开跑。
 
 **权限模式**（`create --mode` 与 `mode` 命令）：三档文案与宿主权限菜单一致——
@@ -120,7 +122,7 @@ Claude 宿主（桥 0.2.0 起）同样支持 `models --host claude` 与 `send --
 - `guarded`：自主执行，普通操作免确认，危险操作前单次确认。
 - `yolo`：完全访问，不再询问。需要插件清单声明 `sessions.fullAccess` 并经用户授权；未声明报 `not-declared`，声明未授权报 `not-granted`。清单声明不等于已授权：0.2.1 新增 `sessions.fullAccess` 后旧授权会回到待授权状态，用户需在 ZCode 里**重新授权**后 yolo 才可用（无论走 `create --mode yolo` 还是 `mode <session> yolo`）。
 
-`mode` 仅适用于插件项目内的会话（非插件项目报 `forbidden`）。`plan` 是宿主的单独开关，插件接口不开放；旧草稿回显值 `edit` 同样不可切换。`create --mode` 与 `--project` 互斥：带 `--mode` 时必须省略 `--project`，否则在提交前报 `mode-requires-plugin-project`（无法核实显式项目是否插件项目；省略 `--project` 即落在插件项目）；不带 `--mode` 的显式 `--project` 旧用法保留。
+ZCode 的 `mode` 仅适用于插件项目内的会话（非插件项目报 `forbidden`）。`plan` 是宿主的单独开关，插件接口不开放；旧草稿回显值 `edit` 同样不可切换。在 `zcode` 上，`create --mode` 与 `--project` 互斥：带 `--mode` 时必须省略 `--project`，否则在提交前报 `mode-requires-plugin-project`（无法核实显式项目是否插件项目；省略 `--project` 即落在插件项目）；不带 `--mode` 的显式 `--project` 旧用法保留。无插件项目限制的宿主（如 `dsh`）允许同时传 `--project` 与 `--mode`。
 
 已知限制：插件切换模式不改写已提交的输入；宿主/手机输入框不跟随插件切换的模式，用户从界面再发消息会把会话模式改回输入框显示的模式。
 

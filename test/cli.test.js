@@ -460,6 +460,74 @@ test('票04 create 同时带 --mode 与任意显式 --project：CLI 提交前报
   }
 });
 
+test('create --host dsh 同时带 --project 与 --mode（及 --effort）：允许提交并原样透传', async () => {
+  const seen = [];
+  const env = await startCliEnv({
+    host: 'dsh',
+    handlers: {
+      create: (task) => {
+        seen.push(task.input);
+        return {
+          creation: 'created',
+          status: 'accepted',
+          session: 'dsh:session-1',
+          echoMode: task.input.mode ?? null,
+          echoProject: task.input.project ?? null,
+          echoEffort: task.input.effort ?? null,
+        };
+      },
+      send: (task) => {
+        seen.push(task.input);
+        return {
+          status: 'start_now',
+          session: task.input.session,
+          echoEffort: task.input.effort ?? null,
+        };
+      },
+    },
+  });
+  try {
+    const r = await runCli(
+      ['create', '--host', 'dsh', '--prompt', 'P', '--project', 'D:\\1project\\demo', '--mode', 'yolo', '--effort', 'max'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(r.code, 0);
+    const json = parseSingleJson(r);
+    assert.equal(json.ok, true);
+    assert.equal(json.status, 'done');
+    assert.equal(json.result.echoMode, 'yolo');
+    assert.equal(json.result.echoProject, 'D:\\1project\\demo');
+    assert.equal(json.result.echoEffort, 'max');
+    assert.equal(seen[0].mode, 'yolo');
+    assert.equal(seen[0].project, 'D:\\1project\\demo');
+    assert.equal(seen[0].effort, 'max');
+
+    const s = await runCli(
+      ['send', 'dsh:session-1', '--prompt', 'Q', '--effort', 'high'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(s.code, 0);
+    assert.equal(parseSingleJson(s).result.echoEffort, 'high');
+    assert.equal(seen[1].effort, 'high');
+  } finally {
+    await env.stop();
+  }
+});
+
+test('create/send --effort 发给未声明 effort 的宿主（如 zcode）：hub 当场拒绝 unsupported-by-host', async () => {
+  const env = await startCliEnv({ host: 'zcode', handlers: {} });
+  try {
+    const r = await runCli(
+      ['create', '--host', 'zcode', '--prompt', 'P', '--effort', 'high'],
+      { dataDir: env.dataDir },
+    );
+    assert.equal(r.code, 1);
+    assert.equal(parseSingleJson(r).error.code, 'unsupported-by-host');
+  } finally {
+    await env.stop();
+  }
+});
+
 test('票04 create --mode plan / 非法值：CLI 受控参数错，不建任务', async () => {
   let createCalls = 0;
   const env = await startCliEnv({
