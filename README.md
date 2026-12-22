@@ -294,4 +294,4 @@ claude plugin validate claude-bridge/plugins/msgbox-claude-bridge
 
 ## 许可证
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE)
