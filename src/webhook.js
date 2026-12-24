@@ -32,6 +32,8 @@ import {
   ATTENTION_SUMMARY,
   PAUSED_STALE_SUMMARY,
   HOST_RESTART_SUMMARY,
+  IDLE_ERROR_SUMMARY,
+  IDLE_INTERRUPTED_SUMMARY,
   hostStuckSummary,
   sanitizeNotifySummary,
   FREE_TEXT_WAKE_TYPES,
@@ -307,14 +309,18 @@ export function createWebhook({
       if (!isWakeType(type)) return { woke: false, reason: 'type-not-wake' };
       if (type !== EVENTS.SESSION_IDLE && type !== EVENTS.SESSION_NEEDS_ATTENTION) return await wakeDispatcher(ev);
 
-      // 只按订阅提醒：idle 需订阅 done，needs_attention 需订阅 attention；无会话引用无从匹配。
+      // 只按订阅提醒：idle 需订阅 done，needs_attention 需订阅 attention；
+      // 出错中断（session.idle + kind='error'）同时命中 done 和 attention 订阅，且不因后台任务数被静默暂停。
       if (!sessionRef) return { woke: false, reason: 'no-session' };
       store.clearAwaitingIdle(sessionRef); // 旧标记收尾，不再参与叫醒
+      const isErrorIdle = type === EVENTS.SESSION_IDLE && ev.kind === 'error';
       const want = type === EVENTS.SESSION_IDLE ? 'done' : 'attention';
-      const subs = store.listSubscriptions(sessionRef).filter((s) => s.on.includes(want));
+      const subs = store.listSubscriptions(sessionRef).filter((s) => (
+        isErrorIdle ? (s.on.includes('done') || s.on.includes('attention')) : s.on.includes(want)
+      ));
       if (subs.length === 0) return { woke: false, reason: 'no-interest' };
-      // 暂停等后台回流：不是做完，谁都不提醒、不消耗 once（兜底见 pump）。
-      if (want === 'done' && !ev.stale && Number.isInteger(ev.background) && ev.background > 0) {
+      // 暂停等后台回流：不是做完，谁都不提醒、不消耗 once（兜底见 pump）。出错中断除外。
+      if (want === 'done' && !isErrorIdle && !ev.stale && Number.isInteger(ev.background) && ev.background > 0) {
         log('webhook.paused', { eventType: type });
         return { woke: false, reason: 'paused' };
       }
@@ -335,11 +341,12 @@ export function createWebhook({
   /** 一个订阅者：处理 once、去重，然后叫醒调度员或把提醒送进订阅者会话。返回结论码。 */
   async function notifySubscriber(ev, sub, want) {
     const { type, sessionRef, eventId, stale = false } = ev;
-    // once：含 done 的订阅在第一次「做完」后结束；只订 attention 的在第一次提醒后结束。
-    const ends = !stale && sub.once && (want === 'done' || !sub.on.includes('done'));
+    const isErrorIdle = type === EVENTS.SESSION_IDLE && ev.kind === 'error';
+    // once：含 done 的订阅在第一次「做完」（或出错中断）后结束；只订 attention 的在第一次提醒后结束。
+    const ends = !stale && sub.once && (want === 'done' || isErrorIdle || !sub.on.includes('done'));
     if (ends) store.unwatchSession({ sessionRef, subscriber: sub.subscriber });
-    // 去重：本轮 agent 已主动 notify/ask 送到过这个订阅者，「做完」不再重复提醒。
-    if (want === 'done' && !stale
+    // 去重：本轮 agent 已主动 notify/ask 送到过这个订阅者，「做完」不再重复提醒；出错中断不吸收。
+    if (want === 'done' && !isErrorIdle && !stale
       && store.agentWokeThisTurn({ sessionRef, idleEventId: eventId, subscriber: sub.subscriber, now: now() })) {
       log('webhook.absorbed', { eventType: type });
       return 'absorbed';
@@ -349,13 +356,13 @@ export function createWebhook({
       return r.woke ? 'woke' : r.reason;
     }
     if (typeof deliverToSession !== 'function') return 'internal';
-    const key = `${sessionRef}|${type}${stale ? '|stale' : ''}|${sub.subscriber}`;
+    const key = `${sessionRef}|${type}${isErrorIdle ? '|error' : ''}${stale ? '|stale' : ''}|${sub.subscriber}`;
     const current = now();
     const last = lastAttemptAt.get(key);
     if (last !== undefined && current - last < debounceMs) return 'debounced';
     lastAttemptAt.set(key, current);
     const ok = deliverToSession({
-      subscriber: sub.subscriber, type, sessionRef, eventId, kind: ev.kind ?? null, stale,
+      subscriber: sub.subscriber, type, sessionRef, eventId, kind: ev.kind ?? null, stale, data: ev.data ?? null,
     });
     log(ok ? 'webhook.peer' : 'webhook.internal', { eventType: type });
     return ok ? 'peer' : 'internal';
@@ -387,11 +394,16 @@ export function createWebhook({
       const attentionSummary = type === EVENTS.SESSION_NEEDS_ATTENTION && ATTENTION_SUMMARY[kind]
         ? ATTENTION_SUMMARY[kind]
         : null;
+      const idleKindSummary = type === EVENTS.SESSION_IDLE
+        ? (kind === 'restart' ? HOST_RESTART_SUMMARY
+          : kind === 'error' ? IDLE_ERROR_SUMMARY
+          : kind === 'interrupted' ? IDLE_INTERRUPTED_SUMMARY : null)
+        : null;
       const payload = {
         type,
         session: sessionRef ?? null,
         summary: (stale ? PAUSED_STALE_SUMMARY : null)
-          || (type === EVENTS.SESSION_IDLE && kind === 'restart' ? HOST_RESTART_SUMMARY : null)
+          || idleKindSummary
           || (type === EVENTS.HOST_STUCK && summary ? summary : null)
           || cleanSummary || attentionSummary || WAKE_SUMMARY[type],
         suggestedAction: suggestedActionFor(type, sessionRef, eventId),
@@ -460,6 +472,7 @@ export function createWebhook({
         staleWoken.add(p.eventId);
         const r = await onEvent({
           type: EVENTS.SESSION_IDLE, sessionRef: p.sessionRef, eventId: p.eventId, at: now(), stale: true,
+          data: p.data ?? null,
         });
         if (r.woke) woke += 1;
       }

@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { openAppServer, AppServerError, isLockedError, isNotFoundError } from './appserver.mjs';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.1.1';
 export const BRIDGE_ID = 'codex-bridge';
 export const HOST = 'codex';
 export const ACTIONS = [
@@ -35,6 +35,12 @@ const text = (value) => {
 };
 const userInput = (prompt) => [{ type: 'text', text: text(prompt), text_elements: [] }];
 const toMs = (t) => (Number.isFinite(t) ? (t > 1e12 ? t : t * 1000) : undefined);
+const clipSummary = (v, max = 160) => {
+  if (typeof v !== 'string') return undefined;
+  const s = Array.from(v.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim());
+  if (!s.length) return undefined;
+  return s.length > max ? `${s.slice(0, max - 1).join('')}…` : s.join('');
+};
 
 /** 会话是不是被某个进程（通常是 Codex 桌面端）加载着：它的锁文件打不开。 */
 export function lockedByOtherProcess(codexHome, threadId) {
@@ -107,6 +113,7 @@ export function createCodex({
 
   function finishRunner(threadId, runner) {
     if (runners.get(threadId) !== runner) return;
+    runner.closing = true;
     runners.delete(threadId);
     for (const w of runner.waiters) w();
     runner.waiters.length = 0;
@@ -115,6 +122,7 @@ export function createCodex({
   }
 
   async function startTurn(runner, threadId, prompt, model) {
+    runner.lastSummary = undefined;
     const res = await runner.client.call('turn/start', {
       threadId, input: userInput(prompt), ...(model ? { model } : {}),
     });
@@ -126,8 +134,32 @@ export function createCodex({
   function attach(runner, threadId) {
     runner.client.on('notification', (method, params) => {
       if (params?.threadId !== threadId) return;
+      if (method === 'item/completed' && params?.item?.type === 'agentMessage') {
+        const s = clipSummary(params.item.text, 160);
+        if (s) runner.lastSummary = s;
+        return;
+      }
       if (method !== 'turn/completed') return;
-      onEvent({ type: 'session.idle', session: HOST + ':' + threadId, at: Date.now(), data: { background: 0 } });
+      const status = params?.turn?.status;
+      const kind = status === 'failed' ? 'error' : status === 'interrupted' ? 'interrupted' : 'stop';
+      const errObj = params?.turn?.error;
+      const error = kind === 'error'
+        ? clipSummary(errObj?.message ?? (typeof errObj?.codexErrorInfo === 'string' ? errObj.codexErrorInfo : null) ?? 'turn-failed', 160)
+        : undefined;
+      const summary = runner.lastSummary;
+      runner.turnId = null;
+      runner.lastSummary = undefined;
+      onEvent({
+        type: 'session.idle',
+        session: HOST + ':' + threadId,
+        at: Date.now(),
+        data: {
+          kind,
+          background: 0,
+          ...(error ? { error } : {}),
+          ...(summary ? { summary } : {}),
+        },
+      });
       const next = runner.queue.shift();
       if (next) {
         startTurn(runner, threadId, next.prompt, next.model).catch(() => finishRunner(threadId, runner));
@@ -135,7 +167,24 @@ export function createCodex({
         finishRunner(threadId, runner);
       }
     });
-    runner.client.on('exit', () => finishRunner(threadId, runner));
+    runner.client.on('exit', () => {
+      if (!runner.closing && runner.turnId) {
+        const summary = runner.lastSummary;
+        runner.turnId = null;
+        onEvent({
+          type: 'session.idle',
+          session: HOST + ':' + threadId,
+          at: Date.now(),
+          data: {
+            kind: 'error',
+            error: 'app-server-exited',
+            background: 0,
+            ...(summary ? { summary } : {}),
+          },
+        });
+      }
+      finishRunner(threadId, runner);
+    });
     // 桥跑的轮次用 approvalPolicy=never，不该再有审批；万一有（提问、MCP 征询）一律拒绝，
     // 不能替用户答应。
     runner.client.onRequest(async (method) => {

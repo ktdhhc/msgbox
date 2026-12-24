@@ -25,6 +25,7 @@ import { PLANNED, REPO_ROOT, pluginDocs, pluginOf, repoVersion } from './connect
 import { startCodexCompanion } from './companions.js';
 import { runDoctor } from './doctor.js';
 import { createInstaller, isSupportedAction } from './installer.js';
+import { createHostController, isSupportedHostAction, HOST_CONTROL_STATUSES } from './host-control.js';
 import {
   DEFAULT_HOSTS, DEFAULT_ACTIONS, DEFAULT_EVENTS, WEBHOOK, USER, hostOf, hostEntry, isAddress, isSessionAddress,
   legacyRoleAddress, resolveName, displayName, splitFooter, withFooter,
@@ -53,7 +54,9 @@ import {
   isControlledCode,
   parseWatchKinds,
   attentionKindOf,
+  idleKindOf,
   backgroundOf,
+  sanitizeEventContext,
   HOST_COLD_START_REASONS,
   SESSION_ACTIONS,
 } from './protocol.js';
@@ -144,6 +147,7 @@ function defaultLoop() {
   return {
     autoMax: DEFAULTS.LOOP_AUTO_MAX,
     gapMs: DEFAULTS.LOOP_GAP_MS,
+    noUserInputGapMs: DEFAULTS.LOOP_NO_USER_INPUT_GAP_MS,
     pairWindowMs: DEFAULTS.LOOP_PAIR_WINDOW_MS,
     pairMax: DEFAULTS.LOOP_PAIR_MAX,
     senderWindowMs: DEFAULTS.LOOP_SENDER_WINDOW_MS,
@@ -421,6 +425,16 @@ export function createHub(options = {}) {
   const installer = options.installer && typeof options.installer.run === 'function'
     ? options.installer
     : createInstaller({ repoRoot, dataDir, env: process.env, platform: process.platform });
+  const hostControl = options.hostControl && typeof options.hostControl.run === 'function'
+    ? options.hostControl
+    : createHostController({
+      repoRoot,
+      dataDir,
+      env: process.env,
+      platform: process.platform,
+      installer,
+      restartCompanion: () => (companion?.restart ? companion.restart() : { ok: false, reason: 'unavailable' }),
+    });
   const connectTests = new Set(); // 正在“测一下”的宿主，同一宿主一次只测一个
 
   // webhook 选项（票02）：仅当 options.webhook 为对象时启用（serve 生产路径
@@ -557,31 +571,57 @@ export function createHub(options = {}) {
   }
 
   // ---- 防死循环：对话链 ---------------------------------------------------------
+  /** 发送方所在宿主是否支持上报 user.input（Antigravity / Codex 不上报，采用较短续链窗口防误扣）。 */
+  function hostReportsUserInput(addr) {
+    if (!isSessionAddress(addr)) return true;
+    const host = hostOf(addr);
+    const declared = store.listBridges().filter((b) => b.host === host && Array.isArray(b.events));
+    if (declared.length > 0) return declared.some((b) => b.events.includes('events.userInput'));
+    return host !== 'antigravity' && host !== 'codex';
+  }
+
   /**
    * 回 last 这条消息时是连续的第几条（hop 记的就是“没有用户参与的连续条数”）：
    *  - last 离现在超过 gapMs：不算连续，从 1 算；
    *  - last 是用户放行过的（被扣下后送达）：放行等于用户参与了，从它之后重新算；
    *  - 否则 last 的条数 + 1。
    */
-  function nextHop(last) {
+  function nextHop(last, gapMs = config.loop.gapMs) {
     const deliveredAt = last.finishedAt ?? last.createdAt;
-    if (config.now() - deliveredAt > config.loop.gapMs) return 1;
+    if (config.now() - deliveredAt > gapMs) return 1;
     const base = last.heldReason ? 1 : (Number.isInteger(last.hop) ? last.hop : 1);
     return base + 1;
   }
 
   /**
-   * 发送方 X 现在发出的这条消息属于哪条链、连续第几条——看 X 这一轮是被什么叫起来的：
-   *  - X 是会话：送进 X 的最近一条消息（不含订阅提醒和给用户的转告）晚于用户最近一次在 X 里亲手输入
-   *    → 这一轮是那条消息叫起来的，接那条链；否则（用户打字叫起来的、或从没收到过）开新链第 1 条。
-   *  - webhook 接入方 带 chain 接上原链；不带算新链（说明是用户新交代的）。
-   * 不再看“停稳”：后台任务一挂几小时，停稳判断会让不相干的活串成一条链（2026-11-30 清存量那次）。
+   * 发送方 X 发给 target 的这条消息属于哪条链、连续第几条——按「会话对」独立分链，防止串链误扣：
+   *  - X 是会话：
+   *    1) 目标也是会话时，优先查「目标最近发给 X 的触发消息」（即 X ↔ target 这一对的对话链），
+   *       避免另一个会话 A 的高跳数串到 B 身上；
+   *    2) 目标没发过给 X（或已被用户亲手输入打断）时，再看送进 X 的最近一条触发消息：
+   *       仅承接非会话来处（如 webhook 派活后 X 转派给目标），绝不把别的会话的跳数传染给新目标/新会话；
+   *    3) 对不上报 user.input 的宿主（Antigravity / Codex），续链窗口缩为 noUserInputGapMs（默认 5 分钟），
+   *       防止用户亲手下达新任务被误判成死循环。
+   *  - webhook 接入方带 chain 接上原链；不带算新链（说明是用户新交代的）。
    */
-  function chainFor(fromAddr, explicitChain = null) {
+  function chainFor(fromAddr, explicitChain = null, { target = null, action = 'send' } = {}) {
     if (isSessionAddress(fromAddr)) {
+      const gapMs = hostReportsUserInput(fromAddr) ? config.loop.gapMs : config.loop.noUserInputGapMs;
+      const userAt = store.lastUserInputAt(fromAddr);
+      if (isSessionAddress(target)) {
+        const pairLast = store.lastTriggerInto(fromAddr, { from: target });
+        if (pairLast && userAt <= (pairLast.finishedAt ?? pairLast.createdAt)) {
+          return { chainId: pairLast.chainId ?? pairLast.taskId, hop: nextHop(pairLast, gapMs) };
+        }
+      }
       const last = store.lastTriggerInto(fromAddr);
-      if (last && store.lastUserInputAt(fromAddr) <= (last.finishedAt ?? last.createdAt)) {
-        return { chainId: last.chainId ?? last.taskId, hop: nextHop(last) };
+      if (last && userAt <= (last.finishedAt ?? last.createdAt)) {
+        const lastFrom = senderAddrOf(last);
+        const crossSession = isSessionAddress(lastFrom)
+          && (action === 'create' || (isSessionAddress(target) && lastFrom !== target));
+        if (!crossSession) {
+          return { chainId: last.chainId ?? last.taskId, hop: nextHop(last, gapMs) };
+        }
       }
       return { chainId: randomUUID(), hop: 1 };
     }
@@ -621,7 +661,7 @@ export function createHub(options = {}) {
     notifyOn = null, explicitChain = null, chain = null, noticeId = null, identity = true,
   }) {
     const exempt = kind === 'user-notice';
-    const c = exempt ? { chainId: null, hop: null } : chain ?? chainFor(fromAddr, explicitChain);
+    const c = exempt ? { chainId: null, hop: null } : chain ?? chainFor(fromAddr, explicitChain, { target, action });
     const reminder = kind === 'done' || kind === 'attention';
     const heldReason = exempt || reminder ? null : holdReasonOf({ fromAddr, hop: c.hop });
     let prompt = input.prompt;
@@ -689,23 +729,64 @@ export function createHub(options = {}) {
     return r;
   }
 
-  /** 订阅者是会话或用户时：把「做完 / 等处理」提醒送进那个会话，或放进用户收件箱（webhook 回调）。 */
-  function deliverSubscription({ subscriber, type, sessionRef, eventId, kind, stale }) {
+  /** 把订阅提醒的扩展上下文拼成附加说明行（有就附，没有返回空数组，保持首句兼容）。 */
+  function subscriptionDetails({ idle, kind, stale, data }) {
+    if (!data || typeof data !== 'object') return [];
+    const lines = [];
+    if (idle) {
+      const bg = backgroundOf(data);
+      const tasks = Array.isArray(data.backgroundTasks) && data.backgroundTasks.length
+        ? data.backgroundTasks.join('、') : null;
+      if (stale && bg > 0) {
+        lines.push(`后台任务：${bg} 个${tasks ? `（${tasks}）` : ''}`);
+      } else if (kind === 'error') {
+        if (typeof data.error === 'string' && data.error) lines.push(`错误原因：${data.error}`);
+        if (bg > 0) lines.push(`未结束后台任务：${bg} 个${tasks ? `（${tasks}）` : ''}`);
+      }
+      if (typeof data.summary === 'string' && data.summary) {
+        const label = kind === 'error' ? '中断前最后回复' : (stale || kind === 'interrupted') ? '停下前最后回复' : '最后回复摘要';
+        lines.push(`${label}：${data.summary}`);
+      }
+    } else {
+      const parts = [];
+      if (typeof data.tool === 'string' && data.tool) parts.push(`工具：${data.tool}`);
+      const detail = typeof data.detail === 'string' && data.detail ? data.detail
+        : typeof data.reason === 'string' && data.reason ? data.reason : null;
+      if (detail) parts.push(kind === 'question' ? `问题：${detail}` : `说明：${detail}`);
+      if (parts.length) lines.push(`详情：${parts.join('；')}`);
+      if (Array.isArray(data.options) && data.options.length) {
+        lines.push(`可选项：${data.options.join(' / ')}`);
+      }
+    }
+    return lines;
+  }
+
+  /** 订阅者是会话或用户时：把「做完 / 出错 / 等处理」提醒及上下文送进那个会话，或放进用户收件箱。 */
+  function deliverSubscription({ subscriber, type, sessionRef, eventId, kind, stale, data = null }) {
     try {
       const idle = type === EVENTS.SESSION_IDLE;
       const who = nameOf(sessionRef) ?? '对方会话';
       let what;
+      let whySub = idle ? '做完' : '等审批/提问';
       if (stale) what = '停下等后台任务很久了，一直没继续';
-      else if (idle) what = kind === 'restart' ? '所在宿主重启了，后台任务已结束，按做完处理' : '这一轮做完了（已停稳，没有后台任务）';
-      else what = kind === 'approval' ? '在等审批' : kind === 'question' ? '在问用户问题' : '在等人处理';
+      else if (idle) {
+        if (kind === 'restart') what = '所在宿主重启了，后台任务已结束，按做完处理';
+        else if (kind === 'error') { what = '这一轮因出错中断了'; whySub = '状态'; }
+        else if (kind === 'interrupted') what = '这一轮被打断/取消了';
+        else what = '这一轮做完了（已停稳，没有后台任务）';
+      } else {
+        what = kind === 'approval' ? '在等审批' : kind === 'question' ? '在问用户问题' : '在等人处理';
+      }
+      const head = `${who} ${sessionRef} ${what}（你订阅了它的${whySub}提醒）。`;
+      const details = subscriptionDetails({ idle, kind, stale, data });
+      const message = details.length ? `${head}\n${details.join('\n')}` : head;
       if (subscriber === USER) {
         notices.add({
-          kind: idle ? 'done' : 'attention', from: sessionRef, session: sessionRef, eventId,
-          text: `${who} ${sessionRef} ${what}（你订阅了它的${idle ? '做完' : '等审批/提问'}提醒）。`,
+          kind: idle && kind !== 'error' ? 'done' : 'attention', from: sessionRef, session: sessionRef, eventId,
+          text: message,
         });
         return true;
       }
-      const message = `${who} ${sessionRef} ${what}（你订阅了它的${idle ? '做完' : '等审批/提问'}提醒）。`;
       routeToPeer({
         kind: idle ? 'done' : 'attention', sessionRef, message, target: subscriber, eventId, markWake: false,
       });
@@ -1145,6 +1226,8 @@ export function createHub(options = {}) {
         } else if (ev.type === EVENTS.PEER_MESSAGE) {
           if (!sessionRef || !isSafeSessionRef(data?.from)) continue;
           data = { from: data.from };
+        } else if (ev.type === EVENTS.SESSION_IDLE || ev.type === EVENTS.SESSION_NEEDS_ATTENTION) {
+          data = sanitizeEventContext(ev.type, data);
         }
         const recvAt = config.now();
         const eventId = store.appendEvent({ type: ev.type, sessionRef, at, data, recvAt });
@@ -1157,10 +1240,11 @@ export function createHub(options = {}) {
         count += 1;
         // 票02：叫醒决策不阻塞桥响应；onEvent 内部自捕获异常。
         if (webhook) {
+          const evKind = ev.type === EVENTS.SESSION_IDLE ? idleKindOf(data) : attentionKindOf(data);
           void webhook
             .onEvent({
               type: ev.type, sessionRef, eventId, at,
-              kind: attentionKindOf(ev.data), background: backgroundOf(ev.data),
+              kind: evKind, background: backgroundOf(data), data,
             })
             .catch(() => {});
         }
@@ -1499,6 +1583,43 @@ export function createHub(options = {}) {
       return sendJson(res, 200, outcome);
     }
 
+    // 白名单宿主生命周期操作：重启宿主、dsh 退出+安装+重启、重启 Codex 伴随桥、升级 Codex CLI、打开 ZCode 市场目录。
+    if (pathname === '/api/connect/host-action') {
+      if (method !== 'POST') return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect-host-action' });
+      const host = body.host;
+      const action = body.action;
+      if (!isSupportedHostAction(host, action)) {
+        return apiFail(res, ERRORS.INVALID_INPUT, { action: 'api-connect-host-action' });
+      }
+      const started = Date.now();
+      let result;
+      try {
+        result = await hostControl.run(host, action);
+      } catch {
+        log('api.connect.host-action', { action, host, status: 'failed', durationMs: Date.now() - started });
+        return apiFail(res, ERRORS.INTERNAL, { action: 'api-connect-host-action', host });
+      }
+      const r = result && typeof result === 'object' && !Array.isArray(result) ? result : {};
+      const outcome = {
+        ok: r.ok === true,
+        host,
+        action,
+        status: r.status ?? 'failed',
+        steps: r.steps ?? [],
+        manualSteps: r.manualSteps ?? [],
+        errorCode: r.errorCode ?? null,
+        message: r.message ?? '',
+      };
+      if (outcome.ok && host === 'codex') companion?.recheck?.();
+      log('api.connect.host-action', {
+        action,
+        host,
+        status: HOST_CONTROL_STATUSES.has(outcome.status) ? outcome.status : 'unknown',
+        durationMs: Date.now() - started,
+      });
+      return sendJson(res, 200, outcome);
+    }
+
     // 0.4.2 管理页「接入」：webhook 接入的状态、保存地址和密钥、发测试推送。
     // 任何接口都不返回密钥和完整地址；日志只记动作和状态码。
     if (pathname === '/api/webhook/setup') {
@@ -1827,9 +1948,10 @@ export function createHub(options = {}) {
     // 它自己 notify/ask、或有消息送进去，就是 running（宿主重新开始跑时不报事件，只能这样推断）。
     function phaseOf(sessionRef, lastEvent = store.sessionState(sessionRef).lastEvent) {
       const background = lastEvent ? backgroundOf(lastEvent.data) : null;
+      const idleKind = lastEvent?.type === 'session.idle' ? idleKindOf(lastEvent.data) : null;
       let phase = 'unknown';
       if (lastEvent?.type === 'session.needs_attention') phase = 'waiting-you';
-      else if (lastEvent?.type === 'session.idle') phase = background > 0 ? 'paused' : 'stopped';
+      else if (lastEvent?.type === 'session.idle') phase = (idleKind !== 'error' && background > 0) ? 'paused' : 'stopped';
       const resumed = store.lastResumeAfter(sessionRef, {
         afterEventId: lastEvent?.id ?? 0,
         afterAt: lastEvent ? (lastEvent.recvAt ?? lastEvent.at) : 0,
@@ -1910,7 +2032,13 @@ export function createHub(options = {}) {
         phase,
         settled,
         lastEvent: lastEvent
-          ? { id: lastEvent.id, type: lastEvent.type, at: lastEvent.at, background, kind: attentionKindOf(lastEvent.data) }
+          ? {
+            id: lastEvent.id,
+            type: lastEvent.type,
+            at: lastEvent.at,
+            background,
+            kind: lastEvent.type === EVENTS.SESSION_IDLE ? idleKindOf(lastEvent.data) : attentionKindOf(lastEvent.data),
+          }
           : null,
         lastAgentEvent: lastAgentEvent
           ? { id: lastAgentEvent.id, type: lastAgentEvent.type, at: lastAgentEvent.at }
@@ -1967,6 +2095,7 @@ export function createHub(options = {}) {
         pathname === '/api/connect' ||
         pathname === '/api/connect/test' ||
         pathname === '/api/connect/install' ||
+        pathname === '/api/connect/host-action' ||
         pathname === '/api/webhook/config' ||
         pathname === '/api/webhook/test' ||
         pathname === '/api/inbox' ||

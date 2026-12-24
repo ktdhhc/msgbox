@@ -233,7 +233,16 @@ export function createBridge({
         throw error;
       }
       if (states.get(ref) === 'running' && row.status === 'idle') {
-        pendingEvents.set(ref, { type: 'session.idle', session: ref, at: Date.now() });
+        const rawSummary = typeof row.summary === 'string'
+          ? row.summary.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim()
+          : '';
+        const summary = rawSummary.length > 160 ? rawSummary.slice(0, 159) + '…' : rawSummary;
+        pendingEvents.set(ref, {
+          type: 'session.idle',
+          session: ref,
+          at: Date.now(),
+          data: { kind: 'stop', background: 0, ...(summary ? { summary } : {}) },
+        });
       }
       states.set(ref, row.status);
     }
@@ -287,7 +296,7 @@ export function createBridge({
         // Refuse to advertise a working bridge when the language server is unavailable.
         await client.list({ limit: 1 });
         await post('/bridge/hello', {
-          bridgeId: BRIDGE_ID, host: 'antigravity', version: '0.1.0', actions: ACTIONS, events: EVENTS,
+          bridgeId: BRIDGE_ID, host: 'antigravity', version: '0.1.1', actions: ACTIONS, events: EVENTS,
         });
         delay = 1000;
         while (!stopped) {

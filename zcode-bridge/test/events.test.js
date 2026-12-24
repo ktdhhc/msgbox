@@ -62,7 +62,10 @@ async function setup() {
       await hub.stop();
     },
     async waitOnline() {
-      await waitFor(() => hub.hub.getBridge('zcode-bridge')?.online === true, 'bridge online');
+      await waitFor(
+        () => hub.hub.getBridge('zcode-bridge')?.online === true && bridge.state().connected === true,
+        'bridge online',
+      );
     },
   };
 }
@@ -233,7 +236,37 @@ test('0.3.0 idle 时读 readRows：报 data.background = 仍在跑的后台任�
     await waitFor(() => env.hub.hub.listEvents().length === 1, 'idle event');
     const ev = env.hub.hub.listEvents()[0];
     assert.equal(ev.type, 'session.idle');
-    assert.deepEqual(ev.data, { kind: 'stop', background: 2 });
+    assert.deepEqual(ev.data, {
+      kind: 'stop',
+      background: 2,
+      backgroundTasks: ['subagent:hy', 'Bash'],
+      summary: '派出两个子 agent',
+    });
+  } finally {
+    await env.teardown();
+  }
+});
+
+test('0.4.6 idle 时识别 turnHeader.state=failed / completedInterrupted 上报 error / interrupted', async () => {
+  const env = await setup();
+  try {
+    await env.waitOnline();
+    env.fake.setBehavior('readRows', () => ({
+      logEpoch: 'e', revision: 4, hasMore: false,
+      rows: [
+        { rowId: 1, kind: 'turnHeader', state: 'failed', errorMessage: 'model overloaded' },
+        { rowId: 2, kind: 'assistantText', text: '准备写入文件', createdAt: '2026-11-19T06:00:00Z' },
+      ],
+    }));
+    env.fake.emitListEvent({ kind: 'snapshot', rev: 1, sessions: [rowOf('sess_err', 'running')] });
+    env.fake.emitListEvent({ kind: 'delta', rev: 2, upserted: [rowOf('sess_err', 'idle')], removed: [] });
+    await waitFor(() => env.hub.hub.listEvents().length === 1, 'error idle event');
+    assert.deepEqual(env.hub.hub.listEvents()[0].data, {
+      kind: 'error',
+      background: 0,
+      error: 'model overloaded',
+      summary: '准备写入文件',
+    });
   } finally {
     await env.teardown();
   }

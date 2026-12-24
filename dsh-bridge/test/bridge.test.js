@@ -104,7 +104,7 @@ test('hello declares actions, events and the modes this machine has', async () =
     await waitFor(() => hub.seen.hello.length === 1);
     const h = hub.seen.hello[0];
     assert.equal(h.host, 'dsh');
-    assert.equal(h.version, '0.2.2');
+    assert.equal(h.version, '0.2.3');
     assert.deepEqual(h.actions.sort(), ['create', 'effort', 'interrupt', 'list', 'mode', 'models', 'projects', 'read', 'rename', 'send', 'steer', 'wait']);
     assert.deepEqual(h.events, ['events.idle', 'events.attention', 'events.userInput', 'events.peer']);
     assert.deepEqual(h.modes, ['build', 'yolo']); // 没装 Auto 评审：没有 guarded
@@ -180,7 +180,7 @@ test('pulls tasks, runs them and reports events', async () => {
     bridge.onSessionEvent({ id: 's1' }, { type: 'approval/asked', data: { id: 'ap1', toolName: 'bash', reason: 'write outside\nworkspace' } });
     await waitFor(() => hub.seen.events.length === 4);
     assert.deepEqual(hub.seen.events.map((e) => e.type), ['session.idle', 'user.input', 'peer.message', 'session.needs_attention']);
-    assert.deepEqual(hub.seen.events[0].data, { kind: 'stop', background: 2 });
+    assert.deepEqual(hub.seen.events[0].data, { kind: 'stop', background: 2, backgroundTasks: ['子代理×1', '后台任务'] });
     assert.deepEqual(hub.seen.events[1].data, { inputOrigin: 'desktop' });
     assert.equal(hub.seen.events[2].data.from, 'dsh:s9');
     assert.deepEqual(hub.seen.events[3].data, { kind: 'approval', interactionId: 'ap1', tool: 'bash', reason: 'write outside workspace' });
@@ -193,6 +193,26 @@ test('pulls tasks, runs them and reports events', async () => {
     const after = await bridge.runAction({ action: 'read', input: { session: 'dsh:s1', view: 'activity' } });
     assert.equal(after.pendingInteractions, 0);
     assert.equal(after.background, 2);
+
+    // 补测：出错中断（agent/error + assistant/message 摘要）与提问详情
+    bridge.onStatus({ agent, status: 'running' });
+    bridge.onSessionEvent({ id: 's1' }, { type: 'assistant/message', data: { content: '正在执行迁移脚本' } });
+    bridge.onAgentError({ agent, error: { code: 'model_timeout', message: 'timeout' } });
+    bridge.onStatus({ agent, status: 'idle' });
+    bridge.onQuestion({ agent, question: '是否覆盖旧配置？', options: [{ label: '覆盖' }, { label: '保留' }] }, () => {});
+    await waitFor(() => hub.seen.events.length === 6);
+    assert.deepEqual(hub.seen.events[4].data, {
+      kind: 'error',
+      background: 2,
+      backgroundTasks: ['子代理×1', '后台任务'],
+      error: 'model_timeout',
+      summary: '正在执行迁移脚本',
+    });
+    assert.deepEqual(hub.seen.events[5].data, {
+      kind: 'question',
+      detail: '是否覆盖旧配置？',
+      options: ['覆盖', '保留'],
+    });
   } finally {
     await bridge.stop();
     hub.server.close();

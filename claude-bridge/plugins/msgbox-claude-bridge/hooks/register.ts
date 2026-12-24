@@ -51,7 +51,7 @@ import type { Register } from 'claude-code'
 //
 // Never logs prompts, transcripts or the hub token.
 
-const VERSION = '0.4.3'
+const VERSION = '0.4.4'
 const HOST = 'claude'
 // What the duty session can do for the hub, and what every session reports (0.4.0 hello).
 const DUTY_ACTIONS = ['list', 'projects', 'read', 'send', 'models', 'rename']
@@ -685,13 +685,78 @@ export const register: Register = on => {
     return { text: 'msgbox: this session is now the duty session; it runs hub tasks for host "claude". Keep it open.' }
   })
 
+function clipShort(value: unknown, max = 160): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const s = Array.from(value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim())
+  if (!s.length) return undefined
+  return s.length > max ? `${s.slice(0, max - 1).join('')}…` : s.join('')
+}
+
+function backgroundTaskNames(tasks: unknown[]): string[] {
+  const out: string[] = []
+  for (const t of tasks) {
+    const obj = t && typeof t === 'object' ? (t as Record<string, unknown>) : null
+    const label = clipShort(
+      typeof t === 'string' ? t : (obj?.description ?? obj?.name ?? obj?.type ?? obj?.command ?? obj?.id),
+      60,
+    )
+    if (label && !out.includes(label)) out.push(label)
+    if (out.length >= 5) break
+  }
+  return out
+}
+
+function permissionDetail(tool: string, input: unknown): { detail?: string; options?: string[] } {
+  const obj = input && typeof input === 'object' ? (input as Record<string, unknown>) : null
+  if (!obj) return {}
+  if (tool === 'AskUserQuestion') {
+    const q0 = Array.isArray(obj.questions) && obj.questions[0] && typeof obj.questions[0] === 'object'
+      ? (obj.questions[0] as Record<string, unknown>)
+      : null
+    const detail = clipShort(q0?.question ?? obj.question ?? obj.prompt, 160)
+    const rawOpts = Array.isArray(q0?.options) ? q0.options : []
+    const options = rawOpts
+      .map((o: any) => clipShort(typeof o === 'string' ? o : (o?.label ?? o?.title), 40))
+      .filter((x): x is string => Boolean(x))
+      .slice(0, 5)
+    return { ...(detail ? { detail } : {}), ...(options.length ? { options } : {}) }
+  }
+  const detail = clipShort(obj.description ?? obj.command ?? obj.file_path ?? obj.path ?? obj.pattern ?? obj.url, 160)
+  return detail ? { detail } : {}
+}
+
   // Stop fires when the main agent ends its turn (subagents use SubagentStop). background_tasks
   // lists in-flight background work; scheduled wake-ups (session_crons) are not counted.
   on('classic.Stop', async ($, e, next) => {
-    const tasks = (e as { background_tasks?: unknown[] }).background_tasks
-    void postEvent($, 'session.idle', { kind: 'stop', background: Array.isArray(tasks) ? tasks.length : 0 })
+    const ev = e as { background_tasks?: unknown[]; last_assistant_message?: unknown; stop_reason?: unknown }
+    const tasks = Array.isArray(ev.background_tasks) ? ev.background_tasks : []
+    const bgTasks = tasks.length > 0 ? backgroundTaskNames(tasks) : []
+    const summary = clipShort(ev.last_assistant_message, 160)
+    const reason = String(ev.stop_reason ?? '').toLowerCase()
+    const kind = reason === 'interrupted' || reason === 'cancelled' || reason === 'canceled' ? 'interrupted' : 'stop'
+    void postEvent($, 'session.idle', {
+      kind,
+      background: tasks.length,
+      ...(bgTasks.length ? { backgroundTasks: bgTasks } : {}),
+      ...(summary ? { summary } : {}),
+    })
     return next(e)
   })
+
+  // StopFailure fires on API/model errors when Stop does not fire (supported in newer Claude Code runtimes).
+  try {
+    ;(on as any)('classic.StopFailure', async ($: any, e: any, next: any) => {
+      const err = clipShort(e?.error_type ?? e?.error?.message ?? e?.error ?? e?.reason ?? 'stop-failure', 160) ?? 'stop-failure'
+      const summary = clipShort(e?.last_assistant_message, 160)
+      void postEvent($, 'session.idle', {
+        kind: 'error',
+        error: err,
+        background: 0,
+        ...(summary ? { summary } : {}),
+      })
+      return next(e)
+    })
+  } catch { /* older Claude Code plugin runtimes that do not know StopFailure */ }
 
   // The user typed in this session: tell the hub (no content), so messages for the user are relayed
   // here. Prompts msgbox put here itself (forwards with <msgbox_reminder>, the duty wake) do not count.
@@ -705,8 +770,14 @@ export const register: Register = on => {
   // that auto mode settles by itself, which gave false alarms).
   on('classic.PermissionRequest', async ($, e, next) => {
     // AskUserQuestion shows its dialog through the same path: report it as a question.
-    const tool = String((e as { tool_name?: unknown }).tool_name ?? '')
-    void postEvent($, 'session.needs_attention', { kind: tool === 'AskUserQuestion' ? 'question' : 'approval' })
+    const ev = e as { tool_name?: unknown; tool_input?: unknown }
+    const tool = String(ev.tool_name ?? '')
+    const extra = permissionDetail(tool, ev.tool_input)
+    void postEvent($, 'session.needs_attention', {
+      kind: tool === 'AskUserQuestion' ? 'question' : 'approval',
+      ...(tool && tool !== 'AskUserQuestion' ? { tool: clipShort(tool, 80) } : {}),
+      ...extra,
+    })
     return next(e)
   })
 

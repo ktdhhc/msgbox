@@ -1,6 +1,6 @@
 {
   "name": "dsh-msgbox",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "msgbox hub bridge for DeepSeek Harness (dsh) Desktop",
   "keywords": [
     "dsh",
