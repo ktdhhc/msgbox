@@ -256,3 +256,24 @@ test('跨宿主测试中：两个测试入口都禁用并提示，陈旧点击�
   const idle = api.viewConnect();
   for (const tag of testButtons(idle)) assert.doesNotMatch(tag, /disabled/);
 });
+
+test('宿主一键重启、兜底提示词与两步确认：首次点击不直接发 POST，未在线显示兜底栏', async () => {
+  assert.match(section, /onAction\('connect\.host-action'/);
+  assert.match(section, /apiFull\('\/api\/connect\/host-action'/);
+  assert.match(section, /复制给 Agent 的提示词/);
+  assert.match(section, /install-and-restart/);
+
+  const { api, deps, calls } = loadConnectView();
+  const { connect, doctor } = connectFixture();
+  api.connectState.data = connect;
+  api.connectState.doctor = doctor;
+  api.connectState.loadedAt = Date.now();
+  api.connectState.doctorAt = Date.now();
+  deps.state.hostSel = 'zcode';
+
+  const html = api.viewConnect();
+  assert.ok(html.includes('打开市场目录'), 'ZCode 应提供打开市场目录按钮');
+  assert.ok(html.includes('重启 ZCode'), '已检测到的宿主应提供重启按钮');
+  assert.ok(html.includes('复制给 Agent 的提示词'), '未在线时应前置兜底提示词条');
+  assert.equal(calls.some((c) => c.path === '/api/connect/host-action'), false);
+});

@@ -819,6 +819,26 @@ async function installDsh(ctx, action) {
     steps.push(step('dsh-plugin-add', false, '仓库 dsh-bridge 不完整'));
     return failedResult('dsh', action, 'install-failed', '仓库里的 dsh 插件不完整', steps);
   }
+  // 如果桌面端 profile 里已有旧链接指向其他仓库路径，先 remove 再 add，避免旧目录版本卡死。
+  try {
+    const profilePkg = path.join(ctx.home, '.dsh', 'profiles', 'desktop', 'package.json');
+    const raw = ctx.probes.readText(profilePkg);
+    if (typeof raw === 'string') {
+      const parsed = JSON.parse(raw);
+      const dep = parsed?.dependencies?.['dsh-msgbox'];
+      if (typeof dep === 'string' && dep.startsWith('link:')) {
+        const linked = path.resolve(dep.slice('link:'.length));
+        const wanted = path.resolve(bridge);
+        const same = ctx.platform === 'win32'
+          ? linked.toLowerCase() === wanted.toLowerCase()
+          : linked === wanted;
+        if (!same) {
+          await callCommand(ctx, dsh, ['plugin', '--profile', 'desktop', 'remove', 'dsh-msgbox'], 60_000);
+          steps.push(step('dsh-plugin-clean', true, '已清理指向旧目录的 dsh-msgbox 链接'));
+        }
+      }
+    }
+  } catch { /* 读取失败不阻断正常注册 */ }
   const added = await callCommand(ctx, dsh,
     ['plugin', '--profile', 'desktop', 'add', bridge], 120_000);
   if (!added) {

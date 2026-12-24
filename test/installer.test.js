@@ -643,6 +643,25 @@ test('dsh：版本不符零注册，运行中返回 dsh-running，退出后注�
     assert.equal(result.status, 'failed');
     assert.equal(result.errorCode, 'install-failed');
   }
+  {
+    // 旧目录链接清理：profile package.json 指向旧目录时先 remove 再 add
+    const env = makeEnv(t, {
+      findCommand: (name) => (name === 'dsh' ? 'C:\\fake\\dsh.cmd' : null),
+      runCommand: (file, args) => (args[0] === '--version' ? { ok: true, stdout: '0.2.3' } : { ok: true }),
+      listProcesses: () => [],
+    });
+    writeFile(
+      env.home,
+      path.join('.dsh', 'profiles', 'desktop', 'package.json'),
+      JSON.stringify({ dependencies: { 'dsh-msgbox': 'link:D:/legacy/old-dsh-bridge' } }),
+    );
+    const result = await env.installer.run('dsh', 'update');
+    assert.equal(result.ok, true);
+    const pluginExecs = execCalls(env).filter((c) => c.args[0] === 'plugin');
+    assert.equal(pluginExecs.length, 2);
+    assert.deepEqual(pluginExecs[0].args, ['plugin', '--profile', 'desktop', 'remove', 'dsh-msgbox']);
+    assert.deepEqual(pluginExecs[1].args, ['plugin', '--profile', 'desktop', 'add', path.join(env.repoRoot, 'dsh-bridge')]);
+  }
 });
 
 // ---- shell 引用（真实 .cmd） -------------------------------------------------

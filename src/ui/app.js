@@ -805,12 +805,14 @@ function eventBrief(e) {
   switch (e.type) {
     case 'session.idle': {
       const bg = Number(d.background);
+      if (d.kind === 'error') return d.error ? `出错中断：${String(d.error).slice(0, 18)}` : '出错中断了';
+      if (d.kind === 'interrupted') return '被打断了';
       if (d.kind === 'restart') return '宿主重启后停下';
       if (bg > 0) return `停下了，后台还有 ${bg} 个任务`;
       return '停下了';
     }
     case 'session.needs_attention':
-      if (d.kind === 'approval') return '在等你审批';
+      if (d.kind === 'approval') return d.tool ? `在等你审批（${d.tool}）` : '在等你审批';
       if (d.kind === 'question') return '在等你回答';
       return '在等你处理';
     case 'agent.notify': return '发了一条回报';
@@ -1402,13 +1404,24 @@ const connectState = {
   loadedAt: 0, // 上次读取尝试时间（失败也记，避免渲染时连环重试）
   doctorAt: 0, // 上次体检成功时间
   install: null, // { host, action, phase: 'running'|'done', result }
+  hostAction: null, // { host, action, phase: 'running'|'done', result }
+  confirmKey: '', // 危险动作（重启宿主等）的两步确认键 "<host>:<action>"
   test: null, // { host, phase: 'running'|'done', result }
 };
+let connectConfirmTimer = null;
 let connectLoading = null; // 进行中的加载 Promise
 
 const CONNECT_CHECK_DOT = { ok: 'on', warn: 'warn', error: 'off', info: 'idle' };
 const CONNECT_CHECK_LABEL = { ok: '通过', warn: '注意', error: '不通过', info: '说明' };
 const CONNECT_INSTALL_LABEL = { install: '安装', update: '更新', fix: '修复' };
+const CONNECT_HOST_ACTION_LABEL = {
+  restart: '重启宿主',
+  'install-and-restart': '退出、安装并重启',
+  'restart-companion': '重启伴随桥',
+  'upgrade-cli': '升级 Codex CLI',
+  'open-dir': '打开市场目录',
+};
+const CONNECT_CONFIRM_ACTIONS = { restart: true, 'install-and-restart': true };
 const CONNECT_ACTION_CHECKS = /(?:plugin-missing|plugin-outdated|skill-missing|mcp-missing)$/;
 
 // ---- 取数 -------------------------------------------------------------------
@@ -1703,19 +1716,19 @@ function connectDiagnosis(item) {
   }
 
   if (host === 'dsh') {
-    const procWarn = connectCheck(item, 'dsh.process');
+    const procWarn = connectCheck(item, 'dsh.desktop') || connectCheck(item, 'dsh.process');
     if (procWarn && procWarn.level === 'warn' && (installed === false || connectOutdated(item))) {
       return {
         tone: 'amber',
-        title: '安装/更新前请先退出 dsh 桌面端',
-        hint: '关闭窗口只会缩进托盘，请从系统托盘右键完全退出 DeepSeek Harness 后再点下方按钮。',
+        title: 'dsh 桌面端正在运行，点下方按钮可自动退出、安装并重开',
+        hint: '如不想自动关闭，也可以先从系统托盘手动退出 DeepSeek Harness 再点「一键安装/更新」。',
       };
     }
     if (installed !== false && !online) {
       return {
         tone: 'amber',
         title: 'dsh 桌面端未启动或插件未加载',
-        hint: '请重新打开 DeepSeek Harness 桌面端，插件桥会自动连上 hub。',
+        hint: '可在第 3 步直接点「重启 DeepSeek Harness」，桌面端重开后插件桥会自动连上 hub。',
       };
     }
     return null;
@@ -1928,6 +1941,8 @@ function connectInstallStatusLabel(status) {
     busy: '另一个操作正在进行',
     blocked: '前置条件不满足，未执行',
     'dsh-running': '桌面端未退出，未执行',
+    'not-found': '未找到启动路径',
+    unsupported: '当前系统不支持自动执行',
     failed: '执行失败',
     running: '处理中',
   };
@@ -1977,18 +1992,79 @@ function connectInstallResultHtml(item) {
   return html + connectManualStepsHtml(body.manualSteps, '还需人工完成');
 }
 
+function connectActionRunning() {
+  return Boolean(
+    (connectState.install && connectState.install.phase === 'running')
+    || (connectState.hostAction && connectState.hostAction.phase === 'running'),
+  );
+}
+
+function connectHostActionBtn(host, action, label, confirmLabel, cls = '') {
+  const key = `${host}:${action}`;
+  const busy = connectActionRunning();
+  const pending = connectState.confirmKey === key;
+  const text = pending ? (confirmLabel || '再次点击确认') : label;
+  const btnCls = pending ? 'danger' : cls;
+  return `<button class="btn${btnCls ? ' ' + btnCls : ''} sm" type="button" data-act="connect.host-action"` +
+    ` data-host="${esc(host)}" data-action="${esc(action)}"${busy ? ' disabled' : ''}>${esc(text)}</button>`;
+}
+
+function connectHostActionResultHtml(item, actions) {
+  const run = connectState.hostAction;
+  if (!run || run.host !== item.host) return '';
+  if (Array.isArray(actions) && !actions.includes(run.action)) return '';
+  if (run.phase === 'running') {
+    return '<div class="testbox running"><span class="spinner"></span><span>正在' +
+      esc(CONNECT_HOST_ACTION_LABEL[run.action] || run.action) + '，请稍候…</span></div>';
+  }
+  const result = run.result || { httpStatus: 0, ok: false, body: {} };
+  const body = result.body || {};
+  const status = body.status || 'failed';
+  const errorCode = connectBodyErrorCode(body);
+  const message = connectBodyMessage(body);
+  const ok = result.ok === true && status === 'done';
+  const head = (ok ? '✓ ' : '✕ ') + connectInstallStatusLabel(status) + (message ? '：' + message : '');
+  let html = `<div class="testbox ${ok ? 'ok' : 'fail'}"><span>${esc(head)}</span></div>`;
+  if (!ok && errorCode) {
+    html += '<div class="sec-note mono" style="margin-top:6px;overflow-wrap:anywhere">错误码：' + esc(errorCode) + '</div>';
+  }
+  const steps = Array.isArray(body.steps) ? body.steps : [];
+  if (steps.length) {
+    html += '<ul class="install-list" style="margin-top:8px">' + steps.map((s) =>
+      `<li><span class="num">${s.ok ? '✓' : '✕'}</span><span>${esc(s.step)}` +
+      `${s.detail ? '：' + esc(s.detail) : ''}</span></li>`).join('') + '</ul>';
+  }
+  return html + connectManualStepsHtml(body.manualSteps, '还需人工完成');
+}
+
 function connectInstallStepHtml(item) {
   const d = item.doctor;
   const action = connectMainAction(item);
-  const running = Boolean(connectState.install && connectState.install.phase === 'running');
+  const running = connectActionRunning();
+  const dshDesktop = item.host === 'dsh' ? connectCheck(item, 'dsh.desktop') : null;
+  const dshRunning = Boolean(dshDesktop && dshDesktop.level === 'warn');
   let html = '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">';
   if (action.kind === 'copy-market') {
     html += `<button class="btn primary sm" type="button" data-act="connect.copy-market">${esc(action.label)}</button>` +
-      '<span class="faint" style="font-size:11.5px">ZCode 只能在界面里人工安装或更新</span>';
+      connectHostActionBtn('zcode', 'open-dir', '打开市场目录', '', '') +
+      '<span class="faint" style="font-size:11.5px">ZCode 需要在界面内确认授权，装完可在第 3 步一键重启</span>';
   } else if (action.kind === 'run') {
-    html += '<button class="btn primary sm" type="button" data-act="connect.install"' +
-      ` data-host="${esc(item.host)}" data-action="${esc(action.action)}"${running ? ' disabled' : ''}>` +
-      (running ? '处理中…' : esc(action.label)) + '</button>';
+    if (item.host === 'dsh' && dshRunning) {
+      html += connectHostActionBtn(
+        'dsh',
+        'install-and-restart',
+        '退出、安装并重启 dsh',
+        '确认退出 dsh 并安装重启？',
+        'primary',
+      ) +
+        '<button class="btn sm ghost" type="button" data-act="connect.install"' +
+        ` data-host="${esc(item.host)}" data-action="${esc(action.action)}"${running ? ' disabled' : ''}>` +
+        (running ? '处理中…' : esc(action.label)) + '</button>';
+    } else {
+      html += '<button class="btn primary sm" type="button" data-act="connect.install"' +
+        ` data-host="${esc(item.host)}" data-action="${esc(action.action)}"${running ? ' disabled' : ''}>` +
+        (running ? '处理中…' : esc(action.label)) + '</button>';
+    }
   } else {
     html += `<span class="faint" style="font-size:12px">${esc(action.note || '无需操作')}</span>`;
   }
@@ -1999,26 +2075,50 @@ function connectInstallStepHtml(item) {
   const cliBad = d && Array.isArray(d.checks)
     ? d.checks.find((c) => c && c.id === 'codex.cli' && c.level === 'error') : null;
   if (cliBad) {
-    html += '<div class="warnbar" style="margin-top:8px"><span>Codex CLI 前置不满足：' + esc(cliBad.detail) +
+    html += '<div class="warnbar" style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+      '<span style="flex:1;min-width:200px">Codex CLI 前置不满足：' + esc(cliBad.detail) +
       (cliBad.fixHint ? '。先运行 ' + esc(cliBad.fixHint) : '') +
-      '。升级 CLI 不是更新桥插件，安装/更新会被后端拒绝。</span></div>';
+      '。升级 CLI 不是更新桥插件，安装/更新会被后端拒绝。</span>' +
+      connectHostActionBtn('codex', 'upgrade-cli', '一键升级 Codex CLI', '', 'primary') +
+      '</div>';
   }
   html += connectInstallResultHtml(item);
+  html += connectHostActionResultHtml(item, ['install-and-restart', 'upgrade-cli', 'open-dir']);
   if (d) html += connectManualStepsHtml(d.manualSteps, '体检建议的人工步骤');
   return html;
 }
 
 function connectOnlineStepHtml(item) {
   const main = connectMainBridge(item);
-  if (connectOnline(item)) {
+  const online = connectOnline(item);
+  let statusBox;
+  if (online) {
     const extra = main
       ? (main.version ? ' · v' + main.version : '') + (main.lastSeen ? ' · 最近心跳 ' + ago(main.lastSeen) : '')
       : '';
-    return `<div class="testbox ok"><span>✓ 桥在线${esc(extra)}</span></div>`;
+    statusBox = `<div class="testbox ok"><span>✓ 桥在线${esc(extra)}</span></div>`;
+  } else {
+    const seen = main && main.lastSeen;
+    statusBox = '<div class="testbox fail"><span>✕ ' +
+      (seen ? '桥 ' + esc(ago(seen)) + '断开' : '还没收到桥的心跳') + '</span></div>';
   }
-  const seen = main && main.lastSeen;
-  return '<div class="testbox fail"><span>✕ ' +
-    (seen ? '桥 ' + esc(ago(seen)) + '断开' : '还没收到桥的心跳') + '</span></div>';
+  const acts = [];
+  if (connectIsDetected(item) || connectInstalled(item) === true) {
+    const confirmTip = item.host === 'antigravity'
+      ? '确认重启？会关闭当前 Antigravity 窗口'
+      : `确认重启 ${item.name}？（会关闭正在运行的窗口）`;
+    acts.push(connectHostActionBtn(item.host, 'restart', `重启 ${item.name}`, confirmTip, online ? 'ghost' : ''));
+  }
+  if (item.host === 'codex') {
+    acts.push(connectHostActionBtn('codex', 'restart-companion', '重启伴随桥', '', online ? 'ghost' : 'primary'));
+  }
+  if (item.host === 'claude' && !online) {
+    acts.push('<button class="btn sm ghost" type="button" data-act="copy" data-copy="/msgbox-duty">复制 /msgbox-duty</button>');
+  }
+  const bar = acts.length
+    ? `<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">${acts.join('')}</div>`
+    : '';
+  return statusBox + bar + connectHostActionResultHtml(item, ['restart', 'restart-companion']);
 }
 
 function connectTestFailText(status, body, httpStatus) {
@@ -2242,6 +2342,26 @@ function connectFoldsHtml(item) {
     '</div>';
 }
 
+function connectFallbackBarHtml(item) {
+  const installed = connectInstalled(item);
+  const ready = installed === true && !connectOutdated(item) && !connectFixable(item) && connectOnline(item);
+  const instFail = connectState.install && connectState.install.host === item.host
+    && connectState.install.phase === 'done'
+    && !(connectState.install.result && connectState.install.result.ok && connectState.install.result.body && connectState.install.result.body.status === 'done');
+  const actFail = connectState.hostAction && connectState.hostAction.host === item.host
+    && connectState.hostAction.phase === 'done'
+    && !(connectState.hostAction.result && connectState.hostAction.result.ok && connectState.hostAction.result.body && connectState.hostAction.result.body.status === 'done');
+  if (ready && !instFail && !actFail) return '';
+  return '<div class="diag-tip" style="margin-top:12px">' +
+    '<div class="dt-body">' +
+    '<div class="dt-title">自动步骤没走通或需要 AI 助手协助？</div>' +
+    '<div class="dt-hint">可以复制提示词交给本机能执行命令的 agent，它会按步骤帮你检查环境、安装插件并验证连通。</div>' +
+    '</div>' +
+    '<div class="dt-act" style="display:flex;gap:6px;flex-wrap:wrap">' +
+    `<button class="btn sm" type="button" data-act="connect.copy-prompt" data-host="${esc(item.host)}">复制给 Agent 的提示词</button>` +
+    '</div></div>';
+}
+
 function connectDetailHtml(item) {
   const h = item.connect || {};
   const st = connectStateInfo(item);
@@ -2265,6 +2385,7 @@ function connectDetailHtml(item) {
     `<span style="min-width:0;overflow-wrap:anywhere">${esc(st.label)}${st.line ? ' · ' + esc(st.line) : ''}</span></div>` +
     connectDiagnosisHtml(item) +
     connectStepsHtml(item) +
+    connectFallbackBarHtml(item) +
     '</div>' + connectFoldsHtml(item);
 }
 
@@ -2894,9 +3015,63 @@ async function runConnectTest(host) {
   }
 }
 
+async function runConnectHostAction(host, action) {
+  if (!host || !action || connectActionRunning()) return;
+  const key = `${host}:${action}`;
+  if (CONNECT_CONFIRM_ACTIONS[action] && connectState.confirmKey !== key) {
+    connectState.confirmKey = key;
+    renderConnectIfActive();
+    if (connectConfirmTimer) clearTimeout(connectConfirmTimer);
+    connectConfirmTimer = setTimeout(() => {
+      connectConfirmTimer = null;
+      if (connectState.confirmKey === key) {
+        connectState.confirmKey = '';
+        renderConnectIfActive();
+      }
+    }, 5000);
+    return;
+  }
+  if (connectConfirmTimer) { clearTimeout(connectConfirmTimer); connectConfirmTimer = null; }
+  connectState.confirmKey = '';
+  const item = connectItemByHost(host);
+  connectState.hostAction = { host, action, phase: 'running', result: null };
+  renderConnectIfActive();
+  let result;
+  try {
+    const r = await apiFull('/api/connect/host-action', {
+      method: 'POST',
+      body: JSON.stringify({ host, action }),
+    });
+    result = { httpStatus: r.httpStatus, ok: r.ok, body: r.body || {} };
+  } catch (err) {
+    result = {
+      httpStatus: 0,
+      ok: false,
+      body: { status: 'failed', errorCode: 'network', message: err && err.message ? err.message : '网络错误' },
+    };
+  }
+  connectState.hostAction = { host, action, phase: 'done', result };
+  const body = result.body;
+  if (result.ok && body.status === 'done') {
+    toast(`${item.name}：${body.message || (CONNECT_HOST_ACTION_LABEL[action] || action) + '完成'}`);
+  } else {
+    toast(`${item.name}：${connectInstallStatusLabel(body.status || 'failed')}` +
+      `${connectBodyMessage(body) ? ' · ' + connectBodyMessage(body) : ''}`);
+  }
+  await loadConnect({ doctor: true });
+  if (result.ok && body.status === 'done' && (action === 'restart' || action === 'install-and-restart' || action === 'restart-companion')) {
+    setTimeout(() => { void loadConnect({ doctor: true }); }, 4000);
+  }
+}
+
 onAction('connect.select', (el) => {
   state.hostSel = el.dataset.host || '';
+  connectState.confirmKey = '';
   renderView();
+});
+
+onAction('connect.host-action', (el) => {
+  void runConnectHostAction(el.dataset.host || '', el.dataset.action || '');
 });
 
 onAction('connect.reload', () => {
