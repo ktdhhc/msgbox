@@ -752,6 +752,14 @@ async function installClaude(ctx, action) {
         return failedResult('claude', action, 'install-failed', 'Claude 插件市场更新失败', steps);
       }
       steps.push(step('claude-marketplace-update', true, '已更新本地市场 msgbox-claude'));
+
+      const upgraded = await callCommand(ctx, claude,
+        ['plugin', 'update', 'msgbox-claude-bridge@msgbox-claude', '--scope', 'user'], 60_000);
+      if (!upgraded) {
+        steps.push(step('claude-plugin-update', false, 'claude plugin update 执行失败'));
+        return failedResult('claude', action, 'install-failed', 'Claude 插件更新失败', steps);
+      }
+      steps.push(step('claude-plugin-update', true, '已更新插件 msgbox-claude-bridge@msgbox-claude'));
     }
   }
 

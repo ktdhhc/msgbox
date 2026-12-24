@@ -694,6 +694,25 @@ test('dsh：插件缺失、未加入 bundles、版本落后', async (t) => {
     assert.equal(outdated.fixable, true);
     assert.deepEqual(FIX_TARGETS[outdated.id], { host: 'dsh', action: 'update' });
   }
+  {
+    // link 安装磁盘已是新版，但运行中的 dsh 桌面端内存仍停留在旧版 → dsh.bridge-version 应标 warn
+    const { result } = await makeDoctor(t, {
+      repoVersions: { dsh: '0.2.3' },
+      files: {
+        '.dsh/profiles/desktop/package.json': { dsh: { profile: { bundles: ['dsh-msgbox'] } } },
+        '.dsh/profiles/desktop/node_modules/dsh-msgbox/package.json': { version: '0.2.3' },
+      },
+      bridges: [{
+        host: 'dsh', bridgeId: 'dsh-bridge', online: true, version: '0.2.2', modes: ['build', 'yolo'],
+      }],
+    });
+    assert.equal(getCheck(result, 'dsh.plugin').level, 'ok');
+    const brVer = getCheck(result, 'dsh.bridge-version');
+    assert.equal(brVer.level, 'warn');
+    assert.ok(brVer.detail.includes('0.2.2'));
+    assert.ok(brVer.detail.includes('0.2.3'));
+    assert.ok(hostOf(result, 'dsh').manualSteps.some((s) => s.includes('重开 DeepSeek Harness')));
+  }
 });
 
 // ---- ZCode ------------------------------------------------------------------

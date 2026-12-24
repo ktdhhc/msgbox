@@ -878,7 +878,7 @@ function checkClaude(ctx) {
   } else if (versionBehind(installedVersion, latestVersion)) {
     checks.push(check('claude.plugin-outdated', 'warn', '插件安装',
       `已安装 ${installedVersion}（来源：${source}），仓库最新 ${latestVersion}`, true,
-      'claude plugin marketplace update msgbox-claude，然后在会话里 /reload-plugins'));
+      'claude plugin marketplace update msgbox-claude && claude plugin update msgbox-claude-bridge@msgbox-claude --scope user，然后在会话里 /reload-plugins'));
   } else {
     const repoNote = latestVersion ? `与仓库 ${latestVersion} 一致` : '仓库版本未知';
     checks.push(check('claude.plugin', 'ok', '插件安装',
@@ -1043,9 +1043,28 @@ function checkDsh(ctx) {
       latestVersion ? `已安装 ${installedVersion}（与仓库 ${latestVersion} 一致）` : `已安装 ${installedVersion}`));
   }
 
-  // 在线桥的 guarded 模式：缺了只是非阻断提示（build / yolo 不受影响）。
+  // 在线桥版本与仓库清单比对（dsh 走 link 安装时磁盘已是新版，内存里可能还是旧版）。
   const online = bridgeOnline(bridges, 'dsh');
   const bridge = firstOnlineBridge(bridges, 'dsh');
+  let onlineBehind = false;
+  if (online) {
+    const onlineVersion = typeof bridge?.version === 'string' ? bridge.version : null;
+    if (!onlineVersion) {
+      checks.push(check('dsh.bridge-version', 'info', '在线桥版本', '在线桥未上报版本'));
+    } else if (!isValidVersion(onlineVersion)) {
+      checks.push(check('dsh.bridge-version', 'info', '在线桥版本',
+        `在线桥版本 ${onlineVersion} 无法识别`));
+    } else if (versionBehind(onlineVersion, latestVersion)) {
+      onlineBehind = true;
+      checks.push(check('dsh.bridge-version', 'warn', '在线桥版本',
+        `在线桥 ${onlineVersion} 落后于仓库 ${latestVersion}；重启 DeepSeek Harness 以加载新版`, false,
+        '重启 DeepSeek Harness 以加载新版插件'));
+    } else {
+      checks.push(check('dsh.bridge-version', 'ok', '在线桥版本', `在线桥 ${onlineVersion}`));
+    }
+  }
+
+  // 在线桥的 guarded 模式：缺了只是非阻断提示（build / yolo 不受影响）。
   const modes = online && Array.isArray(bridge?.modes) ? bridge.modes : null;
   let guardedMissing = false;
   if (online) {
@@ -1066,7 +1085,7 @@ function checkDsh(ctx) {
 
   const manualSteps = [];
   if (running) manualSteps.push('从托盘彻底退出 DeepSeek Harness（安装/更新插件需要），完成后再重新打开');
-  if (detected && (!installed || versionBehind(installedVersion, latestVersion))) {
+  if (detected && (!installed || versionBehind(installedVersion, latestVersion) || onlineBehind)) {
     manualSteps.push('重开 DeepSeek Harness 让插件生效');
   }
   if (guardedMissing) manualSteps.push('如需 guarded 模式，另装 dsh Auto 评审插件（build、yolo 不受影响）');

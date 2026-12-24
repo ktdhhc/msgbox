@@ -22,7 +22,7 @@
 4. 在 `~/.claude/settings.json` 的 `permissions.allow` 里加入 `mcp__ccd_session_mgmt__get_session`（只读）。不加的话，处在“每步都问”或计划模式的会话认不出自己，回报里不带会话引用。
 5. 运行 `msgbox hosts`，`claude-bridge`（值班会话）和 `claude-events`（各会话的事件）应为在线。
 
-更新：`claude plugin marketplace update msgbox-claude`，再【要你做】在会话里 `/reload-plugins`。
+更新：`claude plugin marketplace update msgbox-claude` 后运行 `claude plugin update msgbox-claude-bridge@msgbox-claude --scope user`，再【要你做】在会话里 `/reload-plugins`。
 
 卸载：
 

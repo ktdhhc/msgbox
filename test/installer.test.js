@@ -367,7 +367,7 @@ test('claude/install：市场添加与用户范围安装顺序正确，settings 
   assert.equal(result.steps.filter((s) => s.ok === false).length, 0);
 });
 
-test('claude/update：使用市场更新；fix 只合并设置且零命令', async (t) => {
+test('claude/update：先刷新市场再更新插件；fix 只合并设置且零命令', async (t) => {
   const env = makeEnv(t, {
     findCommand: (name) => (name === 'claude' ? 'C:\\fake\\claude.exe' : null),
   });
@@ -376,6 +376,7 @@ test('claude/update：使用市场更新；fix 只合并设置且零命令', asy
   assert.equal(updated.status, 'done');
   assert.deepEqual(execCalls(env).map((call) => call.args), [
     ['plugin', 'marketplace', 'update', 'msgbox-claude'],
+    ['plugin', 'update', 'msgbox-claude-bridge@msgbox-claude', '--scope', 'user'],
   ]);
   assert.deepEqual(readJson(settingsFile(env.home)).permissions.allow, [CLAUDE_PERMISSION]);
 

@@ -172,9 +172,33 @@ function createDefaultSys({ platform, env }) {
     }
   }
 
-  /** 启动普通可执行文件（脱离 hub 进程树独立运行）。 */
-  function launchExe(exePath) {
+  /**
+   * 启动普通可执行文件：优先通过系统桌面 explorer.exe 的进程外 ShellExecute 拉起，
+   * 彻底脱离 hub 的进程树与 Windows Job Object（避免以后重启/退出 hub 时误杀桌面宿主，
+   * 且支持带空格路径与正常桌面会话）；无桌面窗口时回退 detached spawn。
+   */
+  async function launchExe(exePath) {
     if (!win || typeof exePath !== 'string' || !exePath) return false;
+    try {
+      const ps = [
+        '$exe = $env:MSGBOX_LAUNCH_EXE',
+        '$dir = $env:MSGBOX_LAUNCH_DIR',
+        '$shell = New-Object -ComObject Shell.Application',
+        '$desktop = $shell.Windows().FindWindowSW(0, $null, 8, [ref]0, 1)',
+        'if ($desktop) { $desktop.Document.Application.ShellExecute($exe, "", $dir, "open", 1); Write-Output "OK" }',
+      ].join('; ');
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', ps],
+        {
+          encoding: 'utf8',
+          timeout: 10_000,
+          windowsHide: true,
+          env: { ...env, MSGBOX_LAUNCH_EXE: exePath, MSGBOX_LAUNCH_DIR: path.dirname(exePath) },
+        },
+      );
+      if (String(stdout ?? '').trim() === 'OK') return true;
+    } catch { /* 回退 detached spawn */ }
     try {
       const child = spawn(exePath, [], {
         detached: true,
@@ -317,11 +341,13 @@ async function resolveLaunchTarget(host, runningProcs, ctx) {
   return null;
 }
 
-function launchTarget(target, ctx) {
+async function launchTarget(target, ctx) {
   if (!target) return false;
-  return target.kind === 'appx'
-    ? ctx.sys.launchAppx(target.target)
-    : ctx.sys.launchExe(target.target);
+  return Boolean(
+    target.kind === 'appx'
+      ? await ctx.sys.launchAppx(target.target)
+      : await ctx.sys.launchExe(target.target),
+  );
 }
 
 /** 安全停止宿主进程，最多等待 gracefulWaitMs + forceWaitMs。 */
@@ -398,7 +424,7 @@ async function runRestart(host, ctx) {
     steps.push(step('stop-host', true, `${label} 当前未运行，将直接启动`));
   }
 
-  const started = launchTarget(target, ctx);
+  const started = await launchTarget(target, ctx);
   if (!started) {
     steps.push(step('start-host', false, `启动 ${label} 失败`));
     return makeResult({
@@ -498,7 +524,7 @@ async function runDshInstallAndRestart(ctx) {
   // 无论安装成功还是失败，只要定位到了桌面端就重新拉起，不把用户的软件关掉后丢着不管。
   let relaunched = false;
   if (target) {
-    relaunched = launchTarget(target, ctx);
+    relaunched = await launchTarget(target, ctx);
     steps.push(step('start-host', relaunched, relaunched ? '已重新拉起 DeepSeek Harness' : '未能自动拉起 DeepSeek Harness'));
   }
 
