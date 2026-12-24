@@ -1091,13 +1091,14 @@ export class Store {
   listStalePaused({ now = Date.now(), olderThanMs, all = false, maxAgeMs = 3 * 24 * 60 * 60 * 1000 }) {
     return this.db
       .prepare(
-        `SELECT e.id AS id, e.sessionRef AS sessionRef, e.at AS at,
+        `SELECT e.id AS id, e.sessionRef AS sessionRef, e.at AS at, e.data AS data,
                 EXISTS (SELECT 1 FROM watched_sessions w WHERE w.sessionRef = e.sessionRef AND w.onDone = 1) AS watched
            FROM (SELECT sessionRef, MAX(id) AS id FROM events
                   WHERE sessionRef IS NOT NULL AND type IN ('session.idle', 'session.needs_attention')
                   GROUP BY sessionRef) last
            JOIN events e ON e.id = last.id
           WHERE e.type = 'session.idle'
+            AND COALESCE(json_extract(e.data, '$.kind'), '') <> 'error'
             AND COALESCE(json_extract(e.data, '$.background'), 0) > 0
             AND COALESCE(e.wake, '') NOT LIKE ?
             AND e.at <= ? AND e.at >= ?
@@ -1105,7 +1106,13 @@ export class Store {
       )
       // 兜底跳过所有 stale-*；复查只跳过已复查纠正过的（兜底叫醒过的仍可被复查纠正状态）。
       .all(all ? 'stale-resolved' : 'stale-%', now - olderThanMs, all ? now - maxAgeMs : 0, all ? 1 : 0)
-      .map((r) => ({ eventId: r.id, sessionRef: r.sessionRef, at: r.at, subscribed: Boolean(r.watched) }));
+      .map((r) => ({
+        eventId: r.id,
+        sessionRef: r.sessionRef,
+        at: r.at,
+        data: parseJson(r.data, null),
+        subscribed: Boolean(r.watched),
+      }));
   }
 
   /** 取消某订阅者的订阅（缺省调度员的）；all=true 取消这个会话的全部订阅。 */
@@ -1142,17 +1149,20 @@ export class Store {
   /**
    * 能叫起这个会话一轮的最近一条已送达消息：create / send、回报、提问，
    * 不含订阅提醒（done / attention）和给用户的转告。用来判定会话 X 现在发出的消息接哪条链。
+   * 传入 from 时只看该发送方送进来的最近一条（用于按会话对独立分链，防止其他会话的高跳数串链）。
    */
-  lastTriggerInto(sessionRef) {
-    const row = this.db
-      .prepare(
-        `SELECT * FROM tasks
+  lastTriggerInto(sessionRef, { from = null } = {}) {
+    let sql = `SELECT * FROM tasks
           WHERE action IN ('create', 'send') AND ok = 1
             AND (sessionRef = ? OR json_extract(result, '$.session') = ?)
-            AND COALESCE(peerKind, '') NOT IN ('user-notice', 'done', 'attention')
-          ORDER BY COALESCE(finishedAt, createdAt) DESC, rowid DESC LIMIT 1`,
-      )
-      .get(sessionRef, sessionRef);
+            AND COALESCE(peerKind, '') NOT IN ('user-notice', 'done', 'attention')`;
+    const args = [sessionRef, sessionRef];
+    if (from) {
+      sql += ` AND COALESCE(fromAddr, fromSession) = ?`;
+      args.push(from);
+    }
+    sql += ` ORDER BY COALESCE(finishedAt, createdAt) DESC, rowid DESC LIMIT 1`;
+    const row = this.db.prepare(sql).get(...args);
     return toTask(row);
   }
 

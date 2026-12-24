@@ -116,7 +116,8 @@ test('审批逐条上报：同一轮第二次审批也报；交互订阅活着�
     const ev = env.events('session.needs_attention');
     assert.equal(ev.length, 2, '列表那次 needs_attention 不重复报');
     assert.deepEqual(ev.map((e) => e.data), [
-      { kind: 'approval', interactionId: 'int_1' }, { kind: 'approval', interactionId: 'int_2' },
+      { kind: 'approval', interactionId: 'int_1', tool: 'Bash', detail: 'rm -rf build', options: ['允许一次'] },
+      { kind: 'approval', interactionId: 'int_2', tool: 'Bash', detail: 'rm -rf build', options: ['允许一次'] },
     ]);
 
     const view = await env.run('read', { session: 'zcode:sess_1', view: 'interactions' });

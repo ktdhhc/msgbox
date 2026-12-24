@@ -367,7 +367,7 @@ test('claude/install：市场添加与用户范围安装顺序正确，settings 
   assert.equal(result.steps.filter((s) => s.ok === false).length, 0);
 });
 
-test('claude/update：使用市场更新；fix 只合并设置且零命令', async (t) => {
+test('claude/update：先刷新市场再更新插件；fix 只合并设置且零命令', async (t) => {
   const env = makeEnv(t, {
     findCommand: (name) => (name === 'claude' ? 'C:\\fake\\claude.exe' : null),
   });
@@ -376,6 +376,7 @@ test('claude/update：使用市场更新；fix 只合并设置且零命令', asy
   assert.equal(updated.status, 'done');
   assert.deepEqual(execCalls(env).map((call) => call.args), [
     ['plugin', 'marketplace', 'update', 'msgbox-claude'],
+    ['plugin', 'update', 'msgbox-claude-bridge@msgbox-claude', '--scope', 'user'],
   ]);
   assert.deepEqual(readJson(settingsFile(env.home)).permissions.allow, [CLAUDE_PERMISSION]);
 
@@ -642,6 +643,25 @@ test('dsh：版本不符零注册，运行中返回 dsh-running，退出后注�
     assert.equal(result.ok, false);
     assert.equal(result.status, 'failed');
     assert.equal(result.errorCode, 'install-failed');
+  }
+  {
+    // 旧目录链接清理：profile package.json 指向旧目录时先 remove 再 add
+    const env = makeEnv(t, {
+      findCommand: (name) => (name === 'dsh' ? 'C:\\fake\\dsh.cmd' : null),
+      runCommand: (file, args) => (args[0] === '--version' ? { ok: true, stdout: '0.2.3' } : { ok: true }),
+      listProcesses: () => [],
+    });
+    writeFile(
+      env.home,
+      path.join('.dsh', 'profiles', 'desktop', 'package.json'),
+      JSON.stringify({ dependencies: { 'dsh-msgbox': 'link:D:/legacy/old-dsh-bridge' } }),
+    );
+    const result = await env.installer.run('dsh', 'update');
+    assert.equal(result.ok, true);
+    const pluginExecs = execCalls(env).filter((c) => c.args[0] === 'plugin');
+    assert.equal(pluginExecs.length, 2);
+    assert.deepEqual(pluginExecs[0].args, ['plugin', '--profile', 'desktop', 'remove', 'dsh-msgbox']);
+    assert.deepEqual(pluginExecs[1].args, ['plugin', '--profile', 'desktop', 'add', path.join(env.repoRoot, 'dsh-bridge')]);
   }
 });
 

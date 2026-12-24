@@ -111,10 +111,16 @@ export function startCodexCompanion({
     state.pid = child.pid ?? null;
     state.startedAt = now();
     log('companion.started', { host: 'codex', status: 'ok' });
+    const launched = child;
     let done = false;
-    const fin = (code) => { if (!done) { done = true; onExit(code); } };
-    child.once('error', () => fin(1));
-    child.once('exit', (code) => fin(code));
+    const fin = (code) => {
+      if (done) return;
+      done = true;
+      if (launched._intentionalStop) return;
+      onExit(code);
+    };
+    launched.once('error', () => fin(1));
+    launched.once('exit', (code) => fin(code));
   }
 
   function onExit(code) {
@@ -157,6 +163,35 @@ export function startCodexCompanion({
       log('companion.enabled', { host: 'codex', status: 'ok' });
       schedule(firstDelayMs);
       return true;
+    },
+    /** 手动重启随行进程（接入页「重启伴随桥」用，无需重启整个 hub）。 */
+    restart() {
+      if (stopped) return { ok: false, reason: 'stopped' };
+      if (mode === 'off') return { ok: false, reason: 'off' };
+      if (!fs.existsSync(script)) {
+        state.reason = 'missing-script';
+        return { ok: false, reason: 'missing-script' };
+      }
+      if (mode === 'auto' && !codexInstalled(env)) {
+        state.reason = 'not-installed';
+        return { ok: false, reason: 'not-installed' };
+      }
+      if (timer) { clearTimer(timer); timer = null; }
+      crashes.length = 0;
+      state.gaveUp = false;
+      state.enabled = true;
+      state.reason = null;
+      if (child) {
+        const c = child;
+        c._intentionalStop = true;
+        child = null;
+        state.running = false;
+        state.pid = null;
+        try { c.kill(); } catch { /* 已退出 */ }
+      }
+      log('companion.restarted', { host: 'codex', status: 'ok' });
+      schedule(200);
+      return { ok: true, reason: null };
     },
     stop() {
       stopped = true;

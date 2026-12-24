@@ -248,11 +248,84 @@ export function hostStuckSummary(host, queued) {
   return `${name} is offline; ${queued} queued task(s) are waiting and not being delivered`;
 }
 
-// needs_attention 的细分（桥在 data.kind 里报；ZCode 分不清时不报，用默认短语）。
+// needs_attention 的细分（桥在 data.kind 里报；ZCode 非插件项目分不清时不报，用默认短语）。
 export const ATTENTION_SUMMARY = Object.freeze({
   approval: 'session is waiting for approval',
   question: 'session is asking the user a question',
 });
+// session.idle 的细分：stop（正常停下，默认）/ error（出错中断）/ interrupted（被打断或取消）/
+// restart（宿主重启）/ recheck（暂停复查纠偏）。
+export const IDLE_KINDS = Object.freeze(['stop', 'error', 'interrupted', 'restart', 'recheck']);
+export function idleKindOf(data) {
+  const k = data && typeof data === 'object' ? data.kind : null;
+  return typeof k === 'string' && IDLE_KINDS.includes(k) ? k : null;
+}
+
+/** 净化短文本：去 Unicode Cc 控制字符（换行/制表折叠为空格）、去首尾空白、按码点截断。 */
+export function sanitizeShortText(text, maxCodepoints = 160) {
+  if (typeof text !== 'string') return null;
+  const cleaned = Array.from(text)
+    .map((ch) => (ch === '\n' || ch === '\r' || ch === '\t' ? ' ' : ch))
+    .filter((ch) => !/\p{Cc}/u.test(ch))
+    .join('')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  const cps = Array.from(cleaned);
+  if (cps.length <= maxCodepoints) return cleaned;
+  return `${cps.slice(0, Math.max(1, maxCodepoints - 1)).join('')}…`;
+}
+
+function sanitizeStringList(list, maxItems = 5, maxLen = 60) {
+  if (!Array.isArray(list)) return null;
+  const out = [];
+  for (const item of list) {
+    const s = sanitizeShortText(typeof item === 'string' ? item : item?.name ?? item?.label, maxLen);
+    if (s && !out.includes(s)) out.push(s);
+    if (out.length >= maxItems) break;
+  }
+  return out.length > 0 ? out : null;
+}
+
+/** 清洗桥报来的 session.idle / session.needs_attention 扩展上下文（只留受控短字段，防过长或控制字符）。 */
+export function sanitizeEventContext(type, data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  if (type === EVENTS.SESSION_IDLE) {
+    const out = {};
+    const kind = idleKindOf(data);
+    if (kind) out.kind = kind;
+    const bg = backgroundOf(data);
+    if (bg !== null) out.background = bg;
+    if (Number.isInteger(data.backgroundUnsure) && data.backgroundUnsure > 0 && data.backgroundUnsure <= 1000) {
+      out.backgroundUnsure = data.backgroundUnsure;
+    }
+    const bgTasks = sanitizeStringList(data.backgroundTasks, 5, 60);
+    if (bgTasks) out.backgroundTasks = bgTasks;
+    const err = sanitizeShortText(data.error, 160);
+    if (err) out.error = err;
+    const summary = sanitizeShortText(data.summary, 160);
+    if (summary) out.summary = summary;
+    return Object.keys(out).length > 0 ? out : null;
+  }
+  if (type === EVENTS.SESSION_NEEDS_ATTENTION) {
+    const out = {};
+    const kind = attentionKindOf(data);
+    if (kind) out.kind = kind;
+    if (typeof data.interactionId === 'string' && data.interactionId.trim()) {
+      const iid = sanitizeShortText(data.interactionId, 200);
+      if (iid) out.interactionId = iid;
+    }
+    const tool = sanitizeShortText(data.tool ?? data.toolName, 80);
+    if (tool) out.tool = tool;
+    const detail = sanitizeShortText(data.detail ?? data.reason ?? data.prompt ?? data.summary, 160);
+    if (detail) out.detail = detail;
+    const options = sanitizeStringList(data.options, 5, 40);
+    if (options) out.options = options;
+    return Object.keys(out).length > 0 ? out : null;
+  }
+  return data;
+}
+
 // 暂停：桥在 session.idle 的 data.background 里报「停下时仍在跑的后台任务数」。
 // >0 表示主 agent 只是停下等后台回流，不算做完；缺省或 0 按真停下处理。
 export function backgroundOf(data) {
@@ -263,6 +336,9 @@ export function backgroundOf(data) {
 export const PAUSED_STALE_SUMMARY = 'session paused for background tasks and has not resumed';
 // 宿主重启（ZCode 主进程换了）：暂停中的会话后台任务已被杀掉，按停下处理时的叫醒摘要。
 export const HOST_RESTART_SUMMARY = 'host restarted; background tasks of this paused session were stopped';
+// 出错中断或被打断时的受控摘要。
+export const IDLE_ERROR_SUMMARY = 'session stopped due to an error';
+export const IDLE_INTERRUPTED_SUMMARY = 'session was interrupted or cancelled';
 
 export function attentionKindOf(data) {
   const k = data && typeof data === 'object' ? data.kind : null;
@@ -441,9 +517,11 @@ export const DEFAULTS = Object.freeze({
   HOST_STUCK_REPEAT_MS: 2 * 60 * 60 * 1000,
   // 防死循环（2026-12-01 改为按触发来源分链）；hub 选项 loop 或数据目录 config.json 可改。
   // autoMax：没有用户参与时一条链最多连续自动来回几条，再多就扣下问用户；
-  // gapMs：一条消息离它回的那条超过这么久，就不算连续，从头计数。
+  // gapMs：一条消息离它回的那条超过这么久，就不算连续，从头计数；
+  // noUserInputGapMs：不上报 user.input 的宿主（如 Antigravity / Codex）缩短续链间隔，防止用户亲手发新指令被误判成死循环。
   LOOP_AUTO_MAX: 10,
   LOOP_GAP_MS: 30 * 60 * 1000,
+  LOOP_NO_USER_INPUT_GAP_MS: 5 * 60 * 1000,
   // 只用于宿主原生会话间消息（hub 拦不住）的提醒。
   LOOP_PAIR_WINDOW_MS: 15 * 60 * 1000,
   LOOP_PAIR_MAX: 8,

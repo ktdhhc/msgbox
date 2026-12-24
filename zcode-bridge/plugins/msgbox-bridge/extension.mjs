@@ -75,7 +75,7 @@ import path from 'node:path';
 
 const BRIDGE_ID = 'zcode-bridge';
 const HOST_NAME = 'zcode';
-const PLUGIN_VERSION = '0.4.5';
+const PLUGIN_VERSION = '0.4.6';
 const SESSION_NOT_FOUND = 'proto.sessionNotFound'; // 宿主冷会话拒收码（0.3.5 实测）
 // hosts 输出报告的是「清单声明的能力」，不是已授权状态：
 // fullAccess 声明后仍需用户在 ZCode 重新授权，yolo 才真正可用。
@@ -365,8 +365,18 @@ export function summarizeRows(rows, { now = Date.now(), maxBashAgeMs = BG_BASH_M
     }
   }
   // 最近一轮从哪一行开始：只有这之后启动、又没结束记录的后台命令才确定算在跑。
+  // 同时记下最新一轮 turnHeader 的结束状态（completedSuccess / completedInterrupted / failed）。
   let lastTurnRowId = -Infinity;
-  for (const r of list) if (r.kind === 'turnHeader') lastTurnRowId = Number(r.rowId) || 0;
+  let lastTurnState = null;
+  let lastTurnError = null;
+  for (const r of list) {
+    if (r.kind === 'turnHeader') {
+      lastTurnRowId = Number(r.rowId) || 0;
+      if (typeof r.state === 'string') lastTurnState = r.state;
+      const errRaw = r.error?.message ?? (typeof r.error === 'string' ? r.error : null) ?? r.errorMessage;
+      lastTurnError = typeof errRaw === 'string' && errRaw.trim() ? clip(errRaw, 160) : null;
+    }
+  }
   const FINISHED_BAD = new Set(['error', 'cancelled', 'failed']);
   // 后台命令：入参 run_in_background、宿主标 backgrounded，或输出里写着转到后台的任务 id（含自动转后台）。
   const launchedInBackground = (r) => r.kind === 'toolCall' && !FINISHED_BAD.has(r.status)
@@ -427,6 +437,8 @@ export function summarizeRows(rows, { now = Date.now(), maxBashAgeMs = BG_BASH_M
     lastActivityAt,
     toolCallsSinceText: after.length,
     recentTools: after.slice(-5).map(nameOf),
+    turnState: lastTurnState,
+    turnError: lastTurnError,
   };
 }
 
@@ -1277,7 +1289,7 @@ export function createBridge(ctx, options = {}) {
     return null;
   }
 
-  /** 停下时还在跑几个后台任务；读不到返回 undefined（hub 按真停下处理）。 */
+  /** 停下时还在跑几个后台任务、结束状态（正常/中断/报错）与最后一句短摘要；读不到返回 undefined（hub 按真停下处理）。 */
   async function idleData(sessionId) {
     let timer;
     try {
@@ -1288,7 +1300,19 @@ export function createBridge(ctx, options = {}) {
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timings.idleRowsTimeoutMs); }),
       ]);
       const sum = summarizeRows(res?.rows, { since: core.hostStartedAt });
-      return { kind: 'stop', background: sum.background, ...(sum.backgroundUnsure > 0 ? { backgroundUnsure: sum.backgroundUnsure } : {}) };
+      const kind = sum.turnState === 'failed' ? 'error'
+        : sum.turnState === 'completedInterrupted' ? 'interrupted' : 'stop';
+      const bgTasks = sum.backgroundTasks.slice(0, 5).map((t) => clip(t.name, 60)).filter(Boolean);
+      const summary = sum.lastText?.text ? clip(sum.lastText.text, 160) : undefined;
+      const error = kind === 'error' ? (sum.turnError || 'turn-failed') : undefined;
+      return {
+        kind,
+        background: sum.background,
+        ...(sum.backgroundUnsure > 0 ? { backgroundUnsure: sum.backgroundUnsure } : {}),
+        ...(bgTasks.length ? { backgroundTasks: bgTasks } : {}),
+        ...(error ? { error } : {}),
+        ...(summary ? { summary } : {}),
+      };
     } catch {
       logWarn('idle-rows-unavailable');
       return undefined;
@@ -1342,8 +1366,17 @@ export function createBridge(ctx, options = {}) {
       // 订阅刚建好、列表那边已经为这次等处理报过：第一份快照里的不再重报。
       if (first && entry.listReported) continue;
       logInfo(`event ${EVENT_TYPES.SESSION_NEEDS_ATTENTION} interaction`);
+      const view = interactionView(i);
+      const detail = view.summary || view.prompt ? clip(view.summary || view.prompt, 160) : undefined;
+      const options = Array.isArray(view.options)
+        ? view.options.map((o) => clip(o.label, 40)).filter(Boolean).slice(0, 5)
+        : [];
       reportEvent(EVENT_TYPES.SESSION_NEEDS_ATTENTION, sessionId, {
-        kind: INTERACTION_KIND[i.kind], interactionId: id.slice(0, 200),
+        kind: INTERACTION_KIND[i.kind],
+        interactionId: id.slice(0, 200),
+        ...(view.toolName ? { tool: clip(view.toolName, 80) } : {}),
+        ...(detail ? { detail } : {}),
+        ...(options.length ? { options } : {}),
       });
     }
     entry.ids = current;

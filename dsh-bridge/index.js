@@ -41,7 +41,7 @@ import { createTools, mountTools } from './tools.js';
 export const name = 'dsh-msgbox';
 export const inject = ['sessionController'];
 
-export const VERSION = '0.2.2';
+export const VERSION = '0.2.3';
 const BRIDGE_ID = 'dsh-bridge';
 const HOST = 'dsh';
 const REQUEST_PREFIX = 'msgbox-';
@@ -144,6 +144,7 @@ export function createBridge(ctx, options = {}) {
     status: new Map(), // sessionId → 'running' | 'idle'
     recent: [], // 最近观察到的宿主事件形状（调试用，不含正文）
     pending: new Map(), // sessionId → Map(interactionId → {kind, tool, reason, at})：还没处理的审批
+    turnInfo: new Map(), // sessionId → { kind?, error?, summary? }：本轮停下原因与末句摘要
     helloSig: '', // 上次 hello 报的动作 / 事件；档位等变了就重新 hello
     loop: null,
     heartbeat: null,
@@ -225,6 +226,55 @@ export function createBridge(ctx, options = {}) {
     return known ? n : undefined;
   }
 
+  /** 停下时仍在跑的后台任务名称（最多 5 条，受控截短），供订阅提醒说明。 */
+  function backgroundTasksOf(agent) {
+    const names = [];
+    try {
+      const subagents = svc('subagents');
+      if (subagents && typeof subagents.capacityOf === 'function') {
+        const cap = subagents.capacityOf(agent);
+        if (Number.isInteger(cap?.running) && cap.running > 0) {
+          names.push(`子代理×${cap.running}`);
+        }
+      }
+    } catch { /* ignore */ }
+    try {
+      const jobs = svc('jobs');
+      if (jobs && typeof jobs.list === 'function') {
+        const list = jobs.list(agent.id);
+        if (Array.isArray(list)) {
+          for (const j of list) {
+            if (j?.owner === agent.id && (j.status === 'running' || j.status === 'stopping')) {
+              const label = clip(j.label ?? j.name ?? j.command ?? j.id, 60) ?? '后台任务';
+              names.push(label);
+              if (names.length >= 5) break;
+            }
+          }
+        }
+      }
+    } catch { /* ignore */ }
+    return names.slice(0, 5);
+  }
+
+  function noteTurn(sessionId, patch) {
+    const prev = core.turnInfo.get(sessionId) ?? {};
+    core.turnInfo.set(sessionId, { ...prev, ...patch });
+  }
+
+  function onAgentError(payload) {
+    try {
+      const agent = payload?.agent;
+      const id = typeof agent?.id === 'string' ? agent.id : (typeof payload?.sessionId === 'string' ? payload.sessionId : null);
+      if (!id || (agent && isSubagent(agent))) return;
+      const raw = payload?.error?.code ?? payload?.error?.message ?? payload?.message ?? payload?.reason ?? 'agent-error';
+      const err = clip(String(raw), 160) ?? 'agent-error';
+      remember({ session: id, agentError: true });
+      noteTurn(id, { kind: 'error', error: err });
+    } catch {
+      warn('agent-error-handling-failed');
+    }
+  }
+
   // ---- 事件 -----------------------------------------------------------------
   function report(type, sessionId, data) {
     remember({ reported: type, session: sessionId, data });
@@ -245,10 +295,22 @@ export function createBridge(ctx, options = {}) {
       const next = payload.status;
       core.status.set(id, next);
       remember({ status: next, session: id, subagent: isSubagent(agent) });
+      if (next === 'running') core.turnInfo.delete(id); // 新一轮开始，清上一轮缓存
       if (next === 'idle') core.pending.delete(id); // 一轮结束时不会还有挂着的审批
       if (prev === 'running' && next === 'idle' && !isSubagent(agent)) {
         const background = backgroundOf(agent);
-        report('session.idle', id, background === undefined ? { kind: 'stop' } : { kind: 'stop', background });
+        const backgroundTasks = background > 0 ? backgroundTasksOf(agent) : [];
+        const ti = core.turnInfo.get(id);
+        core.turnInfo.delete(id);
+        const kind = ti?.kind ?? 'stop';
+        const data = {
+          kind,
+          ...(background !== undefined ? { background } : {}),
+          ...(backgroundTasks.length ? { backgroundTasks } : {}),
+          ...(ti?.error ? { error: ti.error } : {}),
+          ...(ti?.summary ? { summary: ti.summary } : {}),
+        };
+        report('session.idle', id, data);
       }
     } catch {
       warn('status-handling-failed');
@@ -261,6 +323,21 @@ export function createBridge(ctx, options = {}) {
       if (typeof id !== 'string' || !event || typeof event.type !== 'string') return;
       if (event.type === 'user/message' || event.type.startsWith('approval/') || event.type === 'turn/end') {
         remember({ session: id, event: eventShape(event) });
+      }
+      if (event.type === 'assistant/message') {
+        const text = clip(textOf(event.data?.content ?? event.data?.message?.content), 160);
+        if (text) noteTurn(id, { summary: text });
+        return;
+      }
+      if (event.type === 'turn/end') {
+        const reason = String(event.data?.reason ?? '').toLowerCase();
+        if (reason === 'error' || reason === 'failed') {
+          const errRaw = event.data?.error?.message ?? event.data?.error?.code ?? event.data?.error ?? event.data?.code ?? reason;
+          noteTurn(id, { kind: 'error', error: clip(String(errRaw), 160) ?? 'turn-error' });
+        } else if (reason === 'cancelled' || reason === 'canceled' || reason === 'interrupted' || reason === 'aborted') {
+          noteTurn(id, { kind: 'interrupted' });
+        }
+        return;
       }
       if (event.type === 'approval/asked') {
         const d = event.data ?? {};
@@ -310,7 +387,15 @@ export function createBridge(ctx, options = {}) {
       const id = request?.agent?.id;
       if (typeof id === 'string' && !isSubagent(request.agent)) {
         remember({ session: id, question: true });
-        report('session.needs_attention', id, { kind: 'question' });
+        const q0 = Array.isArray(request?.questions) ? request.questions[0] : null;
+        const detail = clip(request?.question ?? request?.prompt ?? request?.title ?? q0?.question ?? q0?.prompt, 160);
+        const rawOpts = Array.isArray(request?.options) ? request.options : (Array.isArray(q0?.options) ? q0.options : []);
+        const options = rawOpts.map((o) => clip(typeof o === 'string' ? o : (o?.label ?? o?.title), 40)).filter(Boolean).slice(0, 5);
+        report('session.needs_attention', id, {
+          kind: 'question',
+          ...(detail ? { detail } : {}),
+          ...(options.length ? { options } : {}),
+        });
       }
     } catch { /* ignore */ }
     return next();
@@ -781,7 +866,7 @@ export function createBridge(ctx, options = {}) {
   }
 
   return {
-    start, stop, onStatus, onSessionEvent, onQuestion, runAction, sessionOf, declaration, info, warn, log,
+    start, stop, onStatus, onSessionEvent, onQuestion, onAgentError, runAction, sessionOf, declaration, info, warn, log,
     state: () => ({ started: core.started, stopped: core.stopped, connected: core.connected, inFlight: core.inFlight }),
   };
 }
@@ -792,6 +877,9 @@ export function apply(ctx) {
   const bridge = createBridge(ctx);
   ctx.on('agent/status', (payload) => bridge.onStatus(payload));
   ctx.on('session/event', (session, event) => bridge.onSessionEvent(session, event));
+  try {
+    ctx.on('agent/error', (payload) => bridge.onAgentError(payload));
+  } catch { /* 宿主未开放 agent/error 时跳过 */ }
   try {
     ctx.on('user-questions/request', (request, next) => bridge.onQuestion(request, next));
   } catch { /* 没有提问服务的组合 */ }

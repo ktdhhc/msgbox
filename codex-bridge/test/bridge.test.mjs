@@ -94,6 +94,27 @@ test('send：对方正被桥跑着时排队，做完自动接着跑；steer 插�
   assert.ok(c.closed);
 });
 
+test('turn/completed 报错、中断、附末句摘要，以及 app-server 异常退出补报 error', async () => {
+  const events = [];
+  const { open, clients } = fakeOpen({ 'thread/start': { thread: { id: 'te' } }, 'turn/start': { turn: { id: 'u1' } } });
+  const codex = createCodex({ open, onEvent: (e) => events.push(e), codexHome: null });
+  await codex.action('create', { prompt: '做任务' });
+  const c = clients[0];
+  c.notify('item/completed', { threadId: 'te', item: { type: 'agentMessage', text: '正在编译模块' } });
+  c.notify('turn/completed', { threadId: 'te', turn: { status: 'failed', error: { message: 'rate limit' } } });
+  await tick();
+  assert.deepEqual(events[0].data, { kind: 'error', background: 0, error: 'rate limit', summary: '正在编译模块' });
+
+  // 异常退出补报 app-server-exited
+  const events2 = [];
+  const f2 = fakeOpen({ 'thread/start': { thread: { id: 'tx' } }, 'turn/start': { turn: { id: 'u2' } } });
+  const codex2 = createCodex({ open: f2.open, onEvent: (e) => events2.push(e), codexHome: null });
+  await codex2.action('create', { prompt: '做任务2' });
+  f2.clients[0].close();
+  await tick();
+  assert.deepEqual(events2[0].data, { kind: 'error', error: 'app-server-exited', background: 0 });
+});
+
 test('send：会话被 Codex 桌面端占着（写锁）回 rejected / open-in-codex-app', async () => {
   const { open, clients } = fakeOpen({
     'thread/resume': () => { throw new AppServerError('codex-error', 'thread x already has an active writer'); },

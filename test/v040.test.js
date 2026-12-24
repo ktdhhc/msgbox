@@ -389,3 +389,117 @@ test('webhook 接入方带 --user-active：用户最近在 webhook；whoami 报�
     assert.deepEqual(who.body.user, { lastInputAt: 50_000_000, lastInput: 'webhook' });
   } finally { await ctx.stop(); }
 });
+
+test('防死循环（会话对独立分链）：总控同时带 A 和 B，A 即将超限不连坐 B，create 也不传染', async () => {
+  const ctx = await loopHub({ autoMax: 3 });
+  const bridge = startFakeBridge({
+    hub: { port: ctx.port, token: ctx.token },
+    handlers: {
+      send: () => ({ ok: true, result: { status: 'accepted', accepted: 'start_now' } }),
+      create: () => ({ ok: true, result: { creation: 'created', session: 'zcode:new_c', status: 'accepted' } }),
+    },
+  });
+  try {
+    // M ↔ A 聊到第 3 跳（即将超限，autoMax=3）
+    const ma1 = await send(ctx, 'zcode:a', 'zcode:m');
+    assert.equal(ma1.hop, 1);
+    const am2 = await send(ctx, 'zcode:m', 'zcode:a');
+    assert.equal(am2.hop, 2);
+    const ma3 = await send(ctx, 'zcode:a', 'zcode:m');
+    assert.equal(ma3.hop, 3);
+    // A 再回 M，准备触发下一跳超限（hop 4 被扣），或者先看 A 刚到第 3 跳时：
+    // 换成 M 收到 A 的第 3 跳：
+    const ctx2 = await loopHub({ autoMax: 3 });
+    const b2 = startFakeBridge({
+      hub: { port: ctx2.port, token: ctx2.token },
+      handlers: {
+        send: () => ({ ok: true, result: { status: 'accepted', accepted: 'start_now' } }),
+        create: () => ({ ok: true, result: { creation: 'created', session: 'zcode:c_fresh', status: 'accepted' } }),
+      },
+    });
+    try {
+      const s1 = await send(ctx2, 'zcode:m', 'zcode:a'); // A→M hop 1
+      assert.equal(s1.hop, 1);
+      const s2 = await send(ctx2, 'zcode:a', 'zcode:m'); // M→A hop 2
+      assert.equal(s2.hop, 2);
+      const s3 = await send(ctx2, 'zcode:m', 'zcode:a'); // A→M hop 3（M 最新收到 A 的第 3 跳！）
+      assert.equal(s3.hop, 3);
+
+      // 此时 M 给 B 派活：不能继承 A 的第 3 跳，而是 M↔B 独立新链 hop 1
+      const mb1 = await send(ctx2, 'zcode:b', 'zcode:m');
+      assert.equal(mb1.status, 'done');
+      assert.equal(mb1.hop, 1);
+      assert.notEqual(mb1.chainId, s3.chainId);
+
+      // B 正常汇报给 M：只接 M↔B 自己的链（hop 2），绝不被扣
+      const bm2 = await send(ctx2, 'zcode:m', 'zcode:b');
+      assert.equal(bm2.status, 'done');
+      assert.equal(bm2.hop, 2);
+      assert.equal(bm2.chainId, mb1.chainId);
+
+      // M 新建会话也不承接 A 的高跳数
+      const created = await ctx2.post('/api/call', {
+        host: 'zcode', action: 'create', input: { prompt: '新任务' }, fromSession: 'zcode:m', waitMs: 3000,
+      });
+      assert.equal(created.body.status, 'done');
+      assert.equal(created.body.hop, 1);
+
+      // 而 M 再回 A，依然精准接上 M↔A 的第 3 跳 → 第 4 跳被扣下
+      const ma4 = await send(ctx2, 'zcode:a', 'zcode:m');
+      assert.equal(ma4.status, 'held');
+      assert.equal(ma4.heldReason, 'auto');
+      assert.equal(ma4.hop, 4);
+      assert.equal(ma4.chainId, s3.chainId);
+    } finally {
+      b2.stop();
+      await ctx2.stop();
+    }
+  } finally {
+    bridge.stop();
+    await ctx.stop();
+  }
+});
+
+test('防死循环（不上报 user.input 宿主兜底）：Antigravity 6 分钟间隔自动重置，快速 ping-pong 仍扣下', async () => {
+  const ctx = await loopHub({ autoMax: 3, gapMs: 30 * MIN, noUserInputGapMs: 5 * MIN });
+  const zBridge = okBridge(ctx);
+  const agBridge = startFakeBridge({
+    hub: { port: ctx.port, token: ctx.token },
+    host: 'antigravity',
+    bridgeId: 'antigravity-bridge',
+    handlers: { send: () => ({ ok: true, result: { status: 'accepted' } }) },
+  });
+  const sendTo = async (host, to, fromSession) => {
+    const r = await ctx.post('/api/call', {
+      host, action: 'send', input: { session: to, prompt: `给 ${to}` }, fromSession, waitMs: 3000,
+    });
+    assert.equal(r.status, 200);
+    return r.body;
+  };
+  try {
+    // 1) 快速来回（未超 5 分钟）：照常累加并拦截
+    const h1 = await sendTo('zcode', 'zcode:b', 'antigravity:ag1');
+    assert.equal(h1.hop, 1);
+    const h2 = await sendTo('antigravity', 'antigravity:ag1', 'zcode:b');
+    assert.equal(h2.hop, 2);
+    const h3 = await sendTo('zcode', 'zcode:b', 'antigravity:ag1');
+    assert.equal(h3.hop, 3);
+    const h4 = await sendTo('antigravity', 'antigravity:ag1', 'zcode:b');
+    assert.equal(h4.status, 'held');
+    assert.equal(h4.hop, 4);
+
+    // 2) 新一对会话：过 6 分钟（超 noUserInputGapMs=5 分钟但小于普通 30 分钟），Antigravity 再发自动重置为 hop 1
+    const p1 = await sendTo('zcode', 'zcode:b2', 'antigravity:ag2');
+    assert.equal(p1.hop, 1);
+    const p2 = await sendTo('antigravity', 'antigravity:ag2', 'zcode:b2');
+    assert.equal(p2.hop, 2);
+    ctx.clock.advance(6 * MIN);
+    const p3 = await sendTo('zcode', 'zcode:b2', 'antigravity:ag2');
+    assert.equal(p3.status, 'done');
+    assert.equal(p3.hop, 1);
+  } finally {
+    agBridge.stop();
+    zBridge.stop();
+    await ctx.stop();
+  }
+});

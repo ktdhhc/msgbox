@@ -137,3 +137,17 @@ test('auto 且一开始没装：装上后 recheck 就拉起，不用重启 hub',
   assert.equal(h.children.length, 1);
   assert.equal(h.c.recheck(), false); // 已经在管了
 });
+
+test('restart：主动重启杀掉旧子进程并重新拉起，不计入崩溃次数', () => {
+  const h = harness();
+  h.fire();
+  assert.equal(h.children.length, 1);
+  const r = h.c.restart();
+  assert.equal(r.ok, true);
+  assert.equal(h.children[0].killed, true);
+  assert.equal(h.c.status().restarts, 0, '主动重启不算崩溃重启');
+  assert.equal(h.timers.length, 1);
+  h.fire();
+  assert.equal(h.children.length, 2);
+  assert.equal(h.c.status().running, true);
+});

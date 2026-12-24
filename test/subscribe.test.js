@@ -166,3 +166,90 @@ test('旧库升级：单主键订阅表迁成 (会话, 订阅者)，旧订阅归
     } finally { store.close(); }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('订阅提醒携带上下文：审批工具与选项、出错中断穿透 done/attention/background>0、正常完成附摘要、后台超时附任务名', async () => {
+  const clock = createClock(12_000_000);
+  const fake = await startFakeWebhook();
+  const ctx = await startHub({
+    clock,
+    webhook: { url: fake.url, key: 'k', debounceMs: 1000, pausedFallbackMs: 1000, recheckSession: null },
+  });
+  try {
+    await ctx.post('/bridge/hello', { host: 'zcode', bridgeId: 'z', version: '0.4.6', capabilities: [] });
+    await ctx.post('/api/watch', { session: S, subscriber: PM, on: ['done'] });
+    await ctx.post('/api/watch', { session: S, subscriber: PM2, on: ['attention'] });
+
+    // 1) 审批带工具、原因与选项 → PM2 收到完整详情
+    await ctx.post('/bridge/event', {
+      bridgeId: 'z',
+      events: [{
+        type: 'session.needs_attention',
+        session: S,
+        at: clock.now(),
+        data: { kind: 'approval', tool: 'Bash', detail: '运行 rm -rf dist', options: ['允许一次', '拒绝'] },
+      }],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const attMsg = remindersTo(ctx, PM2)[0];
+    assert.ok(attMsg);
+    assert.match(attMsg.input.prompt, /在等审批/);
+    assert.match(attMsg.input.prompt, /工具：Bash；说明：运行 rm -rf dist/);
+    assert.match(attMsg.input.prompt, /可选项：允许一次 \/ 拒绝/);
+
+    // 2) 模型报错中断（即使 background=2，也穿透 paused 且同时通知只订 done 的 PM 和只订 attention 的 PM2）
+    clock.advance(2000);
+    await ctx.post('/bridge/event', {
+      bridgeId: 'z',
+      events: [{
+        type: 'session.idle',
+        session: S,
+        at: clock.now(),
+        data: { kind: 'error', error: 'rate_limit_exceeded', background: 2, backgroundTasks: ['subagent:a'], summary: '刚改完一半' },
+      }],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const pmErr = remindersTo(ctx, PM).find((t) => t.input.prompt.includes('因出错中断了'));
+    const pm2Err = remindersTo(ctx, PM2).find((t) => t.input.prompt.includes('因出错中断了'));
+    assert.ok(pmErr, '只订 done 的订阅者也收到出错中断');
+    assert.ok(pm2Err, '只订 attention 的订阅者也收到出错中断');
+    assert.match(pmErr.input.prompt, /错误原因：rate_limit_exceeded/);
+    assert.match(pmErr.input.prompt, /未结束后台任务：2 个（subagent:a）/);
+    assert.match(pmErr.input.prompt, /中断前最后回复：刚改完一半/);
+
+    // 3) 正常完成带最后回复摘要
+    clock.advance(2000);
+    await ctx.post('/bridge/event', {
+      bridgeId: 'z',
+      events: [{
+        type: 'session.idle',
+        session: S,
+        at: clock.now(),
+        data: { kind: 'stop', background: 0, summary: '已修复登录并跑通 12 个测试' },
+      }],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const doneMsg = remindersTo(ctx, PM).find((t) => t.input.prompt.includes('已修复登录并跑通 12 个测试'));
+    assert.ok(doneMsg);
+    assert.match(doneMsg.input.prompt, /这一轮做完了/);
+    assert.match(doneMsg.input.prompt, /最后回复摘要：已修复登录并跑通 12 个测试/);
+
+    // 4) 暂停等后台超时兜底：保留原事件里的后台任务名与最后回复摘要
+    clock.advance(2000);
+    await ctx.post('/bridge/event', {
+      bridgeId: 'z',
+      events: [{
+        type: 'session.idle',
+        session: S,
+        at: clock.now(),
+        data: { kind: 'stop', background: 2, backgroundTasks: ['subagent:research', 'Bash'], summary: '已派两个后台子代理' },
+      }],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    clock.advance(2000);
+    await ctx.hub.webhook.pump();
+    const staleMsg = remindersTo(ctx, PM).find((t) => t.input.prompt.includes('停下等后台任务很久了'));
+    assert.ok(staleMsg);
+    assert.match(staleMsg.input.prompt, /后台任务：2 个（subagent:research、Bash）/);
+    assert.match(staleMsg.input.prompt, /停下前最后回复：已派两个后台子代理/);
+  } finally { await ctx.stop(); await fake.stop(); }
+});
