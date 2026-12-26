@@ -349,22 +349,17 @@ test('阶段：停下后又有输入、回报或消息送进去就算在跑，�
   }
 });
 
-test('宿主原生的会话间消息：计入来回次数，超过时告诉用户一次；新事件只收受控字段', async () => {
+test('宿主原生的会话间消息：只记录受控字段，不再向用户发防循环提醒', async () => {
   const ctx = await startHub({ clock: createClock(40_000_000), config: { loop: { pairMax: 2 } } });
   try {
     await hello(ctx);
     const peer = (to, from) => event(ctx, [{ type: 'peer.message', session: to, at: ctx.clock.now(), data: { from, text: '正文不该进库' } }]);
     await peer('zcode:a', 'zcode:b');
     await peer('zcode:b', 'zcode:a');
-    assert.equal(notices(ctx).length, 0);
     await peer('zcode:a', 'zcode:b');
-    await flush();
-    const n = notices(ctx);
-    assert.equal(n.length, 1);
-    assert.equal(n[0].kind, 'held');
-    assert.match(n[0].text, /msgbox interrupt zcode:a/);
     await peer('zcode:b', 'zcode:a');
-    assert.equal(notices(ctx).length, 1, '同一对会话一个窗口只提醒一次');
+    await flush();
+    assert.equal(notices(ctx).length, 0, '宿主自带工具的内部往来由宿主自行管控，msgbox 不发打扰提醒');
 
     const bad = await event(ctx, [
       { type: 'peer.message', session: 'zcode:a', data: {} },

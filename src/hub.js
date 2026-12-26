@@ -895,26 +895,6 @@ export function createHub(options = {}) {
     return from ? USER : WEBHOOK;
   }
 
-  /**
-   * 宿主原生的会话间消息（ZCode SendToSession）hub 拦不住：两会话来回超过阈值时只能告诉用户
-   * （每对会话每个窗口最多一次），由用户决定要不要去打断（msgbox interrupt）。
-   */
-  const nativeLoopAlerted = new Map();
-  function checkNativeLoop(to, from, eventId) {
-    const L = config.loop;
-    const t = config.now();
-    const key = [to, from].sort().join('|');
-    const last = nativeLoopAlerted.get(key);
-    if (last !== undefined && t - last < L.pairWindowMs) return;
-    if (store.countPairSince(to, from, t - L.pairWindowMs) <= L.pairMax) return;
-    nativeLoopAlerted.set(key, t);
-    toUser({
-      kind: 'held', from, session: from, eventId,
-      text: `${nameOf(from)}（${from}）和 ${nameOf(to)}（${to}）用宿主自带的会话工具 ${Math.round(L.pairWindowMs / 60000)} 分钟内来回超过 ${L.pairMax} 条，msgbox 拦不住这类消息。`
-        + `需要时用 msgbox interrupt ${to} 或 msgbox interrupt ${from} 打断。`,
-    });
-  }
-
   /** 记一条“给用户”的消息：事件 user.report / user.ask，再交给 notices 去送。 */
   function toUser({ kind, from, session = null, text, eventId = null, chainId = null }) {
     return notices.add({ kind, from, session, text, eventId, chainId });
@@ -1232,7 +1212,6 @@ export function createHub(options = {}) {
         const recvAt = config.now();
         const eventId = store.appendEvent({ type: ev.type, sessionRef, at, data, recvAt });
         if (ev.type === EVENTS.USER_INPUT) notices.onUserInput(sessionRef, recvAt);
-        if (ev.type === EVENTS.PEER_MESSAGE) checkNativeLoop(sessionRef, data.from, eventId);
         if (firstType === undefined) {
           firstType = ev.type;
           firstSessionRef = sessionRef ?? undefined;
